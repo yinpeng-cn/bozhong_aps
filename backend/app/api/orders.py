@@ -81,11 +81,19 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
     if lock_status == 'locked': where.append('o.b_locked=true')
     if lock_status == 'unlocked': where.append('o.b_locked=false')
     clause=' and '.join(where)
+    # Group the entire result before pagination, so packaging cannot appear
+    # on earlier pages while semi-finished orders are still on later pages.
+    # Prefer source type codes; names support older payloads without codes.
+    bill_type_rank="""case coalesce(nullif(trim(o.c_erp_bill_type_code),''),
+        case trim(o.c_erp_bill_type_name)
+          when '直接入库-半成品普通生产' then 'SCDD03_SYS'
+          when '直接入库-包装普通生产' then 'SCDD031_SYS' end)
+        when 'SCDD03_SYS' then 0 when 'SCDD031_SYS' then 1 else 2 end"""
     # 普通翻页只重算当前页；按齐套状态筛选时仍需先计算全部候选订单，
     # 再筛选、计数和分页，保持与物料详情相同的实时判定口径。
     rows=db.execute(text(f'''select o.c_order_id,o.c_order_no,o.c_order_line_no,o.c_customer_id,coalesce(cu.c_customer_name,o.c_customer_id) as c_customer_name,o.c_product_id,coalesce(p.c_product_name,o.c_product_id) as c_product_name,coalesce(p.c_product_category,'未分类') as c_product_category,
         o.n_order_quantity,o.c_quantity_unit,o.d_customer_due_time,o.c_order_status,coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') as c_customer_grade_snapshot,
-        o.c_material_ready_status,o.d_expected_arrival_time,o.b_locked,o.n_expected_version,coalesce(o.n_plan_sequence,row_number() over (order by o.n_plan_sequence nulls last,case coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') when 'S' then 1 when 'A' then 2 when 'B' then 3 when 'C' then 4 else 5 end,o.d_customer_due_time nulls last,o.c_order_no)) as n_plan_sequence,o.b_urgent,
+        o.c_material_ready_status,o.d_expected_arrival_time,o.b_locked,o.n_expected_version,coalesce(o.n_plan_sequence,row_number() over (order by {bill_type_rank},o.n_plan_sequence nulls last,case coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') when 'S' then 1 when 'A' then 2 when 'B' then 3 when 'C' then 4 else 5 end,o.d_customer_due_time nulls last,o.c_order_no,o.c_order_id)) as n_plan_sequence,o.b_urgent,
         o.c_sales_order_no,o.c_order_remark,o.c_order_type,o.d_erp_plan_start_time,o.d_erp_plan_finish_time,o.c_erp_bill_type_code,o.c_erp_bill_type_name,
         coalesce(o.c_route_id,r.c_route_id) as c_route_id,coalesce(o.c_route_code,r.c_route_code) as c_route_code,
         case when order_path.step_count>0 then order_path.path else master_path.path end as c_route_process_path,
@@ -119,7 +127,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
                 string_agg(coalesce(nullif(trim(process.c_process_code),''),'未维护编号'), ' → ' order by process.n_sequence_no,process.c_process_id) as code_path
             from t_mst_route_process process where process.c_route_id=r.c_route_id
         ) master_path on true
-        where {clause} order by coalesce(o.n_plan_sequence,999999),case coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') when 'S' then 1 when 'A' then 2 when 'B' then 3 when 'C' then 4 else 5 end,o.d_customer_due_time nulls last,o.c_order_no'''),params).mappings().all()
+        where {clause} order by {bill_type_rank},coalesce(o.n_plan_sequence,999999),case coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') when 'S' then 1 when 'A' then 2 when 'B' then 3 when 'C' then 4 else 5 end,o.d_customer_due_time nulls last,o.c_order_no,o.c_order_id'''),params).mappings().all()
     from collections import Counter, defaultdict
     # Derive line suffixes from the complete order table, not the current
     # filtered page. Otherwise the same order displays with `-01` in 全部 and

@@ -1,1 +1,0 @@
-query_id,batch_id,task_id,query_time,http_status,query_status,mes_status,reason,timeout,idempotency_key

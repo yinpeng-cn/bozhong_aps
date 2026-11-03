@@ -1,1 +1,0 @@
-batch_id,task_id,status,external_task_id,http_status,reason,receipt_time,idempotency_key

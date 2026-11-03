@@ -1,5 +1,4 @@
 -- 博众 APS 初始核心数据模型
--- 依据：博众APS排程系统开发规范.md、博众APS排程系统特性设计.docx
 -- 规则：UTC 存储；业务关联由应用层校验；不声明 FK。
 
 create table if not exists t_sys_base_user (

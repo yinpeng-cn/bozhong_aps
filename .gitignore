@@ -1,4 +1,4 @@
-# Runtime configuration (the requested local delivery configuration is tracked)
+# Runtime configuration
 .env
 .env.*
 !.env.example
@@ -7,7 +7,7 @@
 *.pem
 *.key
 
-# Generated files and local tooling
+# Local dependencies and generated files
 .DS_Store
 __pycache__/
 *.py[cod]
@@ -19,15 +19,5 @@ node_modules/
 ~$*
 *.log
 *.pid
-integration/mes/*.ndjson
-
-# Old duplicate prototype and raw ERP exports (keep test fixtures)
-博众APS排程高保真原型_V1.9.280_生产计划池外层滚动移除_20260930(1)/
-kingdee_query_output/
-kingdee_query_output_20261023/
-kingdee_query_output_20261023_v2/
-kingdee_query_output_20261023_v3/
-kingdee_query_output_20261023_current/*
-!kingdee_query_output_20261023_current/order_MO054544.json
-kingdee_query_output_20261023_route/*
-!kingdee_query_output_20261023_route/RT000005.json
+artifacts/
+kingdee_query_output*/

@@ -1,1 +1,0 @@
-event_id,mes_task_id,resource_id,event_type,event_time,equipment_status,fault_code,recovery_time,idempotency_key

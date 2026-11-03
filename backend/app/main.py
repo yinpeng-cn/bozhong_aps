@@ -44,10 +44,10 @@ app.include_router(tooling_router, prefix=settings.api_prefix)
 app.include_router(integration_sync_router, prefix=settings.api_prefix)
 app.include_router(outsource_router, prefix=settings.api_prefix)
 
-# 本地联调直接提供博众高保真原型；生产部署可由独立前端静态服务承载。
-prototype_dir = Path(__file__).resolve().parents[2]
-if (prototype_dir / "index.html").exists():
-    app.mount("/prototype", StaticFiles(directory=str(prototype_dir), html=True), name="bozhong-prototype")
+# 本地开发仅提供 frontend/ 静态资源，容器部署由 Nginx 提供页面。
+frontend_dir = Path(__file__).resolve().parents[2] / "frontend"
+if (frontend_dir / "index.html").exists():
+    app.mount("/prototype", StaticFiles(directory=str(frontend_dir), html=True), name="bozhong-prototype")
 
 
 @app.get("/", tags=["system"])

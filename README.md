@@ -1,35 +1,53 @@
 # 博众 APS 生产排程系统
 
-第一版代码基线，包含前端工作台、FastAPI 后端、PostgreSQL 数据结构、OR-Tools 排程算法及 Node-RED / 金蝶同步适配器。
+本项目独立开发，参考 basic_framework 的代码目录组织与开发规范，保留现有业务实现和账号登录方式。
 
-## 目录
+## 代码目录
 
-- `index.html`、`js/`、`css/`：前端工作台。
-- `backend/app/`：业务接口、集成接收与排程算法。
-- `backend/sql/`：数据库建表与迁移脚本。
-- `backend/tests/`：后端及前端行为回归。
-- `integration/node-red/`：同步流程、金蝶源适配器与启动脚本。
-- `integration/postman/`、`postman/`：本地接口验证与模拟环境。
-- `设计与交付/`：接口数据字典、实施记录和脱敏交接文档。
+```text
+backend/
+  app/
+    api/                       # API 路由
+    config/                    # 配置加载
+    db/                        # 数据库会话
+    schemas/                   # 请求和响应结构
+    services/                  # 业务规则
+    scheduling/                # 排程算法
+    main.py                    # FastAPI 入口
+    security.py                # 现有登录认证
+  integrations/node-red/       # 金蝶源适配器与同步流程
+  sql/                        # 数据库结构和必要初始化
+  env/                        # 本地运行配置
+  requirements.txt
+  run_dev.sh
+frontend/
+  index.html                  # 页面入口
+  js/                         # 页面交互与接口调用
+  css/                        # 页面样式
+  assets/templates/           # 页面使用的导入模板
+```
 
 ## 本地启动
 
-1. 按 [后端说明](backend/README.md) 安装依赖，并按 [部署说明](backend/DEPLOY.md) 初始化 PostgreSQL 数据库及迁移。
-2. 仓库按交付要求包含当前 `backend/env/.env.dev` 本地配置及原始账号交接文档。迁移到其他机器时按部署环境调整数据库连接和集成配置；也可从 `.env.example` 建立新配置。
-3. 执行 `bash backend/run_dev.sh`。
-4. 浏览器打开 `http://127.0.0.1:8001/prototype/`；接口说明为 `http://127.0.0.1:8001/docs`。
+在项目根目录执行：
 
-Node-RED 与金蝶源适配器的配置见 [同步说明](integration/node-red/README.md)。
+```bash
+python3 -m pip install -r backend/requirements.txt
+bash backend/run_dev.sh
+```
 
-## 交付资料
+运行配置为 `backend/env/.env.dev`。页面地址：<http://127.0.0.1:8001/prototype/>；接口文档：<http://127.0.0.1:8001/docs>。
 
-- [项目交接文档（含账号配置）](设计与交付/博众APS项目交接文档_20261102_含账号配置.md)
-- [脱敏交接参考版](设计与交付/博众APS项目交接文档_20261102_仓库版.md)
-- [接口数据字典](设计与交付/接口数据字典.md)
-- [已知问题与上线条件](设计与交付/已知问题与上线条件.md)
+需要金蝶同步时，安装 Node-RED 后执行：
 
-仓库按交付要求包含本地配置及真实凭据文档。运行日志、数据库备份和全部 ERP 原始导出未纳入；保留的两个查询样例用于离线回归。恢复业务现场还需要单独迁移数据库。
+```bash
+bash backend/integrations/node-red/run_local.sh
+```
 
-## 版本
+## 开发约定
 
-`master` 和 `lj` 从同一份第一版提交开始，Git 标签为 `第一版`。
+- 页面、样式和交互集中放在 `frontend/`，API 请求通过现有客户端封装。
+- 后端路由放在 `app/api/`，业务规则放在 `app/services/`，排程计算放在 `app/scheduling/`。
+- 集成适配器放在 `backend/integrations/`，数据库变更放在 `backend/sql/`。
+- 地址和账号从运行配置读取，业务数据通过后端接口维护。
+- 仓库只保留业务代码、必要资源和本地启动说明。
