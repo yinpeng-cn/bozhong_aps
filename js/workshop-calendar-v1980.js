@@ -1,0 +1,254 @@
+(function(){
+  'use strict';
+  const $=id=>document.getElementById(id);
+  const pad=n=>String(n).padStart(2,'0');
+  const dateKey=d=>`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+  const escapeHtml=v=>String(v??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+  const shiftEndLabel=s=>s.end==='00:00'?'24:00':(s.end<=s.start?`次日${s.end}`:s.end);
+  const typeLabel={normal:'正常生产',special:'特殊班次',stop:'停产',holiday:'节假日'};
+  const workshops=['印刷车间','机械车间','制袋车间','包装车间'];
+  // 与页面下拉框的默认值保持一致，避免首次渲染时只显示“全厂”模板。
+  const state={panel:'calendar',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),workshop:'印刷车间',status:'',query:'',selected:new Set(),modalAction:'',editingId:null};
+
+  let shiftTemplates=[];
+  const generateShiftCode=()=>{let n=shiftTemplates.length+1,code='';do{code=`SHIFT-${String(n++).padStart(3,'0')}`;}while(shiftTemplates.some(x=>x.id===code));return code;};
+  // Keep a self-contained copy of the selected template on the option.  This
+  // avoids losing the shift details when a calendar refresh replaces the
+  // runtime template array while the date dialog is open.
+  function selectedShiftTemplate(selectId){
+    const select=$(selectId),value=String(select?.value||'').trim();
+    if(!value)return null;
+    const found=shiftTemplates.find(item=>String(item.id||'').trim()===value);
+    if(found)return found;
+    const raw=select?.selectedOptions?.[0]?.dataset?.templateShifts;
+    if(!raw)return null;
+    try{return {id:value,shifts:JSON.parse(raw)};}catch(_error){return null;}
+  }
+
+  let exceptions={};
+  let shutdownPlans=[];
+  let logs=[];
+  let toastTimer=0;
+  function showToast(msg){const t=$('calendarToast');t.textContent=msg;t.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('show'),1900);}
+  function setPanel(name){state.panel=name;document.querySelectorAll('.calendar-inner-tab').forEach(x=>x.classList.toggle('active',x.dataset.panel===name));document.querySelectorAll('.calendar-panel').forEach(x=>x.classList.toggle('active',x.dataset.panel===name));renderCurrent();}
+  function currentExceptions(){if(!exceptions[state.workshop])exceptions[state.workshop]={};return exceptions[state.workshop];}
+  function defaultDayInfo(date){
+    return {type:'normal',label:'待配置日历',shifts:[],remark:'该日期未登记工作日历，算法不提供产能'};
+
+  }
+  function renderCalendar(){
+    const y=state.month.getFullYear(),m=state.month.getMonth();
+    $('calendarMonthTitle').textContent=`${y}年${m+1}月`;
+    const first=new Date(y,m,1);const mondayIndex=(first.getDay()+6)%7;const start=new Date(y,m,1-mondayIndex);
+    const todayKey=dateKey(new Date());let html='';let monthDays=0;
+    for(let i=0;i<42;i++){
+      const d=new Date(start);d.setDate(start.getDate()+i);const key=dateKey(d);const inMonth=d.getMonth()===m;
+      if(!inMonth){
+        html+=`<div class="calendar-day other-month calendar-day-blank" data-in-month="0" aria-hidden="true"></div>`;
+        continue;
+      }
+      const info=currentExceptions()[key]||defaultDayInfo(d);monthDays++;
+      const hay=`${key} ${info.label} ${info.shifts.join(' ')} ${info.remark}`.toLowerCase();
+      const queryMatch=!state.query||hay.includes(state.query.toLowerCase());const statusMatch=!state.status||typeLabel[info.type]===state.status;
+      const cls=['calendar-day',info.type,d.getDay()===0||d.getDay()===6?'weekend':'',state.selected.has(key)?'selected':'',key===todayKey?'today':'',queryMatch&&statusMatch?'':'filtered-out'].filter(Boolean).join(' ');
+      html+=`<div class="${cls}" data-date="${key}" data-in-month="1" title="${escapeHtml(info.remark||info.label)}"><span class="day-number">${d.getDate()}</span><span class="day-state">${escapeHtml(info.label)}</span><div class="day-shifts">${info.shifts.slice(0,2).map(s=>`<div class="day-shift-line">${escapeHtml(s)}</div>`).join('')}</div></div>`;
+    }
+    $('calendarGrid').innerHTML=html;$('calendarSearchMeta').textContent=`${state.workshop} · ${y}年${m+1}月 · ${monthDays}天`;
+    updateSelectedText();
+  }
+  function updateSelectedText(){const n=state.selected.size;$('selectedDateCount').textContent=n?`已选择 ${n} 个日期`:'未选择日期';}
+  function renderShifts(){
+    const q=state.query.toLowerCase();const rows=shiftTemplates.filter(x=>(!q||JSON.stringify(x).toLowerCase().includes(q))&&(x.scope==='全厂'||x.scope===state.workshop));
+    $('shiftTemplateBody').innerHTML=rows.map(x=>`<tr><td><div class="table-main">${escapeHtml(x.id)}</div><div class="table-sub">${escapeHtml(x.name)}</div></td><td>${escapeHtml(x.scope)}</td><td><div class="shift-lines">${x.shifts.map(s=>`<span><span class="shift-tag">${escapeHtml(s.name)}</span>${escapeHtml(s.start)}—${escapeHtml(shiftEndLabel(s))} · 休${s.break}分</span>`).join('')}</div></td><td>${x.hours} 小时</td><td>${x.overnight?'是':'否'}</td><td>${escapeHtml(x.effective)}</td><td><span class="status-pill ${x.active?'active':'closed'}">${x.active?'启用':'停用'}</span></td><td class="shift-actions"><button class="link-btn" data-edit-shift="${x.id}">编辑</button><button class="link-btn" data-copy-shift="${x.id}">复制</button><button class="link-btn danger" data-delete-shift="${x.id}">删除</button></td></tr>`).join('')||'<tr><td colspan="8">暂无匹配班次模板</td></tr>';
+    $('shiftActiveCount').textContent=shiftTemplates.filter(x=>x.active).length;$('shiftOvernightCount').textContent=shiftTemplates.filter(x=>x.overnight).length;if($('shiftWorkshopCount'))$('shiftWorkshopCount').textContent=workshops.length;$('calendarSearchMeta').textContent=`当前显示 ${rows.length} 套班次模板`;
+  }
+  function renderShutdowns(){
+    const q=state.query.toLowerCase();const rows=shutdownPlans.filter(x=>(!q||JSON.stringify(x).toLowerCase().includes(q))&&x.workshop===state.workshop);
+    $('shutdownBody').innerHTML=rows.map(x=>`<tr><td><div class="table-main">${escapeHtml(x.id)}</div></td><td>${escapeHtml(x.workshop)}</td><td>${escapeHtml(x.start)}</td><td>${escapeHtml(x.end)}</td><td>${escapeHtml(x.shifts)}</td><td>${escapeHtml(x.reason)}</td><td>${x.affected?`<span class="status-pill risk">${x.affected}条</span>`:'0条'}</td><td><span class="status-pill ${x.status==='已结束'?'closed':'pending'}">${escapeHtml(x.status)}</span></td><td><button class="link-btn" data-edit-stop="${x.id}">编辑</button><button class="link-btn" data-impact-stop="${x.id}">影响任务</button></td></tr>`).join('')||'<tr><td colspan="9">暂无匹配停产计划</td></tr>';
+    $('calendarSearchMeta').textContent=`当前显示 ${rows.length} 条停产计划`;
+  }
+  function renderLogs(){
+    const q=state.query.toLowerCase(),type=$('logTypeFilter').value;const rows=logs.filter(x=>x.server===true&&(!q||JSON.stringify(x).toLowerCase().includes(q))&&(!type||x.type===type));
+    $('calendarLogBody').innerHTML=rows.map(x=>`<tr><td>${escapeHtml(x.time)}</td><td>${escapeHtml(x.type)}</td><td>${escapeHtml(x.object)}</td><td>${escapeHtml(x.summary)}</td><td>${escapeHtml(x.user)}</td><td><span class="status-pill active">${escapeHtml(x.result)}</span></td><td>${escapeHtml(x.trace)}</td></tr>`).join('')||'<tr><td colspan="7">暂无匹配变更记录</td></tr>';
+    $('calendarSearchMeta').textContent=`当前显示 ${rows.length} 条变更记录`;
+  }
+  function renderCurrent(){
+    $('calendarSearchWrap').classList.toggle('has-value',Boolean(state.query));
+    if(state.panel==='calendar')renderCalendar();else if(state.panel==='shift')renderShifts();else if(state.panel==='shutdown')renderShutdowns();else renderLogs();
+  }
+  async function refreshAuditLogs(){
+    try{
+      const data=await window.BZApi?.request('/aps/audit');
+      logs=(data?.items||[]).filter(x=>['CALENDAR','SHIFT','SHUTDOWN'].some(k=>String(x.c_action_code||'').includes(k))||String(x.c_business_type||'').includes('calendar')).map(x=>({server:true,time:x.d_create_time||'—',type:x.c_action_code||'—',object:x.c_business_id||'—',summary:(x.j_after_data||{}).summary||x.c_result_status||'—',user:x.c_operator_id||'—',result:x.c_result_status||'—',trace:x.c_log_id||'—'}));
+      if(state.panel==='log')renderLogs();
+    }catch(_error){ /* 保留未提交草稿并显示空态，不伪造服务端历史 */ }
+  }
+
+  function openModal(title,subtitle,action,html,editingId){state.modalAction=action;state.editingId=editingId||null;$('calendarModalTitle').textContent=title;$('calendarModalSubtitle').textContent=subtitle||'';$('calendarModalBody').innerHTML=html;$('calendarModal').classList.add('open');$('calendarModalMask').classList.add('open');$('calendarModal').setAttribute('aria-hidden','false');}
+  function closeModal(){$('calendarModal').classList.remove('open');$('calendarModalMask').classList.remove('open');$('calendarModal').setAttribute('aria-hidden','true');}
+  function batchDateModal(){
+    const selected=[...state.selected].sort();const selectedText=selected.length?`已选择 ${selected.length} 个日期：${selected.slice(0,4).join('、')}${selected.length>4?'…':''}`:'未预选日期，请填写日期范围';
+    openModal('批量设置日期','特殊日期将覆盖车间默认班次','batch-date',`<div class="form-grid"><div class="form-row full"><div class="date-range-display">${escapeHtml(selectedText)}</div></div>${selected.length?'':`<div class="form-row"><label class="form-label"><em>*</em>开始日期</label><input class="form-control" id="batchStartDate" type="date" value=""></div><div class="form-row"><label class="form-label"><em>*</em>结束日期</label><input class="form-control" id="batchEndDate" type="date" value=""></div>`}<div class="form-row"><label class="form-label"><em>*</em>日期类型</label><select class="form-control" id="batchDateType"><option value="normal">正常生产</option><option value="special" selected>特殊班次</option><option value="holiday">节假日</option><option value="stop">车间停产</option></select></div><div class="form-row"><label class="form-label">引用班次模板</label><select class="form-control" id="batchShiftTemplate">${shiftTemplates.filter(x=>x.active&&(x.scope==='全厂'||x.scope===state.workshop)).map(x=>`<option value="${escapeHtml(x.id)}" data-template-shifts="${escapeHtml(JSON.stringify(x.shifts||[]))}">${escapeHtml(x.name)}</option>`).join('')}</select></div><div class="form-row full"><label class="form-label">启用班次</label><div class="check-line"><label><input checked id="batchShift1" type="checkbox">第一班/白班</label><label><input checked id="batchShift2" type="checkbox">第二班/中班</label><label><input checked id="batchShift3" type="checkbox">第三班/夜班</label></div></div><div class="form-row full"><label class="form-label">设置原因</label><input class="form-control" id="batchDateRemark" value="" maxlength="80"></div><div class="form-tip">保存后会检查受影响的已预排和已正式排产任务；系统只标记冲突并纳入下一次滚动重排或人工调整，不自动删除已有计划。</div></div>`);
+  }
+  function shiftModal(item,asCopy=false){
+    const isNew=!item||asCopy;
+    const x=item||{id:generateShiftCode(),name:'',scope:state.workshop,shifts:[],active:true,effective:''};
+    if(asCopy)x.id=generateShiftCode();
+    const second=x.shifts[1]||null,third=x.shifts[2]||null;
+    const inputTime=value=>value==='24:00'?'00:00':(value||'');
+    const effectiveStart=String(x.effective||'').match(/\d{4}-\d{2}-\d{2}/)?.[0]||'';
+    const breakMinutes=x.shifts[0]?.break??30;
+    openModal(item?'编辑班次模板':'新增班次模板','模板编码由系统自动生成；班次由车间日历统一定义，排产只落到设备',item?'edit-shift':'add-shift',`<div class="form-grid"><div class="form-row"><label class="form-label"><em>*</em>模板编码</label><input class="form-control" id="shiftCode" value="${escapeHtml(x.id)}" ${item?'readonly':''}></div><div class="form-row"><label class="form-label"><em>*</em>模板名称</label><input class="form-control" id="shiftName" value="${escapeHtml(x.name)}"></div><div class="form-row"><label class="form-label">适用范围</label><select class="form-control" id="shiftScope">${['全厂',...workshops].map(w=>`<option ${w===x.scope?'selected':''}>${escapeHtml(w)}</option>`).join('')}</select></div><div class="form-row"><label class="form-label">生效日期</label><input class="form-control" id="shiftEffective" type="date" value="${effectiveStart}"></div><div class="form-row"><label class="form-label"><em>*</em>班次1名称</label><input class="form-control" id="shift1Name" value="${escapeHtml(x.shifts[0]?.name||'')}"></div><div class="form-row"><label class="form-label"><em>*</em>班次1时间</label><div class="check-line"><input class="form-control" style="width:110px" id="shift1Start" type="time" value="${inputTime(x.shifts[0]?.start||'')}"><span>—</span><input class="form-control" style="width:110px" id="shift1End" type="time" value="${inputTime(x.shifts[0]?.end||'')}"></div></div><div class="form-row"><label class="form-label">班次2名称（可选）</label><input class="form-control" id="shift2Name" value="${escapeHtml(second?.name||(item?'':'中班'))}" placeholder="单班模板请留空"></div><div class="form-row"><label class="form-label">班次2时间</label><div class="check-line"><input class="form-control" style="width:110px" id="shift2Start" type="time" value="${inputTime(second?.start||(item?'':'16:00'))}"><span>—</span><input class="form-control" style="width:110px" id="shift2End" type="time" value="${inputTime(second?.end||(item?'':'00:00'))}"></div></div><div class="form-row"><label class="form-label">班次3名称（可选）</label><input class="form-control" id="shift3Name" value="${escapeHtml(third?.name||'')}" placeholder="两班模板请留空"></div><div class="form-row"><label class="form-label">班次3时间</label><div class="check-line"><input class="form-control" style="width:110px" id="shift3Start" type="time" value="${inputTime(third?.start||'00:00')}"><span>—</span><input class="form-control" style="width:110px" id="shift3End" type="time" value="${inputTime(third?.end||'')}"></div></div><div class="form-row"><label class="form-label">每班休息</label><input class="form-control" id="shiftBreak" type="number" min="0" value="${breakMinutes}"></div><div class="form-row"><label class="form-label">状态</label><select class="form-control" id="shiftActive"><option value="1" ${x.active?'selected':''}>启用</option><option value="0" ${!x.active?'selected':''}>停用</option></select></div><div class="form-tip">班次2、班次3为可选项；结束时间早于或等于开始时间时，系统按跨日班次处理。</div></div>`,x.id);
+    const codeInput=$('shiftCode');codeInput.readOnly=true;codeInput.classList.add('readonly-code');codeInput.closest('.form-row').querySelector('.form-label').innerHTML='模板编码（系统自动生成）';
+    $('calendarModalSubtitle').textContent='模板编码由系统自动生成，班次模板由车间日历统一定义';
+    if(isNew){state.modalAction='add-shift';state.editingId=null;$('calendarModalTitle').textContent='新增班次模板';}
+  }
+  function stopModal(item){
+    const today=new Date().toISOString().slice(0,10);
+    const x=item||{id:`STOP-${Date.now().toString().slice(-6)}`,workshop:state.workshop,start:`${today} 08:00`,end:`${today} 18:00`,shifts:'',reason:''};
+    const toLocal=s=>s.replace(' ','T');
+    openModal(item?'编辑停产计划':'新增停产计划','仅维护车间级停产；设备维修、保养和故障请在“设备与能力”维护',item?'edit-stop':'add-stop',`<div class="form-grid"><div class="form-row"><label class="form-label"><em>*</em>计划编号</label><input class="form-control" id="stopCode" value="${escapeHtml(x.id)}" ${item?'readonly':''}></div><div class="form-row"><label class="form-label"><em>*</em>车间</label><select class="form-control" id="stopWorkshop">${workshops.map(w=>`<option ${w===x.workshop?'selected':''}>${escapeHtml(w)}</option>`).join('')}</select></div><div class="form-row"><label class="form-label"><em>*</em>开始时间</label><input class="form-control" id="stopStart" type="datetime-local" value="${toLocal(x.start)}"></div><div class="form-row"><label class="form-label"><em>*</em>结束时间</label><input class="form-control" id="stopEnd" type="datetime-local" value="${toLocal(x.end)}"></div><div class="form-row"><label class="form-label">影响班次</label><select class="form-control" id="stopShifts"><option ${x.shifts==='全部班次'?'selected':''}>全部班次</option><option>早班</option><option>中班</option><option>夜班</option><option>指定时间段</option></select></div><div class="form-row"><label class="form-label"><em>*</em>停产原因</label><input class="form-control" id="stopReason" value="${escapeHtml(x.reason)}"></div><div class="form-row full"><label class="form-label">备注</label><input class="form-control" id="stopRemark" value="保存前检查受影响排产任务"></div><div class="form-tip">停产计划优先于班次模板。若影响已排任务，系统展示任务清单和冲突，不静默删除或自动改排。</div></div>`,x.id);
+  }
+
+  function rangeDates(start,end){const out=[];if(!start||!end)return out;let d=new Date(start+'T00:00:00'),e=new Date(end+'T00:00:00');if(d>e)return out;while(d<=e&&out.length<366){out.push(dateKey(d));d.setDate(d.getDate()+1);}return out;}
+  function timeMinutes(t){const [h,m]=t.split(':').map(Number);return h*60+m;}
+  function syncRuntimeRule(workshop,key,type,template){
+    if(!window.BZWorkshopCalendar?.setDateRule)return;
+    if(type==='normal'){window.BZWorkshopCalendar.clearDateRule?.(workshop,key);return;}
+    if(type==='holiday'||type==='stop'){window.BZWorkshopCalendar.setDateRule(workshop,key,{type,label:typeLabel[type],available:false});return;}
+    if(template?.shifts?.length){window.BZWorkshopCalendar.setDateRule(workshop,key,{start:template.shifts[0].start,end:template.shifts[template.shifts.length-1].end,type:'special',label:'特殊班次',available:true,periods:template.shifts});}
+  }
+  function syncAdjustmentCalendarFromRuntime(){
+    const runtime=window.BZWorkshopCalendar?.special||{};
+    workshops.forEach(workshop=>{
+      if(!exceptions[workshop])exceptions[workshop]={};
+      Object.keys(exceptions[workshop]).forEach(key=>{if(exceptions[workshop][key]?.source==='result-adjust')delete exceptions[workshop][key];});
+      Object.entries(runtime[workshop]||{}).forEach(([key,rule])=>{
+        if(rule?.source==='result-adjust'){exceptions[workshop][key]={type:'special',label:rule.label||'排产调整加班',shifts:[`${rule.shiftName||'加班班'} ${rule.start||''}—${rule.end||''}`],remark:rule.remark||'排产结果人工调整回写',source:'result-adjust'};return;}
+        if(!exceptions[workshop][key])exceptions[workshop][key]={type:rule.available===false?'stop':'special',label:rule.label||'特殊班次',shifts:[`${rule.shiftName||''} ${rule.start||''}—${rule.end||''}`],remark:rule.remark||'车间日历特殊日期'};
+      });
+    });
+    if(state.panel==='calendar')renderCalendar();
+  }
+  function applyAdjustmentOvertime(workshop,key,start,end,meta={}){
+    if(!workshop||!key||!end)return false;
+    if(!exceptions[workshop])exceptions[workshop]={};
+    const label=meta.label||'排产调整加班';
+    const remark=meta.remark||`排产结果人工调整触发：${meta.order||'任务'} ${meta.process||''}`.trim();
+    window.BZWorkshopCalendar?.setDateRule?.(workshop,key,{start:start||'',end,type:'special',label,available:true,source:'result-adjust',remark,shiftName:'加班班'});
+    exceptions[workshop][key]={type:'special',label,shifts:[`加班班 ${start||''}—${end}`],remark,source:'result-adjust'};
+    logs.unshift({time:meta.time||new Date().toISOString(),type:'日期设置',object:`${workshop} / ${key.slice(5)}`,summary:`排产人工调整回写特殊班次 ${start||''}—${end}${meta.order?`；关联${meta.order} ${meta.process||''}`:''}`,user:meta.user||(window.BZCurrentUser?.displayName||'—'),result:'成功',trace:meta.trace||`TR-ADJ-${Date.now().toString().slice(-4)}`});
+    if(state.panel==='calendar'&&state.workshop===workshop)renderCalendar();
+    return true;
+  }
+  function addAdjustmentCalendarLog(entry={}){
+    logs.unshift({time:entry.time||new Date().toISOString(),type:entry.type||'日期设置',object:entry.object||'排产调整',summary:entry.summary||'排产调整同步车间日历',user:entry.user||(window.BZCurrentUser?.displayName||'—'),result:entry.result||'成功',trace:entry.trace||`TR-ADJ-${Date.now().toString().slice(-4)}`});
+    if(state.panel==='log')renderLogs();
+  }
+
+  async function persistCalendarDates(dates){
+    const defaultTemplate=shiftTemplates.find(x=>x.active&&(x.scope===state.workshop||x.scope==='全厂'));
+    const items=(dates||[]).map(key=>{const rule=currentExceptions()[key]||{type:'normal',shifts:[],remark:''};const rawShifts=(rule.shifts?.length?rule.shifts:((rule.type==='normal'?defaultTemplate?.shifts:[])||[]).map(s=>`${s.name} ${s.start}—${s.end==='00:00'?'24:00':s.end}`));const periods=rawShifts.map(raw=>{const m=String(raw).match(/(?:^|\s)(\d{2}:\d{2})[—-](\d{2}:\d{2}|24:00)/);return {name:String(raw).split(' ')[0]||'班次',start:m?.[1]||'',end:m?.[2]==='24:00'?'00:00':(m?.[2]||''),break:0};});return {calendarId:`${state.workshop}-${key}`,workshopCode:state.workshop,calendarDate:key,workPeriods:periods,workingDay:rule.type!=='holiday'&&rule.type!=='stop',exception:{type:rule.type,label:rule.label,remark:rule.remark}};});
+    if(items.length) await window.BZApi.request('/integration/erp/calendar/sync',{method:'POST',body:JSON.stringify({batchId:`CAL-${Date.now()}`,items})});
+  }
+  async function persistTemplates(){const isoLocal=v=>{const s=String(v||'');return s.includes('T')?`${s}:00+08:00`:`${s.replace(' ','T')}:00+08:00`;};await window.BZApi.request('/integration/calendar/templates',{method:'POST',body:JSON.stringify({shiftTemplates,shutdownPlans:shutdownPlans.map(x=>({...x,start:isoLocal(x.start),end:isoLocal(x.end)}))})});}
+
+  async function handleConfirm(){
+    if(state.modalAction==='batch-date'){
+      const dates=state.selected.size?[...state.selected]:rangeDates($('batchStartDate')?.value,$('batchEndDate')?.value);if(!dates.length){showToast('请选择日期或填写有效日期范围');return;}
+      const type=$('batchDateType').value,template=selectedShiftTemplate('batchShiftTemplate');let shifts=[];
+      if(type==='holiday')shifts=['无生产班次'];else if(type==='stop')shifts=['全日停产'];else if(template){const selectedFlags=[$('batchShift1')?.checked,$('batchShift2')?.checked,$('batchShift3')?.checked];shifts=template.shifts.filter((_,i)=>selectedFlags[i]!==false).map(s=>`${s.name} ${s.start}—${s.end==='00:00'?'24:00':s.end}`);if(!shifts.length)shifts=template.shifts.slice(0,1).map(s=>`${s.name} ${s.start}—${s.end}`);}
+      dates.forEach(key=>{if(type==='normal')delete currentExceptions()[key];else currentExceptions()[key]={type,label:type==='special'?'特殊班次':typeLabel[type],shifts,remark:$('batchDateRemark').value||'批量日期设置'};syncRuntimeRule(state.workshop,key,type,template);});
+      try { await persistCalendarDates(dates); await refreshAuditLogs(); } catch(error) { showToast(error.message||'日历保存失败'); return; }
+      state.selected.clear();closeModal();renderCalendar();showToast(`已设置 ${dates.length} 个日期`);return;
+    }
+    if(state.modalAction==='add-shift'||state.modalAction==='edit-shift'){
+      const id=$('shiftCode').value.trim(),name=$('shiftName').value.trim();if(!id||!name){showToast('请填写模板编码和名称');return;}
+      if(state.modalAction==='add-shift'&&shiftTemplates.some(x=>x.id===id)){showToast('模板编码已存在，请更换编码');return;}
+      const b=Math.max(0,Number($('shiftBreak').value||0));
+      const s1={name:$('shift1Name').value.trim(),start:$('shift1Start').value,end:$('shift1End').value,break:b};
+      if(!s1.name||!s1.start||!s1.end){showToast('请完整填写班次1名称和时间');return;}
+      const s2name=$('shift2Name').value.trim(),s2start=$('shift2Start').value,s2end=$('shift2End').value,shifts=[s1];
+      if(s2name){if(!s2start||!s2end){showToast('请完整填写班次2时间，或清空班次2名称');return;}shifts.push({name:s2name,start:s2start,end:s2end,break:b});}
+      const s3name=$('shift3Name').value.trim(),s3start=$('shift3Start').value,s3end=$('shift3End').value;
+      if(s3name){if(!s2name){showToast('请先填写班次2，再填写班次3');return;}if(!s3start||!s3end){showToast('请完整填写班次3时间，或清空班次3名称');return;}shifts.push({name:s3name,start:s3start,end:s3end,break:b});}
+      let total=0,overnight=false;shifts.forEach(s=>{let a=timeMinutes(s.start),z=timeMinutes(s.end);if(z<=a){z+=1440;overnight=true;}total+=Math.max(0,z-a-s.break);});
+      const next={id,name,scope:$('shiftScope').value,shifts,hours:Math.round(total/6)/10,overnight,effective:`${$('shiftEffective').value} — 长期`,active:$('shiftActive').value==='1'};
+      const idx=shiftTemplates.findIndex(x=>x.id===state.editingId||x.id===id);if(idx>=0)shiftTemplates[idx]=next;else shiftTemplates.push(next);
+      try{await persistTemplates(); await refreshAuditLogs();}catch(error){showToast(error.message||'班次模板保存失败');return;} closeModal();setPanel('shift');showToast('班次模板已保存');return;
+    }
+    if(state.modalAction==='add-stop'||state.modalAction==='edit-stop'){
+      const id=$('stopCode').value.trim(),start=$('stopStart').value,end=$('stopEnd').value,reason=$('stopReason').value.trim();if(!id||!start||!end||!reason){showToast('请填写完整停产计划');return;}if(new Date(end)<=new Date(start)){showToast('结束时间必须晚于开始时间');return;}
+      const next={id,workshop:$('stopWorkshop').value,start:start.replace('T',' '),end:end.replace('T',' '),shifts:$('stopShifts').value,reason,affected:2,status:'待生效'};const idx=shutdownPlans.findIndex(x=>x.id===state.editingId||x.id===id);if(idx>=0)shutdownPlans[idx]=next;else shutdownPlans.unshift(next);
+      const dkey=start.slice(0,10);if(!exceptions[next.workshop])exceptions[next.workshop]={};exceptions[next.workshop][dkey]={type:'stop',label:'停产计划',shifts:[`${next.shifts}停产`],remark:reason};try{await persistTemplates(); await refreshAuditLogs();}catch(error){showToast(error.message||'停产计划保存失败');return;} closeModal();setPanel('shutdown');showToast('停产计划已保存');return;
+    }
+    closeModal();
+  }
+
+  $('calendarInnerTabs').addEventListener('click',e=>{const b=e.target.closest('.calendar-inner-tab');if(b)setPanel(b.dataset.panel);});
+  $('calendarSearchInput').addEventListener('input',e=>{state.query=e.target.value.trim();renderCurrent();});
+  $('calendarClearSearch').addEventListener('click',()=>{$('calendarSearchInput').value='';state.query='';$('calendarSearchInput').focus();renderCurrent();});
+  $('calendarWorkshopFilter').addEventListener('change',e=>{state.workshop=e.target.value;state.selected.clear();renderCurrent();});
+  $('calendarStatusFilter').addEventListener('change',e=>{state.status=e.target.value;renderCurrent();});
+  $('prevMonthBtn').addEventListener('click',()=>{state.month=new Date(state.month.getFullYear(),state.month.getMonth()-1,1);state.selected.clear();renderCalendar();});
+  $('nextMonthBtn').addEventListener('click',()=>{state.month=new Date(state.month.getFullYear(),state.month.getMonth()+1,1);state.selected.clear();renderCalendar();});
+  $('todayMonthBtn').addEventListener('click',()=>{const now=new Date();state.month=new Date(now.getFullYear(),now.getMonth(),1);state.selected.clear();renderCalendar();});
+  $('calendarGrid').addEventListener('click',e=>{const cell=e.target.closest('.calendar-day');if(!cell||cell.dataset.inMonth!=='1')return;const key=cell.dataset.date;if(e.shiftKey){state.selected.has(key)?state.selected.delete(key):state.selected.add(key);}else{state.selected.clear();state.selected.add(key);}renderCalendar();});
+  $('batchDateBtn').addEventListener('click',batchDateModal);$('quickBatchBtn').addEventListener('click',batchDateModal);
+  $('addShiftBtn').addEventListener('click',()=>shiftModal(null));document.querySelector('[data-open-shift]').addEventListener('click',()=>shiftModal(null));
+  $('addShutdownBtn').addEventListener('click',()=>stopModal(null));document.querySelector('[data-open-shutdown]').addEventListener('click',()=>stopModal(null));
+  $('shiftTemplateBody').addEventListener('click',e=>{const id=e.target.closest('[data-edit-shift]')?.dataset.editShift;if(id)shiftModal(shiftTemplates.find(x=>x.id===id));const copy=e.target.closest('[data-copy-shift]')?.dataset.copyShift;if(copy){const src=shiftTemplates.find(x=>x.id===copy);if(src)shiftModal({...src,name:`${src.name}副本`,shifts:src.shifts.map(s=>({...s}))},true);}const remove=e.target.closest('[data-delete-shift]')?.dataset.deleteShift;if(remove){const item=shiftTemplates.find(x=>x.id===remove);if(item&&window.confirm(`确认删除班次模板“${item.name}（${item.id}）”吗？\n删除后，已引用该模板的历史日历记录不受影响。`)){window.BZApi.request(`/integration/calendar/templates/shift/${encodeURIComponent(item.id)}`,{method:'DELETE'}).then(async()=>{shiftTemplates.splice(shiftTemplates.indexOf(item),1);await refreshAuditLogs();renderShifts();showToast('班次模板已删除')}).catch(error=>showToast(error.message||'删除失败'));}}});
+  $('shutdownBody').addEventListener('click',e=>{const id=e.target.closest('[data-edit-stop]')?.dataset.editStop;if(id)stopModal(shutdownPlans.find(x=>x.id===id));const impact=e.target.closest('[data-impact-stop]')?.dataset.impactStop;if(impact){const x=shutdownPlans.find(p=>p.id===impact);openModal('受影响任务',impact,'impact',`<div class="date-range-display">${escapeHtml(x.reason)}：当前检测到 ${x.affected} 条已预排或已正式排产任务。</div><div class="form-tip" style="margin-top:12px">实际系统将列出工单、工序、设备和原时间窗，并提供跳转排产结果或纳入下一次滚动重排；不会自动删除计划。</div>`);}});
+  $('logTypeFilter').addEventListener('change',renderLogs);$('exportLogBtn').addEventListener('click',()=>exportCurrent(true));
+  $('syncCalendarBtn').addEventListener('click',async()=>{try{await persistCalendarDates(Object.keys(currentExceptions()));await refreshAuditLogs();showToast('车间日历已同步至后端');}catch(error){showToast(error.message||'车间日历同步失败');}});
+  $('refreshCalendarBtn').addEventListener('click',()=>{renderCurrent();showToast('车间日历数据已刷新');});
+  function exportCurrent(logOnly){let rows;if(logOnly||state.panel==='log')rows=[['时间','类型','对象','变更摘要','操作人/来源','结果','追踪号'],...logs.filter(x=>x.server===true).map(x=>[x.time,x.type,x.object,x.summary,x.user,x.result,x.trace])];else if(state.panel==='shift')rows=[['模板编码','模板名称','适用范围','班次明细','有效工时','跨日','状态'],...shiftTemplates.map(x=>[x.id,x.name,x.scope,x.shifts.map(s=>`${s.name} ${s.start}-${s.end}`).join('|'),x.hours,x.overnight?'是':'否',x.active?'启用':'停用'])];else if(state.panel==='shutdown')rows=[['计划编号','车间','开始','结束','影响班次','原因','状态'],...shutdownPlans.map(x=>[x.id,x.workshop,x.start,x.end,x.shifts,x.reason,x.status])];else rows=[['日期','车间','日期类型','班次','原因'],...Object.entries(currentExceptions()).map(([k,v])=>[k,state.workshop,typeLabel[v.type],v.shifts.join('|'),v.remark])];const csv='\ufeff'+rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=`车间日历_${state.panel}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);showToast('已导出当前页面数据');}
+  $('exportCalendarBtn').addEventListener('click',()=>exportCurrent(false));
+  ['calendarModalClose','calendarModalCancel','calendarModalMask'].forEach(id=>$(id).addEventListener('click',closeModal));$('calendarModalConfirm').addEventListener('click',handleConfirm);
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();});
+
+  async function loadBackendCalendar(){
+    try {
+      const [result,templates]=await Promise.all([window.BZApi?.request('/integration/calendar'),window.BZApi?.request('/integration/calendar/templates')]);
+      // 旧前道日历保持原编码，不作为新车间的产能。
+      const canonicalWorkshop=shop=>String(shop||'');
+      const templateRows=(templates?.shiftTemplates||[]).map(x=>({...x,id:x.c_shift_id,name:x.c_shift_name,scope:x.c_scope,shifts:x.j_shifts||[],hours:Number(x.n_hours)||0,overnight:x.b_overnight,active:x.b_active,effective:String(x.d_effective_date||'')}));
+      const templateFor=(shop,date)=>templateRows.filter(x=>x.active&&(x.scope===shop||x.scope==='全厂')&&x.shifts?.length&&(!x.effective||x.effective<=date)).sort((a,b)=>Number(b.scope===shop)-Number(a.scope===shop)||String(b.effective).localeCompare(String(a.effective))||String(b.id).localeCompare(String(a.id)))[0];
+      const actualShops=[...new Set((result?.items||[]).map(x=>x.c_workshop_code).filter(w=>w&&w!=='待配置'))];
+      actualShops.forEach(shop=>{if(!workshops.includes(shop))workshops.push(shop)});
+      const workshopFilter=$('calendarWorkshopFilter');
+      workshopFilter.innerHTML=workshops.map(w=>`<option ${w===state.workshop?'selected':''}>${escapeHtml(w)}</option>`).join('');
+      const next={};
+      (result?.items||[]).forEach(row=>{
+        const shop=canonicalWorkshop(row.c_workshop_code); if(!workshops.includes(shop))return;
+        next[shop] ||= {};
+        const date=String(row.d_calendar_date).slice(0,10),rawPeriods=Array.isArray(row.j_work_periods)?row.j_work_periods:[],ex=row.j_exception_data||{};
+        const blocked=row.b_working_day===false||['stop','holiday'].includes(ex.type);
+        const placeholder=rawPeriods.length===1&&String(rawPeriods[0].start||'')==='00:00'&&String(rawPeriods[0].end||'')==='23:59';
+        const current=next[shop][date];
+        // 同一日期存在历史联试记录时，优先保留真实班次；00:00—23:59 只是无班次占位值。
+        if(current&&!current.placeholder)return;
+        let periods=rawPeriods;
+        const template=templateFor(shop,date);
+        if(placeholder&&!blocked&&template?.shifts?.length)periods=template.shifts;
+        next[shop][date]={type:row.b_working_day===false?'holiday':(ex.type||'normal'),label:ex.label||(ex.simulated?'模拟日历 · 待现场确认':'后端日历'),shifts:periods.map(p=>`${p.name||'班次'} ${p.start||''}—${p.end||''}`),remark:ex.remark||ex.assumption||'',placeholder:placeholder&&!template?.shifts?.length};
+        // 日历页面和排产结果页共用同一份运行态规则。之前只更新了日历页
+        // 的 exceptions，结果页仍拿到空 defaults，导致时间轴变成 00:00—00:00。
+        const first=periods[0],last=periods[periods.length-1];
+        if(window.BZWorkshopCalendar?.setDateRule){
+          window.BZWorkshopCalendar.setDateRule(shop,date,{start:first?.start||'00:00',end:last?.end||'00:00',type:blocked?(ex.type||'stop'):(ex.type||'normal'),label:ex.label||(ex.simulated?'模拟日历 · 待现场确认':'后端日历'),available:!blocked,periods});
+        }
+      });
+      exceptions=next;
+      const names=Object.keys(next); if(names.length&&!state.workshop)state.workshop=names[0];
+      shiftTemplates=templateRows;
+      shutdownPlans=(templates?.shutdownPlans||[]).map(x=>({...x,id:x.c_shutdown_id,workshop:x.c_workshop_code,start:String(x.d_start_time||'').replace('T',' ').slice(0,16),end:String(x.d_end_time||'').replace('T',' ').slice(0,16),shifts:x.c_shift_scope,reason:x.c_reason,status:x.c_status}));
+      await refreshAuditLogs(); renderCurrent(); window.dispatchEvent(new CustomEvent('bz:calendar-runtime-updated'));
+    } catch(error){showToast(error.message||'车间日历加载失败');}
+  }
+  renderCurrent();
+  window.addEventListener('bz:login-success',loadBackendCalendar);
+  window.addEventListener('bz:backend-refresh',loadBackendCalendar);
+  if(window.localStorage.getItem('bz.accessToken')) loadBackendCalendar();
+  window.BZCalendarPage=Object.freeze({setPanel,render:renderCurrent,applyAdjustmentOvertime,syncAdjustmentCalendarFromRuntime,addAdjustmentCalendarLog});
+})();

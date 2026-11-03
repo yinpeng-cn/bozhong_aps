@@ -1,0 +1,1 @@
+process_id,route_id,process_code,process_name,sequence_no,standard_duration,duration_unit,predecessor_codes,resource_codes,tool_groups,changeover_minutes,setup_minutes,change_mold_minutes,trial_minutes,cleaning_minutes,line_clear_minutes,source_update_time

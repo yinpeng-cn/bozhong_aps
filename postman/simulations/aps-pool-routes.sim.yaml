@@ -1,0 +1,6 @@
+simulation: aps-pool-routes
+routing: path
+mocks:
+  - name: aps-pool-routes
+    routeKey: aps
+    path: ../mocks/aps-pool-routes

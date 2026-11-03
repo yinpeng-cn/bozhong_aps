@@ -1,0 +1,1456 @@
+.result-tools select,.rolling-tools select{height:30px;border:1px solid #d6dee8;border-radius:4px;background:#fff;padding:0 9px}
+.result-tools b{font-size:14px}.result-v19,.rolling-v19{min-width:980px}.load-board{height:100%;display:flex;flex-direction:column;overflow:hidden}.load-board .panel-title{flex:none}.load-legend{margin-left:auto!important;display:flex;align-items:center;gap:6px!important;color:#758197}.load-legend i{width:9px;height:9px;border-radius:2px;margin-left:9px}.load-legend .normal{background:#2877df}.load-legend .risk{background:#f58003}.load-legend .started{background:#18a06d}.load-gantt{overflow:auto;flex:1;min-height:460px}.load-head,.load-row{display:grid;grid-template-columns:185px repeat(7,minmax(130px,1fr));min-width:1100px}.load-head{position:sticky;top:0;z-index:5;background:#f7f9fc}.load-head>div{height:52px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:center;text-align:center;color:#6f7e94}.load-head small{display:block;color:#9aa5b4;margin-top:3px}.load-row{position:relative}.load-row>div{height:70px;border-right:1px solid #edf1f5;border-bottom:1px solid #edf1f5;background:#fff}.load-row>.load-device{position:sticky;left:0;z-index:3;background:#fafcfe;padding:10px 12px}.load-device b,.load-device small{display:block}.load-device small{margin-top:4px;color:#8996a8}.load-device em{font-style:normal;float:right;color:#1769df}.load-task{position:absolute;top:13px;height:43px;border:0;border-radius:5px;background:#2877df;color:#fff;padding:5px 9px;overflow:hidden;text-align:left;box-shadow:0 2px 7px #183c6b2a;z-index:2}.load-task.risk{background:#f58003}.load-task.started{background:#18a06d}.load-task b,.load-task small{display:block;white-space:nowrap;font-size:10px}.load-task small{opacity:.9;margin-top:3px}.load-empty{display:grid;place-items:center;color:#96a3b3}.rolling-search{height:30px;width:210px;border:1px solid #d6dee8;border-radius:4px;background:#fff;display:flex;align-items:center;padding:0 8px;color:#96a3b4}.rolling-search input{border:0;outline:0;width:100%;margin-left:6px}.actual-overview{display:grid;grid-template-columns:repeat(5,1fr);gap:11px;margin-bottom:12px}.actual-overview article{height:78px;background:#fff;border:1px solid var(--line);border-radius:6px;padding:13px 16px}.actual-overview small,.actual-overview b{display:block}.actual-overview small{color:#8794a6}.actual-overview b{display:inline-block;font-size:23px;margin-top:7px}.actual-overview em{font-style:normal;color:#8b98aa;margin-left:4px}.actual-overview article:nth-child(4) b,.actual-overview article:nth-child(5) b{color:#dc4b57}.actual-layout{display:grid;grid-template-columns:minmax(700px,1fr) 290px;gap:12px}.actual-main .panel-title label{margin-left:auto;color:#718097}.actual-table th,.actual-table td{height:48px}.actual-table td:first-child,.actual-table th:first-child{width:38px;text-align:center}.actual-state{display:inline-block;padding:3px 8px;border-radius:10px;font-size:11px}.actual-state.done{background:#e7f7ef;color:#13865a}.actual-state.gap{background:#fff1df;color:#c47413}.actual-state.missing{background:#edf1f6;color:#6e7a8c}.rolling-qty{font-weight:bold;color:#dd4a58}.rolling-qty.zero{color:#8a96a8;font-weight:normal}.actual-link{border:0;background:transparent;color:var(--blue)}.empty-state{display:none;padding:35px;text-align:center;color:#8d99aa}.rolling-pool{padding-bottom:14px}.rolling-pool .panel-title{display:block;height:auto;padding:14px}.rolling-pool .panel-title span{display:block;margin-top:4px}.rolling-total{text-align:center;padding:22px 0 18px;border-bottom:1px solid var(--line)}.rolling-total small,.rolling-total b{display:block}.rolling-total small{color:#8b98aa}.rolling-total b{font-size:30px;color:#dc4b57;margin-top:7px}.rolling-total em{font-style:normal;color:#8b98aa}.rolling-pool dl{margin:0;padding:8px 14px}.rolling-pool dl div{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px dashed #e4e9f0}.rolling-pool dt{font-size:12px}.rolling-pool dd{font-weight:bold;text-align:right;max-width:155px}.rolling-pool>p{margin:6px 14px 13px;padding:11px;background:#f5f8fc;border-radius:5px;color:#6c7a8f;line-height:1.65}.rolling-pool>p b{display:block;color:#3d4b60}.rolling-pool>button{margin-left:14px;width:calc(100% - 28px)}.actual-timeline{margin-top:12px}.actual-bars{padding:8px 14px 14px}.actual-bar-row{display:grid;grid-template-columns:185px 1fr 62px;gap:12px;align-items:center;padding:9px 0;border-bottom:1px solid #edf1f5}.actual-bar-row label b,.actual-bar-row label small{display:block}.actual-bar-row label small{color:#8b98aa;margin-top:3px}.bar-stack{display:grid;gap:4px}.bar-track{height:8px;background:#edf1f5;border-radius:5px;overflow:hidden}.bar-track i{display:block;height:100%;border-radius:5px}.bar-track.plan i{background:#2877df}.bar-track.actual i{background:#18a06d}.bar-track.gap i{background:#f58003}.actual-bar-row>span{text-align:right;font-weight:bold;color:#6e7c91}.v19-mask{position:fixed;inset:0;background:#10213d66;z-index:105;display:none}.v19-mask.show{display:block}.v19-drawer{position:fixed;right:0;top:0;bottom:0;width:min(680px,90vw);background:#fff;z-index:106;transform:translateX(100%);transition:.24s;display:flex;flex-direction:column;box-shadow:-10px 0 30px #13294930}.v19-drawer.show{transform:none}.v19-drawer header{height:68px;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 18px}.v19-drawer header div{flex:1}.v19-drawer h2,.v19-drawer p{margin:0}.v19-drawer h2{font-size:17px}.v19-drawer p{margin-top:5px;color:#8996a8}.v19-drawer header button{border:0;background:transparent;font-size:22px}.v19-drawer-body{padding:16px;overflow:auto;flex:1}.v19-grid{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--line);border-radius:6px;overflow:hidden}.v19-grid div{padding:12px;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}.v19-grid small,.v19-grid b{display:block}.v19-grid small{color:#8b98aa;margin-bottom:5px}.v19-note{margin-top:14px;padding:13px;background:#f4f8fd;border-radius:6px;line-height:1.7}.rank-list{display:grid;gap:10px}.rank-item{display:grid;grid-template-columns:155px 1fr 48px;align-items:center;gap:10px}.rank-track{height:8px;background:#edf1f5;border-radius:4px}.rank-track i{display:block;height:100%;background:#2877df;border-radius:4px}.rank-item.warn .rank-track i{background:#f58003}.alarm-card{padding:13px;border:1px solid var(--line);border-radius:6px;margin-bottom:10px;line-height:1.65}.alarm-card b{display:block;margin-bottom:4px}.alarm-card.warn{background:#fff9ef;border-color:#f1d6ad}.v19-dialog{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%) scale(.96);width:560px;max-width:90vw;background:#fff;border-radius:8px;z-index:107;display:none;box-shadow:0 20px 60px #10213d50}.v19-dialog.show{display:block;transform:translate(-50%,-50%) scale(1)}.v19-dialog header{padding:17px 19px;border-bottom:1px solid var(--line)}.v19-dialog h3,.v19-dialog p{margin:0}.v19-dialog p{color:#8491a3;margin-top:5px}.v19-dialog-body{padding:18px}.impact-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}.impact-grid div{text-align:center;padding:12px 7px;background:#f5f8fc;border-radius:5px}.impact-grid b,.impact-grid span{display:block}.impact-grid b{font-size:21px}.impact-list{margin-top:13px;border:1px solid var(--line);border-radius:5px}.impact-list div{display:flex;justify-content:space-between;padding:10px 12px;border-bottom:1px solid var(--line)}.impact-list div:last-child{border:0}.v19-dialog footer{padding:13px 18px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:9px}
+@media(max-width:1250px){.actual-layout{grid-template-columns:1fr}.rolling-pool{display:grid;grid-template-columns:220px 1fr;align-items:center}.rolling-pool .panel-title{grid-column:1/-1}.rolling-pool dl{display:grid;grid-template-columns:1fr 1fr}.rolling-pool>p{margin:10px}.rolling-pool>button{width:auto;margin:10px}.actual-overview{grid-template-columns:repeat(3,1fr)}}
+.v20-load-grid{min-width:980px;display:grid;grid-template-columns:150px repeat(7,minmax(112px,1fr));position:relative}.v20-load-grid>div{min-height:50px;border-right:1px solid #edf0f5;border-bottom:1px solid #edf0f5;padding:8px}.v20-day{position:sticky;top:0;z-index:5;background:#f7f9fc;text-align:center;font-weight:600;min-height:44px!important;color:#657086}.v20-day:first-child{left:0;z-index:6}.v20-day small{display:block;color:#8993a3;font-weight:400;margin-top:4px}.v20-device{position:sticky;left:0;z-index:3;background:#fafbfe;font-weight:600}.v20-device b,.v20-device small{display:block}.v20-device small{color:#8993a3;font-weight:400;margin-top:4px}.v20-day-cell{background:#fff}.v20-task{display:block;width:100%;border:0;border-radius:5px;background:#dce9ff;color:#235da9;font-size:11px;padding:5px!important;margin:2px 0;cursor:pointer;text-align:left}.v20-task.risk{background:#ffead1;color:#a75c00}.v20-task.frozen{background:#ddf4e7;color:#19744a}.v20-task b,.v20-task small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.v20-task small{margin-top:3px}
+
+/* V1.9.4: continuous 7-day equipment Gantt with cross-day tasks */
+.v20-load-board{min-width:1180px}.v20-load-head{display:grid;grid-template-columns:170px repeat(7,minmax(135px,1fr));position:sticky;top:0;z-index:8;background:#f7f9fc}.v20-load-head .v20-day{position:static;min-height:54px!important;border-right:1px solid #e6ebf2;border-bottom:1px solid #dfe5ed;padding:8px}.v20-load-head .device-head{position:sticky;left:0;z-index:9}.v20-load-row{display:grid;grid-template-columns:170px minmax(945px,1fr);min-height:76px;border-bottom:1px solid #edf0f5}.v20-load-row .v20-device{position:sticky;left:0;z-index:4;min-height:76px;padding:13px 12px;border-right:1px solid #e6ebf2;background:#fafbfe}.v20-track{position:relative;min-height:76px;background:#fff;overflow:hidden}.v20-track:before{content:"";position:absolute;inset:0;background:linear-gradient(to right,transparent calc(14.2857% - 1px),#edf0f5 calc(14.2857% - 1px),#edf0f5 14.2857%);background-size:14.2857% 100%;pointer-events:none}.v20-gridline{display:none}.v20-track .v20-task{position:absolute;top:17px;height:43px;margin:0!important;padding:6px 9px!important;min-width:72px;z-index:2;box-shadow:0 2px 7px #183c6b16;border:1px solid #c8daf6;white-space:nowrap}.v20-track .v20-task.cross-day{box-shadow:0 3px 9px #183c6b20}.v20-track .v20-task.cross-day:after{content:"跨天";position:absolute;right:5px;top:4px;font-size:9px;font-weight:600;opacity:.78}.v20-track .v20-task.risk{border-color:#f58003}.v20-track .v20-task.frozen{border-color:#bfe2cf}.v20-track .v20-task b,.v20-track .v20-task small{padding-right:24px}.load-gantt{background:#fff}
+
+/* V1.9.6: production-result Gantt visual cleanup */
+.load-gantt,
+.v20-load-board,
+.v20-load-head,
+.v20-load-head .v20-day,
+.v20-load-row .v20-device,
+.v20-track{
+  background:#fff;
+}
+.load-task,
+.v20-track .v20-task,
+.v20-track .v20-task.cross-day{
+  box-shadow:none;
+}
+
+
+/* V1.9.7: click equipment to review all tasks in this scheduling cycle */
+.v20-load-row .v20-device-button{
+  width:170px;
+  border:0;
+  border-right:1px solid #e6ebf2;
+  border-radius:0;
+  appearance:none;
+  text-align:left;
+  cursor:pointer;
+  color:inherit;
+  font:inherit;
+  display:block;
+}
+.v20-load-row .v20-device-button:hover{background:#f6f9fd}
+.v20-load-row .v20-device-button:focus-visible{outline:2px solid #2877df;outline-offset:-2px}
+.v20-device-button em{display:block;margin-top:7px;color:#2877df;font-size:10px;font-style:normal;font-weight:600}
+.v19-drawer:has(.device-task-summary){width:min(780px,calc(100vw - 32px));background:#f5f7fa}
+.v19-drawer:has(.device-task-summary) header{background:#fff}
+.device-task-summary{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.device-task-summary>div{min-width:0;padding:11px 12px;border:1px solid #e1e7f0;border-radius:8px;background:#fff}
+.device-task-summary>div.focus{border-color:#cfe0ff;background:#f7faff}
+.device-task-summary small,.device-task-summary b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.device-task-summary small{color:#909399;font-size:11px}
+.device-task-summary b{margin-top:5px;color:#27364b;font-size:15px}
+.device-task-days{display:grid;gap:12px}
+.device-task-day{overflow:hidden;border:1px solid #dfe6ef;border-radius:9px;background:#fff}
+.device-task-day-head{min-height:52px;padding:8px 13px;display:flex;align-items:center;justify-content:space-between;gap:14px;border-bottom:1px solid #ebeef5;background:#fbfcfe}
+.device-task-day-head>div:first-child>b{display:block;color:#1f2d3d;font-size:14px}
+.device-task-day-head>div:first-child>small{display:block;margin-top:2px;color:#909399;font-size:11px}
+.device-task-day-metrics{display:flex;align-items:center;justify-content:flex-end;gap:14px;flex-wrap:wrap;color:#697586;font-size:12px;white-space:nowrap}
+.device-task-day-metrics span{position:relative}
+.device-task-day-metrics span+span:before{content:"";position:absolute;left:-7px;top:50%;width:1px;height:12px;background:#d9e1ec;transform:translateY(-50%)}
+.device-task-day-metrics b{color:#2f7bff}
+.device-task-table-wrap{overflow-x:auto}
+.device-task-table{width:100%;min-width:760px;border-collapse:collapse;table-layout:fixed;background:#fff}
+.device-task-table th,.device-task-table td{height:40px;padding:0 9px;border-bottom:1px solid #edf1f5;text-align:left;font-size:12px;vertical-align:middle}
+.device-task-table th{height:34px;color:#7b8798;font-weight:700;background:#f8fafc}
+.device-task-table tbody tr:last-child td{border-bottom:0}
+.device-task-table td>small{display:block;margin-top:2px;color:#909399;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.device-task-table td>b,.device-task-table td{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.device-task-time b{display:block;color:#475569;font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.device-task-time small{color:#7b8798!important}
+.device-process-cell{display:inline-flex;align-items:center;gap:7px;max-width:100%}
+.device-process-cell i{width:8px;height:8px;flex:0 0 8px;background:#2877df}
+.device-process-cell b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.device-task-state{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:11px;font-size:10px;white-space:nowrap}
+.device-task-state.normal{background:#e9f1ff;color:#2867b7}
+.device-task-state.risk{background:#fff1df;color:#f58003}
+.device-task-state.started{background:#e6f6ed;color:#198159}
+.device-task-empty{min-height:66px;display:flex;align-items:center;justify-content:center;color:#9aa3b1;font-size:12px;background:#fff}
+@media(max-width:1180px){.device-task-summary{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:900px){.device-task-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.device-task-day-head{align-items:flex-start;flex-direction:column;gap:6px}.device-task-day-metrics{justify-content:flex-start}}
+
+
+/* V1.9.9: extend production-result timeline to Aug 31 and remove horizontal scrolling from equipment task drawer */
+.v20-load-board{min-width:2735px}
+.v20-load-head{grid-template-columns:170px repeat(19,minmax(135px,1fr));background:#fff!important}
+.v20-load-head .v20-day,.v20-day{background:#fff!important}
+.v20-load-row{grid-template-columns:170px minmax(2565px,1fr)}
+.v20-track:before{
+  background:linear-gradient(to right,transparent calc(5.2631579% - 1px),#edf0f5 calc(5.2631579% - 1px),#edf0f5 5.2631579%);
+  background-size:5.2631579% 100%;
+}
+.v19-drawer:has(.device-task-summary){width:min(900px,calc(100vw - 32px));overflow-x:hidden}
+.v19-drawer:has(.device-task-summary) .v19-drawer-body{overflow-y:auto;overflow-x:hidden;max-width:100%}
+.device-task-days,.device-task-day,.device-task-table-wrap{max-width:100%;min-width:0;overflow-x:hidden}
+.device-task-table{width:100%;min-width:0;max-width:100%;table-layout:fixed}
+.device-task-table th,.device-task-table td{min-width:0;max-width:0;overflow:hidden;text-overflow:ellipsis}
+.device-task-table th:nth-child(1),.device-task-table td:nth-child(1){width:25%}
+.device-task-table th:nth-child(2),.device-task-table td:nth-child(2){width:17%}
+.device-task-table th:nth-child(3),.device-task-table td:nth-child(3){width:15%}
+.device-task-table th:nth-child(4),.device-task-table td:nth-child(4){width:11%}
+.device-task-table th:nth-child(5),.device-task-table td:nth-child(5){width:20%}
+.device-task-table th:nth-child(6),.device-task-table td:nth-child(6){width:12%}
+.device-task-table td,.device-task-table td>b,.device-task-table td>small,.device-task-time b,.device-task-time small,.device-process-cell b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* V1.9.10: remove gray background blocks from empty day columns in production-result Gantt */
+.v20-load-board,
+.v20-load-row,
+.v20-track,
+.v20-track::before,
+.v20-load-head,
+.v20-load-head .v20-day,
+.v20-day,
+.load-gantt{
+  background-color:#fff !important;
+}
+.v20-track::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  background:repeating-linear-gradient(
+    to right,
+    #fff 0,
+    #fff calc(5.2631579% - 1px),
+    #edf0f5 calc(5.2631579% - 1px),
+    #edf0f5 5.2631579%
+  ) !important;
+  pointer-events:none;
+}
+.v20-gridline{
+  display:none !important;
+  background:transparent !important;
+}
+
+/* V1.9.11: keep existing date header content and add production-calendar time scale */
+.v20-load-board{min-width:3590px}
+.v20-load-head{
+  grid-template-columns:170px repeat(19,minmax(180px,1fr));
+  background:#fff!important;
+}
+.v20-load-row{grid-template-columns:170px minmax(3420px,1fr)}
+.v20-load-head .v20-day{
+  position:relative;
+  min-height:82px!important;
+  padding:7px 8px 26px;
+  background:#fff!important;
+}
+.v20-load-head .v20-day>b{display:block;line-height:20px;color:#53647d;font-size:12px}
+.v20-load-head .v20-day>small{display:block;margin-top:1px;line-height:16px;color:#8996a8;font-size:10px;font-weight:400}
+.v20-load-head .device-head{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  justify-content:center;
+  padding:10px 12px!important;
+  text-align:left;
+}
+.v20-load-head .device-head>b{font-size:13px;color:#3f5069}
+.v20-load-head .device-head>small{margin-top:5px;color:#8996a8;font-size:10px}
+.v20-time-scale{
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  height:24px;
+  border-top:1px solid #edf0f5;
+  background:#fff;
+  color:#8b97a8;
+  font-size:9px;
+  font-weight:400;
+}
+.v20-time-scale::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  background:repeating-linear-gradient(to right,#eef1f5 0,#eef1f5 1px,transparent 1px,transparent 20%);
+  pointer-events:none;
+}
+.v20-time-scale i{
+  position:absolute;
+  top:7px;
+  z-index:1;
+  font-style:normal;
+  line-height:12px;
+  white-space:nowrap;
+  transform:translateX(-50%);
+}
+.v20-time-scale i.edge-start{transform:none;left:4px!important}
+.v20-time-scale i.edge-end{transform:translateX(-100%);left:calc(100% - 4px)!important}
+.v20-track::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  background-color:#fff!important;
+  background-image:
+    linear-gradient(to right,#dde3eb 1px,transparent 1px),
+    linear-gradient(to right,#eef1f5 1px,transparent 1px)!important;
+  background-size:5.2631579% 100%,1.05263158% 100%!important;
+  background-repeat:repeat!important;
+  pointer-events:none;
+}
+
+/* V1.9.13: prevent adjacent day tick labels from crowding and make hourly vertical guides dashed */
+.v20-time-scale i.edge-start{
+  left:12px!important;
+  transform:none;
+}
+.v20-time-scale i.edge-end{
+  left:calc(100% - 12px)!important;
+  transform:translateX(-100%);
+}
+.v20-time-scale::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  background-image:linear-gradient(to right,#e7ebf1 1px,transparent 1px);
+  background-size:20% 100%;
+  background-repeat:repeat-x;
+  -webkit-mask-image:repeating-linear-gradient(to bottom,#000 0 3px,transparent 3px 6px);
+  mask-image:repeating-linear-gradient(to bottom,#000 0 3px,transparent 3px 6px);
+  pointer-events:none;
+}
+.v20-track::before{
+  content:"";
+  position:absolute;
+  inset:0;
+  background-color:#fff!important;
+  background-image:linear-gradient(to right,#dde3eb 1px,transparent 1px)!important;
+  background-size:5.2631579% 100%!important;
+  background-repeat:repeat-x!important;
+  pointer-events:none;
+}
+.v20-track::after{
+  content:"";
+  position:absolute;
+  inset:0;
+  z-index:1;
+  background-image:linear-gradient(to right,#e7ebf1 1px,transparent 1px);
+  background-size:1.05263158% 100%;
+  background-repeat:repeat-x;
+  -webkit-mask-image:repeating-linear-gradient(to bottom,#000 0 4px,transparent 4px 8px);
+  mask-image:repeating-linear-gradient(to bottom,#000 0 4px,transparent 4px 8px);
+  pointer-events:none;
+}
+.v20-track .v20-task{z-index:2}
+
+/* V1.9.14: calendar-driven time scale, compact date header, non-overlapping labels */
+.v20-load-board{min-width:5490px}
+.v20-load-head{
+  grid-template-columns:170px repeat(19,280px);
+  background:#fff!important;
+}
+.v20-load-row{
+  grid-template-columns:170px 5320px;
+  min-height:70px;
+}
+.v20-load-head .v20-day{
+  min-height:56px!important;
+  height:56px!important;
+  padding:4px 8px 22px!important;
+  background:#fff!important;
+}
+.v20-load-head .v20-day>b{
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  height:25px;
+  line-height:25px;
+  color:#53647d;
+  font-size:12px;
+  white-space:nowrap;
+}
+.v20-load-head .v20-day>b>em{
+  color:#7f8b9d;
+  font-size:10px;
+  font-style:normal;
+  font-weight:400;
+}
+.v20-load-head .device-head{
+  align-items:flex-start;
+  justify-content:center;
+  padding:6px 12px!important;
+}
+.v20-load-head .device-head>b{display:block;height:auto;line-height:18px}
+.v20-load-head .device-head>small{margin-top:2px;font-size:9px}
+.v20-time-scale{
+  height:22px;
+  border-top:1px solid #edf0f5;
+  font-size:8px;
+  overflow:visible;
+}
+.v20-time-scale::before{display:none!important}
+.v20-time-scale i{
+  top:0;
+  height:22px;
+  width:0;
+  transform:none!important;
+  border-left:1px dashed #e1e6ed;
+  pointer-events:none;
+}
+.v20-time-scale i span{
+  position:absolute;
+  top:6px;
+  left:0;
+  line-height:10px;
+  white-space:nowrap;
+  color:#7f8b9d;
+  transform:translateX(-50%);
+}
+.v20-time-scale i.edge-start span{transform:translateX(4px)}
+.v20-time-scale i.edge-end span{transform:translateX(calc(-100% - 4px))}
+.v20-track{
+  min-height:70px;
+  height:70px;
+  background:#fff!important;
+}
+.v20-track::before,.v20-track::after{display:none!important}
+.v20-calendar-grid{position:absolute;inset:0;z-index:1;pointer-events:none}
+.v20-calendar-grid i{position:absolute;top:0;bottom:0;width:0}
+.v20-calendar-grid .calendar-day-line{border-left:1px solid #dce3eb}
+.v20-calendar-grid .calendar-time-line{border-left:1px dashed #e3e8ef}
+.v20-track .v20-task{top:14px;height:40px;z-index:2}
+/* V1.9.14 readability guard: widen each calendar day so 08:00-22:00 labels never collide */
+.v20-load-board{min-width:6250px}
+.v20-load-head{grid-template-columns:170px repeat(19,320px)}
+.v20-load-row{grid-template-columns:170px 6080px}
+
+/* V1.9.15: compact equipment rows; keep drawer click; normalize Gantt secondary text */
+.v20-load-row{
+  min-height:56px;
+}
+.v20-load-row .v20-device{
+  min-height:56px;
+  padding:7px 12px;
+}
+.v20-track{
+  min-height:56px;
+  height:56px;
+}
+.v20-track .v20-task{
+  top:9px;
+  height:38px;
+  padding:4px 8px!important;
+}
+.v20-track .v20-task>b{
+  font-size:12px;
+  line-height:14px;
+}
+.v20-track .v20-task>small{
+  font-size:11px;
+  line-height:13px;
+  margin-top:2px;
+}
+.v20-track .v20-task.cross-day:after{
+  font-size:11px;
+  line-height:12px;
+  top:3px;
+}
+
+/* V1.9.17: give special-shift time labels enough horizontal space and keep edge labels inside their own day */
+.v20-load-board{min-width:8150px}
+.v20-load-head{grid-template-columns:170px repeat(19,420px)}
+.v20-load-row{grid-template-columns:170px 7980px}
+.v20-time-scale i.edge-start{left:4px!important}
+.v20-time-scale i.edge-end{left:calc(100% - 4px)!important}
+.v20-time-scale i.edge-start span{transform:none!important}
+.v20-time-scale i.edge-end span{transform:translateX(-100%)!important}
+.v20-time-scale i span{font-size:8px;letter-spacing:-.1px}
+
+/* V1.9.75：排产结果读取已采纳排程并保持只读 */
+.result-context{display:flex!important;align-items:center;gap:10px!important;min-width:0}
+.result-context>b{font-size:14px;white-space:nowrap}
+.result-workshop-label{display:inline-flex;align-items:center;height:26px;padding:0 10px;border:1px solid #d7e2f0;border-radius:4px;background:#f6f9fd;color:#47627f;font-size:12px;font-weight:600;white-space:nowrap}
+.result-version-readonly{height:28px;display:inline-flex;align-items:center;gap:7px;padding:0 9px;border:1px solid #d6dee8;border-radius:4px;background:#f7f9fc;color:#718097;white-space:nowrap}
+.result-version-readonly strong{color:#304866;font-size:12px}
+.result-version-readonly em{font-style:normal;padding:2px 6px;border-radius:9px;background:#e8eef6;color:#7d8999;font-size:10px}
+#resultPeriod{white-space:nowrap}
+
+
+/* V1.9.76：前道任务间隔说明 + 修复前后道甘特条最小宽度导致的视觉覆盖 */
+.result-gap-explain{
+  display:flex;align-items:flex-start;gap:10px;margin:0 14px 10px;padding:8px 11px;
+  border:1px solid #dbe7f4;border-radius:5px;background:#f7fbff;color:#5f7188;font-size:11px;line-height:18px;
+}
+.result-gap-explain b{flex:0 0 auto;color:#2f5f96;font-size:11px}
+.result-gap-explain span{min-width:0}
+.v20-track .v20-task{
+  min-width:0!important;max-width:none!important;box-sizing:border-box;overflow:hidden;
+}
+.v20-gap-segment{
+  position:absolute;top:18px;height:20px;z-index:2;min-width:2px;box-sizing:border-box;
+  border-left:1px solid #e7a342;border-right:1px solid #e7a342;
+  background:repeating-linear-gradient(135deg,rgba(238,166,70,.22) 0 3px,rgba(238,166,70,.07) 3px 6px);
+  cursor:help;
+}
+.v20-gap-segment i{position:absolute;left:50%;top:-4px;width:4px;height:4px;border-radius:50%;background:#e59b35;transform:translateX(-50%)}
+.v20-track .v20-task{z-index:3}
+
+/* V1.9.77：甘特任务/切换间隔统一使用金工排产结果的锚点详情卡片 */
+.v20-track .v20-task.active{outline:2px solid rgba(47,123,255,.38);outline-offset:2px;z-index:7}
+.v20-gap-segment{
+  padding:0!important;margin:0!important;border-top:0;border-bottom:0;outline:0;
+  color:#a86312;font-size:8px;font-family:inherit;line-height:20px;text-align:center;overflow:visible;cursor:pointer;
+}
+.v20-gap-segment:hover,.v20-gap-segment.active{z-index:6;border-left-color:#d78922;border-right-color:#d78922;background:repeating-linear-gradient(135deg,rgba(238,166,70,.34) 0 3px,rgba(238,166,70,.12) 3px 6px)}
+.v20-gap-segment.active{outline:2px solid rgba(229,155,53,.28);outline-offset:1px}
+.v20-gap-segment>b{position:absolute;left:50%;top:1px;transform:translateX(-50%);font-size:8px;line-height:17px;font-weight:700;white-space:nowrap;color:#a86312;pointer-events:none}
+.v20-gap-segment>i{pointer-events:none}
+
+.process-detail-popover{
+  position:fixed;z-index:2000;width:412px;max-width:calc(100vw - 24px);background:#fff;border:1px solid #dfe5ef;border-radius:8px;
+  box-shadow:0 10px 28px rgba(0,21,41,.22);display:none;overflow:visible;color:#303133;--arrow-left:50%;
+}
+.process-detail-popover.show{display:block}
+.process-detail-popover::before,.process-detail-popover::after{content:"";position:absolute;left:var(--arrow-left);width:0;height:0;transform:translateX(-50%);pointer-events:none}
+.process-detail-popover.arrow-top::before{top:-9px;border-left:9px solid transparent;border-right:9px solid transparent;border-bottom:9px solid #dfe5ef}
+.process-detail-popover.arrow-top::after{top:-8px;border-left:8px solid transparent;border-right:8px solid transparent;border-bottom:8px solid #f8fbff}
+.process-detail-popover.arrow-bottom::before{bottom:-9px;border-left:9px solid transparent;border-right:9px solid transparent;border-top:9px solid #dfe5ef}
+.process-detail-popover.arrow-bottom::after{bottom:-8px;border-left:8px solid transparent;border-right:8px solid transparent;border-top:8px solid #fff}
+.process-detail-card-head{height:42px;padding:0 14px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ebeef5;background:#f8fbff;font-weight:800;color:#2f3b52}
+.process-detail-card-close{border:0;background:transparent;color:#909399;font-size:20px;line-height:1;cursor:pointer}
+.process-detail-card-close:hover{color:#303133}
+.process-detail-card-body{padding:12px 14px 14px;display:grid;gap:8px;font-size:13px}
+.process-detail-card-row{display:grid;grid-template-columns:76px minmax(0,1fr);gap:8px;line-height:1.5}
+.process-detail-card-label{color:#909399}
+.process-detail-card-value{color:#303133;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.process-detail-card-value.wrap{white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word}
+
+
+/* V1.9.86：排产结果时间轴按车间班次拉长；小时纵线；自然时间红虚线；展示车间班次 */
+.load-gantt{overflow-x:auto;overflow-y:visible;position:relative}
+.v20-workshop-shift-strip{
+  position:sticky;left:0;z-index:12;min-width:760px;height:34px;display:flex;align-items:center;gap:10px;
+  padding:0 12px;border-bottom:1px solid #e8edf4;background:#fbfcfe;color:#66758a;font-size:11px;white-space:nowrap;
+}
+.v20-workshop-shift-strip b{color:#304866;font-size:12px}
+.v20-workshop-shift-strip span{color:#4f6178}
+.v20-workshop-shift-strip em{font-style:normal;color:#8a97a9}
+.v20-load-board{min-width:10070px!important;background:#fff!important}
+.v20-load-head{grid-template-columns:190px repeat(19,520px)!important;background:#fff!important}
+.v20-load-row{grid-template-columns:190px 9880px!important;min-height:60px!important}
+.v20-load-row .v20-device-button{width:190px!important;min-height:60px!important;padding:7px 12px!important}
+.v20-device-button em{display:block;margin-top:3px;color:#8d99aa;font-size:9px;font-style:normal;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.v20-load-head .v20-day{height:76px!important;min-height:76px!important;padding:4px 8px 26px!important}
+.v20-load-head .v20-day>b{height:23px!important;line-height:23px!important}
+.v20-load-head .device-head{padding:7px 12px!important}
+.v20-shift-label{display:block!important;height:20px;line-height:20px;margin:0!important;color:#65758b!important;font-size:9px!important;font-weight:500!important;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.v20-time-scale{height:25px!important;overflow:visible!important}
+.v20-time-scale i{height:25px!important;border-left:1px dashed #dce3ec!important}
+.v20-time-scale i span{top:7px!important;font-size:9px!important;color:#75839a!important}
+.v20-track{height:60px!important;min-height:60px!important}
+.v20-track .v20-task{top:10px!important;height:40px!important}
+.v20-calendar-grid .calendar-day-line{border-left:1px solid #cbd5e1!important}
+.v20-calendar-grid .calendar-time-line{border-left:1px dashed #d7dee8!important}
+.v20-now-line{
+  position:absolute!important;top:0!important;bottom:0!important;z-index:20!important;width:0!important;
+  border-left:2px dashed #ef4444!important;background:transparent!important;pointer-events:none!important;
+  transition:left .25s linear!important;
+}
+.v20-now-line-head{
+  position:absolute!important;top:0!important;bottom:0!important;z-index:20!important;width:0!important;
+  border-left:2px dashed #ef4444!important;background:transparent!important;pointer-events:none!important;
+  transition:left .25s linear!important;
+}
+.v20-now-line-head>b{
+  position:absolute;top:-18px;left:0;transform:translateX(-50%);padding:1px 5px;border-radius:3px;
+  background:#ef4444;color:#fff;font-size:9px;line-height:14px;font-weight:700;white-space:nowrap;
+}
+.v20-track .v20-task,.v20-gap-segment{z-index:10!important}
+.v20-track .v20-task.process-print{background:#4f7fc4!important;color:#fff!important;border-color:#416fae!important}
+.v20-track .v20-task.process-laminate{background:#2f9b8f!important;color:#fff!important;border-color:#278176!important}
+.v20-track .v20-task.process-emboss{background:#d58a3d!important;color:#fff!important;border-color:#b8732f!important}
+.v20-track .v20-task.process-pack{background:#7a73b9!important;color:#fff!important;border-color:#665fa4!important}
+.v20-track .v20-task.process-finish{background:#4e9874!important;color:#fff!important;border-color:#3e7c5f!important}
+.v20-track .v20-task.process-default{background:#5f86c7!important;color:#fff!important}
+
+
+/* V1.9.87：设备列置顶；设备列不重复显示班次；甘特条按金工结果样式收敛；前道瓶颈数据排至班次末段 */
+.v20-load-row .v20-device-button{
+  position:sticky!important;left:0!important;z-index:42!important;background:#fff!important;
+  border:0!important;border-right:1px solid #dfe5ed!important;border-bottom:1px solid #edf1f5!important;
+  box-shadow:4px 0 8px rgba(35,55,82,.06)!important;text-align:left!important;overflow:hidden!important;
+}
+.v20-load-head .device-head{
+  position:sticky!important;left:0!important;z-index:48!important;background:#fff!important;
+  border-right:1px solid #dfe5ed!important;box-shadow:4px 0 8px rgba(35,55,82,.06)!important;
+}
+.v20-device-button em{display:none!important}
+.v20-device-button b{color:#203b5d!important;font-size:12px!important;line-height:16px!important}
+.v20-device-button small{color:#7c899b!important;font-size:10px!important;line-height:15px!important;margin-top:2px!important;white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important}
+.v20-track{z-index:1!important}
+.v20-calendar-grid{z-index:1!important}
+.v20-track .v20-task{
+  z-index:6!important;top:12px!important;height:36px!important;box-sizing:border-box!important;
+  border:0!important;border-radius:3px!important;background:#5f86c7!important;color:#fff!important;
+  padding:4px 9px!important;box-shadow:0 1px 4px rgba(58,88,132,.18)!important;
+  transition:transform .14s ease,box-shadow .14s ease,filter .14s ease!important;
+}
+.v20-track .v20-task:hover{
+  z-index:9!important;transform:translateY(-1px)!important;box-shadow:0 4px 10px rgba(58,88,132,.22)!important;filter:brightness(.97)!important;
+}
+.v20-track .v20-task.risk{background:#f58003!important;color:#fff!important}
+.v20-track .v20-task.frozen{background:#4e9874!important;color:#fff!important}
+.v20-track .v20-task>b{font-size:11px!important;line-height:13px!important;color:#fff!important;padding-right:4px!important}
+.v20-track .v20-task>small{font-size:10px!important;line-height:12px!important;margin-top:2px!important;color:rgba(255,255,255,.94)!important;padding-right:4px!important}
+.v20-track .v20-task.joins-prev{border-top-left-radius:0!important;border-bottom-left-radius:0!important}
+.v20-track .v20-task.joins-next{border-top-right-radius:0!important;border-bottom-right-radius:0!important}
+.v20-track .v20-task.joins-next:before{
+  content:"";position:absolute;right:0;top:5px;bottom:5px;width:1px;background:rgba(255,255,255,.58);pointer-events:none;
+}
+.v20-gap-segment{
+  top:12px!important;height:36px!important;z-index:7!important;min-width:2px!important;
+  border:1px solid #e8b45f!important;border-radius:2px!important;
+  background:#fff4df!important;box-shadow:none!important;color:#a66a18!important;overflow:hidden!important;
+}
+.v20-gap-segment:hover,.v20-gap-segment.active{
+  z-index:10!important;background:#ffedcf!important;border-color:#d99a3a!important;outline:2px solid rgba(217,154,58,.18)!important;outline-offset:1px!important;
+}
+.v20-gap-segment>i{top:50%!important;left:50%!important;width:3px!important;height:18px!important;border-radius:2px!important;background:#d99835!important;transform:translate(-50%,-50%)!important;opacity:.65!important}
+.v20-gap-segment>b{top:50%!important;left:50%!important;transform:translate(-50%,-50%)!important;line-height:12px!important;font-size:8px!important;color:#9c651a!important;background:#fff4df!important;padding:0 3px!important}
+.v20-now-line,.v20-now-line-head{z-index:18!important}
+
+/* V1.9.88：甘特详情分块展示；核心换型时间保持单行，降低信息密度 */
+.result-process-detail-popover{
+  width:560px!important;max-width:calc(100vw - 24px)!important;border-radius:9px!important;
+  box-shadow:0 12px 32px rgba(31,45,61,.20)!important;
+}
+.result-process-detail-popover .process-detail-card-head{
+  height:44px;padding:0 16px;background:#f8fafc;border-bottom:1px solid #e8edf3;color:#26364d;font-size:14px;
+}
+.result-process-detail-popover .result-detail-card-body{
+  padding:10px;background:#f5f7fa;display:grid;gap:8px;max-height:min(620px,calc(100vh - 120px));overflow:auto;
+}
+.result-detail-section{
+  padding:10px 12px;background:#fff;border:1px solid #e7ebf0;border-radius:7px;
+}
+.result-detail-section.primary{border-color:#d8e7fb;background:#fbfdff}
+.result-detail-section.secondary{background:#fcfcfd}
+.result-detail-section.trace{padding-top:8px;padding-bottom:8px;background:#fafbfc}
+.result-detail-section.success{border-color:#d9eee4;background:#fbfefc}
+.result-detail-section.danger{border-color:#f2d9d9;background:#fffafa}
+.result-detail-section-title{
+  margin:0 0 8px;padding-bottom:7px;border-bottom:1px solid #edf0f4;color:#31445e;font-size:11px;font-weight:800;letter-spacing:.2px;
+}
+.result-detail-section.primary .result-detail-section-title{color:#2d65a7}
+.result-detail-section.success .result-detail-section-title{color:#2f855a}
+.result-detail-section.danger .result-detail-section-title{color:#c05656}
+.result-detail-section-grid{
+  display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:18px;row-gap:7px;
+}
+.result-process-detail-popover .process-detail-card-row{
+  display:grid;grid-template-columns:92px minmax(0,1fr);gap:8px;min-width:0;line-height:20px;align-items:start;
+}
+.result-process-detail-popover .process-detail-card-row.wide{grid-column:1 / -1}
+.result-process-detail-popover .process-detail-card-row.no-wrap{white-space:nowrap}
+.result-process-detail-popover .process-detail-card-row.no-wrap .process-detail-card-label,
+.result-process-detail-popover .process-detail-card-row.no-wrap .process-detail-card-value{white-space:nowrap!important;overflow:visible!important;text-overflow:clip!important}
+.result-process-detail-popover .process-detail-card-label{color:#8a96a8;font-size:11px;white-space:nowrap}
+.result-process-detail-popover .process-detail-card-value{color:#334155;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result-process-detail-popover .process-detail-card-value.wrap{white-space:normal;overflow:visible;text-overflow:clip;word-break:break-word}
+.result-process-detail-popover .process-detail-card-row.strong .process-detail-card-value{color:#163d70;font-weight:800}
+.result-detail-section.success .process-detail-card-row.strong .process-detail-card-value{color:#24734a}
+.result-detail-section.danger .process-detail-card-row.strong .process-detail-card-value{color:#b54747}
+@media(max-width:720px){
+  .result-process-detail-popover{width:calc(100vw - 24px)!important}
+  .result-detail-section-grid{grid-template-columns:1fr}
+  .result-process-detail-popover .process-detail-card-row.wide{grid-column:auto}
+}
+
+
+/* V1.9.89：删除间隔说明横幅；设备列表头增加设备过滤 */
+.v20-load-head .device-head{
+  display:flex!important;flex-direction:column!important;align-items:stretch!important;justify-content:center!important;gap:5px!important;
+}
+.result-device-head-title{display:flex;align-items:center;justify-content:space-between;min-width:0;line-height:16px}
+.result-device-head-title>b{color:#203b5d;font-size:12px;font-weight:800}
+.result-device-head-title>span{color:#8a96a8;font-size:9px;font-weight:500}
+.result-device-filter{
+  width:100%;height:25px;box-sizing:border-box;border:1px solid #d8e0ea;border-radius:4px;background:#fff;color:#4b5f78;
+  padding:0 22px 0 7px;font-size:10px;line-height:23px;outline:none;cursor:pointer;
+}
+.result-device-filter:hover{border-color:#b8c8dc}
+.result-device-filter:focus{border-color:#5794dc;box-shadow:0 0 0 2px rgba(87,148,220,.12)}
+
+/* V1.9.91：排产结果设备过滤改为可输入关键字的搜索插件 */
+.result-device-search{position:relative;width:100%;min-width:0}
+.result-device-search-icon{position:absolute;left:7px;top:50%;transform:translateY(-50%);z-index:2;color:#7f8da1;font-size:13px;line-height:1;pointer-events:none}
+.result-device-filter{
+  width:100%;height:27px;box-sizing:border-box;border:1px solid #d8e0ea;border-radius:5px;background:#fff;color:#3f536e;
+  padding:0 26px 0 23px;font-size:10px;line-height:25px;outline:none;cursor:text;
+}
+.result-device-filter::placeholder{color:#a4aebe}
+.result-device-filter:hover{border-color:#b8c8dc}
+.result-device-filter:focus{border-color:#5794dc;box-shadow:0 0 0 2px rgba(87,148,220,.12)}
+.result-device-filter-clear{display:none;position:absolute;right:4px;top:50%;transform:translateY(-50%);z-index:3;width:19px;height:19px;padding:0;border:0;border-radius:50%;background:transparent;color:#8d99aa;font-size:15px;line-height:19px;cursor:pointer}
+.result-device-filter-clear.show{display:block}
+.result-device-filter-clear:hover{background:#eef3f8;color:#4f6179}
+.result-device-suggest{display:none;position:absolute;left:0;top:31px;z-index:40;width:260px;max-height:246px;overflow:auto;padding:5px;background:#fff;border:1px solid #d6dfeb;border-radius:7px;box-shadow:0 10px 24px rgba(27,48,77,.16);text-align:left}
+.result-device-suggest.open{display:block}
+.result-device-suggest button{display:grid;grid-template-columns:68px minmax(0,1fr);align-items:center;gap:7px;width:100%;min-height:34px;padding:6px 8px;border:0;border-radius:5px;background:#fff;color:#53647b;text-align:left;cursor:pointer}
+.result-device-suggest button:hover{background:#f1f6fc}
+.result-device-suggest button b{font-size:10px;color:#246fc8;white-space:nowrap}
+.result-device-suggest button span{min-width:0;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result-device-suggest button small{grid-column:2;color:#97a2b2;font-size:9px}
+.result-device-suggest-empty{padding:10px 8px;color:#9aa5b5;font-size:10px;text-align:center}
+.result-device-no-match{position:sticky;left:0;z-index:3;align-items:center;justify-content:center;height:52px;width:100%;min-width:190px;color:#8b97a8;font-size:11px;background:#fff;border-bottom:1px solid #edf0f5}
+
+/* V1.9.92：班次头单行化 + 特殊班次目视化 + 搜索层级修复 + 任务/换型节点统一衔接 */
+.v20-load-head{
+  z-index:60!important;
+  overflow:visible!important;
+}
+.v20-load-head .device-head{
+  z-index:62!important;
+  overflow:visible!important;
+}
+.v20-load-row .v20-device-button{
+  z-index:12!important;
+}
+.result-device-search{z-index:64!important;overflow:visible!important}
+.result-device-suggest{z-index:120!important}
+
+/* 保持原 76px 表头高度，日期 / 星期 / 班次改为同一行；下方仍保留班次时间刻度。 */
+.v20-load-head .v20-day{
+  height:76px!important;
+  min-height:76px!important;
+  padding:4px 8px 26px!important;
+  overflow:visible!important;
+}
+.v20-day-meta{
+  height:42px;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  min-width:0;
+  color:#53647d;
+  white-space:nowrap;
+}
+.v20-day-meta>b{font-size:12px;line-height:18px;color:#40536d;font-weight:800}
+.v20-day-meta>em{font-size:10px;line-height:18px;color:#7d899a;font-style:normal;font-weight:500}
+.v20-shift-chip{
+  display:inline-flex;
+  align-items:center;
+  height:20px;
+  max-width:250px;
+  padding:0 7px;
+  border:1px solid #dce4ee;
+  border-radius:10px;
+  background:#f7f9fc;
+  color:#718097;
+  font-size:9px;
+  line-height:18px;
+  font-weight:600;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.v20-shift-chip.special{
+  border-color:#e8c178;
+  background:#fff6df;
+  color:#9a6517;
+  box-shadow:inset 0 0 0 1px rgba(232,193,120,.14);
+}
+.v20-shift-chip.stop{
+  border-color:#e4a8a8;
+  background:#fff0f0;
+  color:#b04b4b;
+}
+.v20-load-head .v20-day.special-shift{box-shadow:inset 0 3px 0 #e0a13f!important;background:#fffdfa!important}
+.v20-load-head .v20-day.stop-shift{box-shadow:inset 0 3px 0 #d96b6b!important;background:#fffafa!important}
+/* 旧的第二行班次标签不再参与布局。 */
+.v20-load-head .v20-day>.v20-shift-label{display:none!important}
+
+/* 换型节点与任务甘特条采用相同的相接规则：相接端取消圆角；颜色保持独立的工装换型金色。 */
+.v20-gap-segment{
+  top:12px!important;
+  height:36px!important;
+  z-index:7!important;
+  box-sizing:border-box!important;
+  border:0!important;
+  border-radius:3px!important;
+  background:#d7a04b!important;
+  color:#fff!important;
+  box-shadow:0 1px 4px rgba(136,91,25,.18)!important;
+  overflow:hidden!important;
+}
+.v20-gap-segment:hover,.v20-gap-segment.active{
+  z-index:10!important;
+  background:#c98f38!important;
+  outline:2px solid rgba(201,143,56,.20)!important;
+  outline-offset:1px!important;
+  box-shadow:0 3px 9px rgba(136,91,25,.22)!important;
+}
+.v20-gap-segment.joins-prev-task{border-top-left-radius:0!important;border-bottom-left-radius:0!important}
+.v20-gap-segment.joins-next-task{border-top-right-radius:0!important;border-bottom-right-radius:0!important}
+.v20-gap-segment.joins-next-task:after{
+  content:"";
+  position:absolute;
+  right:0;
+  top:5px;
+  bottom:5px;
+  width:1px;
+  background:rgba(255,255,255,.72);
+  pointer-events:none;
+}
+.v20-gap-segment.gap-prev-edge{
+  border-top-left-radius:0!important;
+  border-bottom-left-radius:0!important;
+}
+.v20-gap-segment.gap-prev-edge:before{
+  content:"";
+  position:absolute;
+  left:0;
+  top:5px;
+  bottom:5px;
+  width:1px;
+  background:rgba(255,255,255,.72);
+  pointer-events:none;
+}
+.v20-gap-segment>i{display:none!important}
+.v20-gap-segment>b{
+  top:50%!important;
+  left:50%!important;
+  transform:translate(-50%,-50%)!important;
+  padding:0 4px!important;
+  background:transparent!important;
+  color:#fff!important;
+  font-size:8px!important;
+  line-height:12px!important;
+  font-weight:700!important;
+}
+
+
+/* V1.9.93：换型节点去文字，改为与任务蓝协调的冷紫色；设备列移除静态“在产”字样 */
+.v20-gap-segment{
+  background:#7a73b9!important;
+  color:#fff!important;
+  box-shadow:0 1px 4px rgba(69,66,120,.18)!important;
+}
+.v20-gap-segment:hover,.v20-gap-segment.active{
+  background:#6d66aa!important;
+  outline:2px solid rgba(109,102,170,.20)!important;
+  box-shadow:0 3px 9px rgba(69,66,120,.24)!important;
+}
+.v20-gap-segment>b,.v20-gap-segment>i{display:none!important}
+
+/* V1.9.99：风险任务详情与橙色甘特条建立明确语义映射。 */
+.result-detail-section.risk{border-color:#f2cfaa;background:#fffaf3}
+.result-detail-section.risk .result-detail-section-title{color:#f58003}
+.result-detail-section.risk .process-detail-card-row.strong .process-detail-card-value{color:#f58003}
+
+/* V1.9.100：排产结果增加甘特/列表双视图；切换入口固定在车间班次栏最右侧。 */
+.v20-workshop-shift-strip .result-view-switch{
+  margin-left:auto;display:inline-flex;align-items:center;gap:4px;padding-left:12px;flex:0 0 auto;
+}
+.result-view-btn{
+  width:30px;height:26px;display:inline-flex;align-items:center;justify-content:center;padding:0;
+  border:1px solid #d9e1eb;border-radius:5px;background:#fff;color:#7b899c;cursor:pointer;
+  transition:background .14s ease,border-color .14s ease,color .14s ease,box-shadow .14s ease;
+}
+.result-view-btn:hover{border-color:#adc5e1;background:#f6f9fd;color:#4a76a9}
+.result-view-btn.on{border-color:#8fb8e7;background:#eaf3fd;color:#2c70c9;box-shadow:inset 0 0 0 1px rgba(44,112,201,.05)}
+.result-view-btn svg{width:16px;height:16px;display:block;fill:currentColor}
+
+.result-list-shell{position:sticky;left:0;min-width:0;width:100%;background:#fff}
+.result-list-toolbar{
+  min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 12px;
+  border-bottom:1px solid #e8edf4;background:#fff;
+}
+.result-list-order-filter{height:28px;width:200px;min-width:160px;max-width:220px;padding:0 9px;border:1px solid #d5dfeb;border-radius:5px;background:#fff;color:#41536b;font:inherit;font-size:12px;cursor:text}
+.result-list-order-filter:focus{outline:2px solid #c3dcf8;outline-offset:1px}
+.result-list-toolbar .result-list-device-search{margin-left:auto}
+.result-list-summary{display:flex;align-items:center;gap:7px;color:#728197;font-size:11px;white-space:nowrap}
+.result-list-summary>b{color:#234b79;font-size:13px}
+.result-list-summary>i{width:1px;height:13px;background:#e2e7ee}
+.result-list-summary .risk-num{color:#f58003}
+.result-list-summary .started-num{color:#3a7e62}
+.result-list-device-search{width:250px;flex:0 0 250px;z-index:30}
+.result-list-device-search .result-device-suggest{right:0;left:auto;width:290px}
+.result-list-table-wrap{overflow:auto;max-height:650px;background:#fff}
+.result-list-table{width:100%;min-width:1420px;border-collapse:separate;border-spacing:0;table-layout:fixed;color:#41536b;font-size:11px}
+.result-list-table thead th{
+  position:sticky;top:0;z-index:5;height:38px;padding:0 10px;border-bottom:1px solid #dfe6ee;
+  background:#f6f8fb;color:#66768c;font-weight:700;text-align:left;white-space:nowrap;
+}
+.result-list-table tbody td{height:51px;padding:6px 10px;border-bottom:1px solid #edf1f5;background:#fff;vertical-align:middle;overflow:hidden}
+.result-list-table tbody tr:hover td{background:#f8fbff}
+.result-list-table tbody tr.risk-row td:first-child{box-shadow:inset 3px 0 0 #f58003}
+.result-list-table tbody tr.started-row td:first-child{box-shadow:inset 3px 0 0 #4e9874}
+.result-list-table td>b,.result-list-table td>span.result-list-product{display:block;color:#243d5e;font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result-list-table td>small{display:block;margin-top:3px;color:#8d99aa;font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result-list-table .dispatch-no{color:#2d6fb9;font-size:10px}
+.result-list-table .num{text-align:right;white-space:nowrap;color:#41536b}
+.result-list-table .time-cell{font-variant-numeric:tabular-nums;white-space:nowrap;color:#53657c;font-size:10px}
+.result-list-state{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:4px;background:#eef4fb;color:#47719f;font-size:9px;font-weight:700;white-space:nowrap}
+.result-list-state.risk{background:#fff1df;color:#f58003}
+.result-list-state.started{background:#e9f6f0;color:#37785c}
+.result-list-detail{height:25px;padding:0 8px;border:1px solid #cddbea;border-radius:4px;background:#fff;color:#2c70c9;font-size:10px;cursor:pointer;white-space:nowrap}
+.result-list-detail:hover{border-color:#8eb5e0;background:#f2f7fd}
+.result-list-empty{padding:34px;color:#96a1b1;text-align:center}
+
+
+/* V1.9.101: equipment maintenance / planned maintenance / upkeep on result Gantt */
+.load-legend{flex-wrap:wrap;justify-content:flex-end;row-gap:4px!important}
+.load-legend .maint-temp{background:#c65e68}
+.load-legend .maint-plan{background:#7667bf}
+.load-legend .maint-upkeep{background:#3f8d84}
+.v20-maintenance{
+  position:absolute;
+  top:10px;
+  height:40px;
+  margin:0;
+  padding:3px 5px 2px;
+  z-index:4;
+  border-radius:5px;
+  cursor:pointer;
+  overflow:hidden;
+  white-space:nowrap;
+  text-align:center;
+  box-shadow:0 1px 3px rgba(46,61,86,.12);
+  transition:filter .15s ease,box-shadow .15s ease;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:1px;
+}
+.v20-maintenance b{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;line-height:13px;font-weight:700}
+.v20-maintenance span{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:8px;line-height:11px;font-weight:600;letter-spacing:-.1px;opacity:.92}
+.v20-maintenance.temporary{border:1px solid #d78a91;background:repeating-linear-gradient(135deg,#f9e2e4 0 6px,#f4d5d8 6px 12px);color:#a8454e}
+.v20-maintenance.planned{border:1px solid #a79bd7;background:repeating-linear-gradient(135deg,#eeeafb 0 6px,#e5e0f6 6px 12px);color:#6453aa}
+.v20-maintenance.upkeep{border:1px solid #86b9b2;background:repeating-linear-gradient(135deg,#e2f2ef 0 6px,#d6ebe7 6px 12px);color:#2f746c}
+.v20-maintenance:hover{filter:brightness(.985);box-shadow:0 2px 8px rgba(46,61,86,.18)}
+.v20-maintenance.active{outline:2px solid rgba(71,85,105,.25);outline-offset:2px;z-index:12}
+
+/* V1.9.102：推送 MES 前甘特图直接调整模式 */
+.v20-workshop-shift-strip .result-adjust-entry{
+  margin-left:auto;height:26px;padding:0 10px;border:1px solid #9dbde1;border-radius:5px;background:#f7fbff;color:#2f6fb7;
+  font-size:10px;font-weight:700;cursor:pointer;white-space:nowrap;
+}
+.v20-workshop-shift-strip .result-adjust-entry:hover{background:#edf5ff;border-color:#7fa9d8}
+.v20-workshop-shift-strip .result-adjust-entry.on{background:#2f6fb7;border-color:#2f6fb7;color:#fff}
+.v20-workshop-shift-strip .result-adjust-entry:disabled{cursor:not-allowed;opacity:.45;background:#f5f6f7;color:#8b95a3;border-color:#d9dfe6}
+.v20-workshop-shift-strip .result-view-switch{margin-left:4px!important}
+
+.result-adjust-toolbar{
+  position:sticky;left:0;z-index:13;min-width:980px;min-height:58px;display:grid;grid-template-columns:minmax(430px,1fr) auto;
+  align-items:center;gap:12px;padding:8px 12px;border-bottom:1px solid #dce6f2;background:#f7fbff;box-shadow:0 2px 7px rgba(41,82,128,.05);
+}
+.result-adjust-guide{min-width:0;display:flex;align-items:center;gap:8px;color:#52667f;white-space:nowrap;overflow:hidden}
+.result-adjust-guide .result-adjust-chip{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:11px;background:#2f6fb7;color:#fff;font-size:9px;font-weight:800;flex:0 0 auto}
+.result-adjust-guide b{color:#244466;font-size:11px;flex:0 0 auto}
+.result-adjust-guide small{min-width:0;color:#7e8da1;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.result-adjust-actions{display:flex;align-items:center;gap:5px;justify-content:flex-end}
+.result-adjust-actions button,.result-adjust-impact button{
+  height:27px;padding:0 9px;border:1px solid #cad7e6;border-radius:5px;background:#fff;color:#55708f;font-size:10px;font-weight:700;cursor:pointer;white-space:nowrap;
+}
+.result-adjust-actions button:hover,.result-adjust-impact button:hover{border-color:#94b5d9;background:#f4f8fd;color:#2f6fb7}
+.result-adjust-actions button:disabled{opacity:.38;cursor:not-allowed;background:#f6f7f8;color:#9aa4b1;border-color:#e0e5eb}
+.result-adjust-actions button.primary,.result-adjust-impact button.primary{background:#2f6fb7;border-color:#2f6fb7;color:#fff}
+.result-adjust-live-hint{grid-column:1 / -1;height:22px;display:flex;align-items:center;padding:0 9px;border-radius:4px;background:#f1f5f9;color:#77869a;font-size:10px}
+.result-adjust-live-hint.valid{background:#edf8f2;color:#2f7b58}
+.result-adjust-live-hint.invalid{background:#fff1f1;color:#b54f55}
+
+.result-adjust-impact{
+  position:sticky;left:0;z-index:13;min-width:980px;min-height:38px;display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding:6px 12px;border-bottom:1px solid #e1e8f0;background:#fff;color:#52657c;font-size:10px;
+}
+.result-adjust-impact.success{background:#f5fbf8;border-bottom-color:#d9ece2;color:#356e56}
+.result-adjust-impact.info{background:#f8fafc;color:#617187}
+.result-adjust-impact>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.result-adjust-impact>div{display:flex;align-items:center;gap:5px;flex:0 0 auto}
+
+.v20-load-row.adjust-candidate .v20-device-button{box-shadow:inset 4px 0 0 #6ea3df,4px 0 8px rgba(35,55,82,.06)!important;background:#f8fbff!important}
+.v20-load-row.adjust-candidate .v20-track{background:#fbfdff!important}
+.v20-load-row.adjust-unavailable .v20-device-button{color:#a4adba!important;background:#fafafa!important}
+.v20-load-row.adjust-unavailable .v20-track{filter:saturate(.75);background:#fcfcfd!important}
+.v20-load-row.adjust-target .v20-track{box-shadow:inset 0 0 0 2px rgba(75,134,202,.16)}
+
+.v20-track .v20-task.adjust-editable{cursor:grab!important;box-shadow:0 1px 4px rgba(58,88,132,.18),0 0 0 1px rgba(255,255,255,.15) inset!important}
+.v20-track .v20-task.adjust-editable:active{cursor:grabbing!important}
+.v20-track .v20-task.adjust-editable:hover{outline:2px solid rgba(73,132,203,.30);outline-offset:2px}
+.v20-track .v20-task.adjust-editable.dragging{opacity:.35!important;filter:saturate(.7)!important}
+.v20-track .v20-task.adjust-locked{cursor:not-allowed!important;filter:saturate(.72) brightness(1.03)}
+.v20-track .v20-task.adjust-changed{box-shadow:0 1px 4px rgba(58,88,132,.18),0 0 0 2px rgba(70,142,220,.22) inset!important}
+.result-task-lock{position:absolute;right:5px;top:4px;width:13px;height:13px;display:grid;place-items:center;border-radius:50%;background:rgba(255,255,255,.88);color:#52657c;font-style:normal;font-size:8px;line-height:13px;pointer-events:none}
+
+.result-drop-marker{
+  display:none;position:absolute;top:5px;bottom:5px;width:3px;z-index:25;border-radius:2px;transform:translateX(-1px);pointer-events:none;
+}
+.result-drop-marker.show{display:block}
+.result-drop-marker.valid{background:#36a269;box-shadow:0 0 0 3px rgba(54,162,105,.13)}
+.result-drop-marker.invalid{background:#d55b61;box-shadow:0 0 0 3px rgba(213,91,97,.13)}
+
+@media(max-width:1180px){
+  .result-adjust-toolbar{grid-template-columns:1fr;gap:7px}
+  .result-adjust-actions{justify-content:flex-start}
+}
+
+/* V1.9.103：人工调整加班、精确落点、快速改资源与完整调整日志 */
+.v20-workshop-shift-strip .result-adjust-log-entry{
+  margin-left:auto;height:26px;padding:0 10px;border:1px solid #d3dce8;border-radius:5px;background:#fff;color:#53667e;font-size:10px;cursor:pointer;white-space:nowrap
+}
+.v20-workshop-shift-strip .result-adjust-log-entry:hover{background:#f5f9fe;border-color:#8baed4;color:#2f6fb7}
+.v20-workshop-shift-strip .result-adjust-log-entry+.result-adjust-entry{margin-left:4px}
+.result-drop-marker{width:1px!important;transform:translateX(-.5px);overflow:visible!important}
+.result-drop-marker>b{
+  position:absolute;top:-18px;left:50%;transform:translateX(-50%);height:16px;line-height:16px;padding:0 5px;border-radius:3px;background:#2e855f;color:#fff;font-size:9px;font-style:normal;font-weight:700;white-space:nowrap;box-shadow:0 2px 6px rgba(31,45,61,.14)
+}
+.result-drop-marker.invalid>b{background:#c65359}
+.result-detail-section.quick-adjust{border-color:#cfe0f4;background:#f8fbff}
+.result-detail-section.quick-adjust .result-detail-section-title{color:#2f6fb7}
+.result-quick-adjust-form{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr) auto;gap:8px;align-items:end}
+.result-quick-adjust-form label{display:grid;gap:4px;min-width:0}
+.result-quick-adjust-form label>span{font-size:10px;color:#7c899a;font-weight:700}
+.result-quick-adjust-form select,.result-quick-adjust-form input{height:31px;min-width:0;border:1px solid #ccd7e5;border-radius:5px;background:#fff;color:#334155;padding:0 8px;font-size:11px;outline:none}
+.result-quick-adjust-form select:focus,.result-quick-adjust-form input:focus{border-color:#6f9fd3;box-shadow:0 0 0 2px rgba(47,111,183,.10)}
+.result-quick-adjust-form button{height:31px;padding:0 11px;border:1px solid #2f6fb7;border-radius:5px;background:#2f6fb7;color:#fff;font-size:10px;font-weight:700;cursor:pointer;white-space:nowrap}
+.result-quick-adjust-preview{display:flex;align-items:center;gap:18px;margin-top:8px;padding:7px 9px;border:1px solid #dbe7f4;border-radius:5px;background:#fff;color:#7c899a;font-size:10px}
+.result-quick-adjust-preview span{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.result-quick-adjust-preview b{color:#1f4f86;font-size:11px}
+.result-quick-adjust-tip{display:block;margin-top:7px;color:#7e8ca0;font-size:10px;line-height:16px}
+.overtime-suggest{display:grid;grid-template-columns:1fr auto 1fr;gap:10px;align-items:center;margin-bottom:12px}
+.overtime-suggest>i{font-style:normal;color:#8a97a8;font-size:18px}
+.overtime-suggest-main{padding:12px;border:1px solid #e1e7ef;border-radius:7px;background:#fafbfc;display:grid;gap:5px}
+.overtime-suggest-main span{font-size:10px;color:#8794a4}.overtime-suggest-main b{font-size:14px;color:#334155}
+.overtime-suggest-main.special{border-color:#e7c17c;background:#fff9ee}.overtime-suggest-main.special b{color:#a96a18}
+.result-adjust-log-wrap{overflow:auto;max-height:calc(100vh - 150px);padding-bottom:10px}
+.result-adjust-log-table{width:100%;border-collapse:collapse;font-size:11px;min-width:1100px}
+.result-adjust-log-table th{position:sticky;top:0;z-index:1;background:#f5f7fa;color:#6f7d90;font-weight:700;text-align:left;padding:9px 8px;border-bottom:1px solid #dde4ec;white-space:nowrap}
+.result-adjust-log-table td{padding:9px 8px;border-bottom:1px solid #edf0f4;vertical-align:top;color:#435269;line-height:16px}
+.result-adjust-log-table td small{display:block;color:#8a97a8}.result-adjust-log-table td b{color:#294966}
+.result-adjust-log-status{display:inline-flex;height:20px;align-items:center;padding:0 6px;border-radius:10px;font-size:9px;font-weight:800;margin-bottom:2px}
+.result-adjust-log-status.saved{background:#edf8f2;color:#2c7a55}.result-adjust-log-status.pending{background:#fff5e6;color:#a66b18}
+@media(max-width:900px){.result-quick-adjust-form{grid-template-columns:1fr}.v20-workshop-shift-strip .result-adjust-log-entry{margin-left:0}}
+
+/* V1.9.104：拖拽落点语义（互换 / 排在后面） */
+.v20-track .v20-task.adjust-anchor-swap{
+  outline:2px solid #7b61c9!important;outline-offset:2px;box-shadow:0 0 0 3px rgba(123,97,201,.10)!important
+}
+.v20-track .v20-task.adjust-anchor-after{
+  outline:2px solid #2f9a6a!important;outline-offset:2px;box-shadow:0 0 0 3px rgba(47,154,106,.10)!important
+}
+
+
+/* V1.9.112：日期边界时间刻度与甘特横轴完全共线。
+   18:00 与次日 08:00 共用同一条日期边界纵线；仅文字向两侧错开，纵线本身不再内缩 4px。
+   同时取消任务条的最小宽度，避免短任务被 CSS 强制拉宽后偏离结束时间刻度。 */
+.v20-time-scale i.edge-start{left:0!important;transform:none!important}
+.v20-time-scale i.edge-end{left:100%!important;transform:none!important}
+.v20-time-scale i.edge-start span{transform:translateX(4px)!important}
+.v20-time-scale i.edge-end span{transform:translateX(calc(-100% - 4px))!important}
+.v20-track .v20-task{min-width:0!important}
+.v20-gap-segment,.v20-maintenance{min-width:0!important}
+
+/* V1.9.113：跨日视觉间隔。每天交界处以日期分隔实线为中心，前一日末刻度与后一日首刻度各退让 5px。
+   10px 仅为视觉间隔，不代表工时；若业务时间连续（例如前日 24:00 -> 次日 00:00），甘特可连续穿过；
+   若时间不连续，则用遮罩切断任务/换型/维护甘特，严格停在各自时间刻度纵线上。 */
+.v20-time-scale i.edge-start,.v20-time-scale i.edge-end{left:var(--axis-left)!important;transform:none!important}
+.v20-time-scale i.edge-start span{transform:translateX(4px)!important}
+.v20-time-scale i.edge-end span{transform:translateX(calc(-100% - 4px))!important}
+.v20-calendar-grid .calendar-edge-time{border-left-style:solid!important;border-left-color:#d7dee8!important}
+.v20-calendar-gap-masks{position:absolute;inset:0;z-index:14;pointer-events:none}
+.v20-calendar-gap-masks .calendar-day-gap-mask{position:absolute;top:0;bottom:0;background:#fff;pointer-events:none}
+.v20-calendar-gap-masks .calendar-day-gap-mask>b{position:absolute;top:0;bottom:0;left:50%;width:0;border-left:1px solid #cbd5e1;transform:translateX(-.5px)}
+/* 日期分隔遮罩位于普通任务/换型/维护之上，但低于当前时间线与拖拽吸附线。 */
+.v20-now-line{z-index:20!important}.result-drop-marker{z-index:25!important}
+
+
+/* V1.9.114：8月15日班次时间轴精确对齐修正。
+   1) 08:00 / 18:00 与班次内小时刻度统一使用纵向虚线，日期分隔实线独立保留在两天视觉间隔中心；
+   2) 时间表头补偿右侧 1px 单元格边框，使 08:00—18:00 的小时刻度与设备行网格使用完全相同的 520px 日宽，消除 11:00—17:00 逐步累积的亚像素偏差；
+   3) 跨日白色遮罩由 JS 内缩 1px，保证 18:00 与次日 08:00 的虚线不会被遮罩覆盖。 */
+.v20-time-scale{right:-1px!important}
+.v20-calendar-grid .calendar-edge-time{
+  border-left-style:dashed!important;
+  border-left-color:#d7dee8!important;
+}
+
+
+/* V1.9.116：跨日边界精确共线。
+   - 非连续班次：继续保留 5px + 日期分隔实线 + 5px；18:00 与次日 08:00 的小时虚线完整保留；
+   - 日期分隔实线严格落在真实日边界（100%），与设备甘特行 gap-mask 中心实线同一 X 坐标；
+   - 连续班次仍不预留 10px 空白。 */
+.v20-time-scale .v20-time-day-boundary{
+  position:absolute;
+  top:0;
+  bottom:0;
+  left:100%;
+  width:0;
+  border-left:1px solid #cbd5e1;
+  transform:translateX(-.5px);
+  z-index:3;
+  pointer-events:none;
+}
+.v20-time-scale i{z-index:2}
+.v20-time-scale .v20-now-line-head{z-index:5}
+
+
+/* V1.9.117：任务锚点 + 前置换型导致当天24:00前无法完成时，增加跨天连续生产二次确认。 */
+.overtime-cross-warning{display:grid;gap:5px;margin-bottom:12px;padding:10px 12px;border:1px solid #f0c98a;border-radius:7px;background:#fff8ea;color:#6f5326}
+.overtime-cross-warning b{font-size:12px;color:#9b6214}.overtime-cross-warning span{font-size:10px;line-height:16px;color:#7d6a4c}
+
+
+/* V1.9.119：连续生产与正常班次使用同一小时刻度宽度。
+   正常班次 08:00—18:00 的有效时间区固定为 520px = 52px/小时；非连续日期边界另加 10px + 实线 + 10px，
+   延时/跨天连续班次按可见分钟数同比扩展，因此 08:00—24:00、00:00—18:00 等时段不会被压缩，小时虚线间距始终一致。 */
+.v20-load-board{
+  min-width:var(--result-board-width,10070px)!important;
+  width:var(--result-board-width,10070px)!important;
+}
+.v20-load-head{grid-template-columns:190px var(--result-day-columns,repeat(19,520px))!important}
+.v20-load-row{grid-template-columns:190px var(--result-track-width,9880px)!important}
+\n\n/* V1.9.130: keep long dialogs fully inside the viewport; recalc impact preview scrolls internally */
+.v19-dialog{
+  max-height:calc(100vh - 32px);
+  overflow:hidden;
+}
+.v19-dialog.show{
+  display:flex;
+  flex-direction:column;
+}
+.v19-dialog>header,.v19-dialog>footer{
+  flex:0 0 auto;
+}
+.v19-dialog-body{
+  min-height:0;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+}
+.v19-dialog.recalc-impact-dialog{
+  width:min(760px,calc(100vw - 32px));
+  max-height:calc(100vh - 32px);
+}
+.v19-dialog.recalc-impact-dialog .v19-dialog-body{
+  padding:14px 18px;
+}
+.v19-dialog.recalc-impact-dialog .impact-list div{
+  gap:18px;
+  align-items:flex-start;
+}
+.v19-dialog.recalc-impact-dialog .impact-list div>span{
+  flex:0 0 82px;
+  white-space:nowrap;
+}
+.v19-dialog.recalc-impact-dialog .impact-list div>b{
+  flex:1 1 auto;
+  min-width:0;
+  text-align:left;
+  line-height:1.55;
+}
+@media (max-height:700px){
+  .v19-dialog.recalc-impact-dialog{max-height:calc(100vh - 16px)}
+  .v19-dialog.recalc-impact-dialog header{padding:12px 16px}
+  .v19-dialog.recalc-impact-dialog .v19-dialog-body{padding:10px 16px}
+  .v19-dialog.recalc-impact-dialog footer{padding:10px 16px}
+  .v19-dialog.recalc-impact-dialog .impact-list div{padding:7px 10px}
+}
+
+/* V1.9.137：固定演示时钟下仅区分执行中冻结 / 已下发MES未开始 / 未开始 / 延期风险；上一版未开始不再形成保护状态。 */
+.device-task-state.published,.result-list-state.published{background:#eef1f6;color:#66758a}
+.result-list-row.published-row td{background:#fbfcfe}
+.v20-track .v20-task.published{background:#7695bf!important;color:#fff!important;border-color:#6a89b4!important}
+
+
+/* V1.9.137：取消“已发布未开始”的保护语义；未下发MES的上一版未开始任务按普通未开始任务参与下一版排产。 */
+.load-legend .published{background:#7695bf}
+.load-legend .dispatched{background:#657896}
+.result-list-summary .published-num{color:#687d9d}
+.result-list-summary .dispatched-num{color:#566a88}
+.device-task-state.dispatched,.result-list-state.dispatched{background:#e8edf4;color:#52657f}
+.result-list-row.dispatched-row td{background:#fafbfd}
+.v20-track .v20-task.dispatched{background:#657896!important;color:#fff!important;border-color:#586b87!important}
+
+
+/* V1.9.140：甘特颜色收敛。任务仅保留未开始 / 延期风险 / 已下发 MES / 执行中四种状态色；维护类统一一个中性颜色。 */
+.load-legend .normal{background:#5f86c7!important}
+.load-legend .risk{background:#f58003!important}
+.load-legend .dispatched{background:#657896!important}
+.load-legend .started{background:#4e9874!important}
+.load-legend .maintenance{background:#8b95a5!important}
+/* 历史“已发布未开始”若仍被旧数据带出，一律按普通未开始展示，不再产生第五种任务色。 */
+.v20-track .v20-task.published{background:#5f86c7!important;color:#fff!important;border-color:#5f86c7!important}
+/* 三种设备不可用事件只区分文字类型，不再用三套颜色。 */
+.v20-maintenance.temporary,
+.v20-maintenance.planned,
+.v20-maintenance.upkeep{
+  border:1px solid #aab2bf!important;
+  background:repeating-linear-gradient(135deg,#e7eaf0 0 6px,#dce1e8 6px 12px)!important;
+  color:#596579!important;
+}
+/* 旧版图例类若被局部模板引用，也统一到同一维护色。 */
+.load-legend .maint-temp,.load-legend .maint-plan,.load-legend .maint-upkeep{background:#8b95a5!important}
+
+/* V1.9.141：取消用户可见“执行中”状态；已开工任务在视觉上统一使用“已下发 MES”颜色，后台冻结规则不变。 */
+.load-legend .started{display:none!important}
+/* 兼容旧节点：若局部仍带 started/frozen 类，也统一到已下发 MES 视觉。 */
+.v20-track .v20-task.frozen,.v20-track .v20-task.started{background:#657896!important;color:#fff!important;border-color:#586b87!important}
+.device-task-state.started,.result-list-state.started{background:#e8edf4!important;color:#52657f!important}
+
+/* V1.9.141：维护/保养甘特条与生产任务采用同一高度、圆角和相邻衔接规则。 */
+.v20-maintenance{
+  top:12px!important;
+  height:36px!important;
+  box-sizing:border-box!important;
+  border-radius:3px!important;
+  box-shadow:0 1px 4px rgba(58,88,132,.14)!important;
+}
+.v20-maintenance.temporary,
+.v20-maintenance.planned,
+.v20-maintenance.upkeep{
+  border:0!important;
+}
+.v20-maintenance.joins-prev{border-top-left-radius:0!important;border-bottom-left-radius:0!important}
+.v20-maintenance.joins-next{border-top-right-radius:0!important;border-bottom-right-radius:0!important}
+.v20-maintenance.joins-next:before{
+  content:"";position:absolute;right:0;top:5px;bottom:5px;width:1px;background:rgba(255,255,255,.82);pointer-events:none;
+}
+
+
+
+/* V1.9.142：设备列缩小20%（190px → 152px）；搜索组件贴表头底部，设备标题与数量垂直居中。 */
+.v20-load-head{grid-template-columns:152px var(--result-day-columns,repeat(19,520px))!important}
+.v20-load-row{grid-template-columns:152px var(--result-track-width,9880px)!important}
+.v20-load-row .v20-device-button{width:152px!important;padding-left:10px!important;padding-right:10px!important}
+.result-device-no-match{min-width:152px!important}
+.v20-load-head .device-head{
+  box-sizing:border-box!important;
+  display:grid!important;
+  grid-template-rows:minmax(0,1fr) 27px!important;
+  align-items:stretch!important;
+  justify-content:stretch!important;
+  gap:5px!important;
+  padding:6px 9px!important;
+}
+.result-device-head-title{
+  align-self:stretch!important;
+  display:flex!important;
+  align-items:center!important;
+  justify-content:space-between!important;
+  min-height:0!important;
+  line-height:16px!important;
+}
+.result-device-head-title>b,.result-device-head-title>span{align-self:center!important}
+.v20-load-head .device-head>.result-device-search{align-self:end!important;margin:0!important}
+
+
+/* V1.9.143：维护/保养详情卡片把时间段与总时长独立成清晰区块。 */
+.result-detail-section.maintenance-time{
+  border-color:#d9dee7!important;
+  background:#f8fafc!important;
+}
+.result-detail-section.maintenance-time .result-detail-section-title{color:#566579!important}
+.result-detail-section.maintenance-time .process-detail-card-row.strong .process-detail-card-value{
+  color:#27364a!important;
+  font-size:12px!important;
+}
+.v20-maintenance{pointer-events:auto!important;z-index:9!important}
+.v20-maintenance.active{z-index:16!important}
+
+.next-rolling-card{height:78px;background:#fff;border:1px solid var(--line);border-radius:6px;padding:13px 16px;display:flex;flex-direction:column;justify-content:center;gap:8px}.next-rolling-card small{color:#56657a;font-size:13px}.actual-overview{grid-template-columns:repeat(6,1fr)}
+
+/* V1.9.155 */
+.actual-main .panel-title span{margin-left:0!important;text-align:left!important;}
+
+/* V1.9.156 rolling demand pool: align with 金工“计划实绩对比”滚动需求池 card */
+.rolling-pool{padding-bottom:0;overflow:hidden;background:#fff}
+.rolling-pool .panel-title{height:58px;padding:0 14px;display:flex;align-items:center;border-bottom:1px solid #e7ebf2}
+.rolling-pool .panel-title b{font-size:15px;color:#172b4d}
+.rolling-pool .panel-title .rolling-live-tag{display:inline-flex;align-items:center;margin:0 0 0 auto;padding:4px 9px;border-radius:12px;background:#eaf8ef;color:#17945b;font-size:11px;line-height:1}
+.rolling-pool-body{padding:14px 12px 12px}
+.rolling-total{height:92px;border:0;border-radius:10px;background:#f2f4ff;padding:15px 10px 12px;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.rolling-total small{display:block;color:#7d889b;font-size:12px;line-height:1.2}
+.rolling-total>div{display:flex;align-items:flex-end;justify-content:center;margin-top:4px;line-height:1}
+.rolling-total b{display:inline-block;margin:0;color:#3348a8;font-size:34px;font-weight:700;letter-spacing:.2px}
+.rolling-total em{display:inline-block;margin:0 0 3px 4px;color:#6f7d92;font-size:12px;font-style:normal}
+.rolling-pool dl{margin:14px 0 0;padding:0;border:1px solid #e5e9f0;border-radius:8px;overflow:hidden;background:#fff}
+.rolling-pool dl div{min-height:38px;display:flex;align-items:center;justify-content:space-between;padding:0 12px;border:0;border-bottom:1px solid #edf0f5}
+.rolling-pool dl div:last-child{border-bottom:0}
+.rolling-pool dt{font-size:12px;color:#69778d}
+.rolling-pool dd{margin:0;font-size:12px;font-weight:700;color:#172b4d;text-align:right;max-width:none}
+.rolling-pool>p{margin:0}
+.rolling-pool .rolling-rule{margin:12px 0 0;padding:11px 12px;border:1px solid #f0d5aa;border-radius:8px;background:#fff9ef;color:#7a6547;line-height:1.55;font-size:11px}
+.rolling-pool .rolling-rule b{display:block;margin-bottom:4px;color:#b86b13;font-size:12px}
+.rolling-pool .rolling-rule span{display:block}
+@media(max-width:1250px){.rolling-pool{display:block}.rolling-pool .panel-title{display:flex}.rolling-pool dl{display:block}.rolling-pool-body{padding:14px 12px 12px}}
+
+
+/* V1.9.157：博众滚动需求池取消质量补产；顶部五个指标等宽，固定重排卡与右侧滚动需求池同宽。 */
+.actual-overview{grid-template-columns:repeat(5,minmax(0,1fr)) 290px!important}
+.next-rolling-card{width:290px!important;box-sizing:border-box!important}
+@media(max-width:1250px){.actual-overview{grid-template-columns:repeat(3,minmax(0,1fr))!important}.next-rolling-card{width:auto!important}}
+
+
+/* V1.9.158：暂停任务复选框置灰；暂停操作保持“暂停”文案，暂停态显示红底白字胶囊。 */
+.actual-link.paused{display:inline-flex;align-items:center;justify-content:center;min-width:44px;height:24px;padding:0 10px;border-radius:12px!important;background:#e5484d!important;color:#fff!important;font-weight:600;line-height:24px;box-shadow:none}
+.actual-paused .actual-check:disabled{cursor:not-allowed;opacity:.45;filter:grayscale(1)}
+
+/* V1.9.163 计划实绩 / 风险异常过滤组件 */
+.list-filter-bar{min-height:48px;padding:8px 14px;border-bottom:1px solid var(--line);background:#fbfcfe;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.list-filter-bar select{height:32px;min-width:118px;border:1px solid #d6dee8;border-radius:5px;background:#fff;padding:0 28px 0 9px;color:#44546a;outline:none}
+.list-filter-search{height:32px;width:245px;border:1px solid #d6dee8;border-radius:5px;background:#fff;display:flex;align-items:center;padding:0 9px;color:#96a3b4}
+.list-filter-search input{border:0;outline:0;width:100%;margin-left:6px;background:transparent;color:#34445a}
+.filter-reset-btn{height:32px;padding:0 13px;border:1px solid #d6dee8;border-radius:5px;background:#fff;color:#52637a;cursor:pointer}
+.filter-reset-btn:hover{border-color:#8fb5ea;color:#1769df;background:#f5f9ff}
+.list-filter-count{margin-left:auto;color:#8a97a9;font-size:12px}
+.actual-filter-bar{padding-right:14px}
+.risk-filter-search{width:290px}
+@media(max-width:1200px){.list-filter-search,.risk-filter-search{width:210px}.list-filter-count{width:100%;margin-left:0}}
+/* V1.9.164 风险异常恢复状态列；催料/授权缺料排程/委外/补录报工仅线下处理，不提供系统建议处理入口 */
+
+/* V1.9.166：风险与异常中仅需线下处理的任务，状态与建议处理统一显示“—”。 */
+
+/* V1.9.167 风险处理 -> 排产调整定位 */
+.v20-task.risk-adjust-focus-task{z-index:12;outline:3px solid rgba(220,38,38,.92);outline-offset:3px;box-shadow:0 0 0 6px rgba(220,38,38,.14),0 8px 20px rgba(15,23,42,.22);animation:riskAdjustTaskPulse 1s ease-in-out 3}
+.v20-day.risk-adjust-focus-time{position:relative;z-index:8;background:rgba(254,226,226,.78)!important;box-shadow:inset 0 -3px 0 #dc2626,0 0 0 2px rgba(220,38,38,.22)}
+.v20-day.risk-adjust-focus-time .v20-day-meta b{color:#b91c1c}
+@keyframes riskAdjustTaskPulse{0%,100%{transform:translateY(0)}50%{transform:translateY(-2px)}}
+/* V1.9.169 风险建议特殊班次：在建议日期刻度上直接标出特殊班次区间 */
+/* V1.9.170 修复时间刻度：保持时间轴绝对定位并占满日期列，避免小时刻度全部挤叠到中间。 */
+.v20-time-scale{position:absolute!important;left:0!important;right:-1px!important;width:auto!important;display:block!important}.v20-risk-special-shift{position:absolute;top:0;height:100%;min-width:36px;background:rgba(64,158,255,.14);border-left:2px solid #409eff;border-right:2px solid #409eff;box-sizing:border-box;z-index:1;pointer-events:none}.v20-risk-special-shift b{position:absolute;top:2px;left:50%;transform:translateX(-50%);padding:2px 7px;border-radius:10px;background:#409eff;color:#fff;font-size:10px;font-style:normal;font-weight:600;white-space:nowrap;box-shadow:0 2px 5px rgba(64,158,255,.2)}.v20-time-scale>i{z-index:2}
+
+/* V1.9.172：风险建议新增甘特任务为独立任务，不继承普通任务的衔接线。 */
+.v20-track .v20-task.risk-suggested-draft:before{display:none!important;content:none!important}
+.v20-track .v20-task.risk-suggested-draft{border-radius:3px!important}
+
+/* V1.9.226：重算后续与保存调整统一使用可手动关闭、5秒自动关闭的弹窗提示 */
+.v19-notice{position:fixed;left:50%;top:50%;width:min(460px,calc(100vw - 32px));background:#fff;border-radius:10px;z-index:108;display:none;transform:translate(-50%,-46%) scale(.97);box-shadow:0 18px 55px rgba(16,33,61,.28);overflow:hidden}
+.v19-notice.show{display:block;transform:translate(-50%,-50%) scale(1)}
+.v19-notice header{display:flex;align-items:center;gap:10px;padding:17px 20px;border-bottom:1px solid var(--line)}
+.v19-notice header>div{flex:1;min-width:0}.v19-notice h3,.v19-notice p{margin:0}.v19-notice h3{font-size:16px;color:#243852}.v19-notice header p{margin-top:4px;color:#8491a3;font-size:12px}
+.v19-notice-icon{width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;background:#eaf7ef;color:#219653;font-weight:800}
+.v19-notice header>button{width:28px;height:28px;border:0;background:transparent;color:#8c98a8;font-size:22px;cursor:pointer}
+.v19-notice-body{padding:22px 20px 17px;color:#44566e;line-height:1.65;font-size:13px}.v19-notice-body>div{padding:12px 14px;border-radius:7px;background:#f4f8fc}.v19-notice-body p{margin:14px 0 0;color:#8a97a8;text-align:right;font-size:12px}.v19-notice-body p b{color:#2f6fb7;font-size:14px}
+.v19-notice footer{display:flex;justify-content:flex-end;padding:12px 20px;border-top:1px solid var(--line)}.v19-notice footer button{height:30px;padding:0 18px;border:1px solid #2f6fb7;border-radius:5px;background:#2f6fb7;color:#fff;cursor:pointer}
+
+.v19-notice-task-list{display:flex;flex-direction:column;gap:8px}.v19-notice-task-list>strong{font-size:12px;color:#71839a}.v19-notice-task{display:flex;flex-direction:column;gap:3px;padding:9px 10px;background:#fff;border:1px solid #e2eaf3;border-radius:6px}.v19-notice-task>b{font-size:13px;color:#243852}.v19-notice-task>span{font-size:12px;line-height:1.6;color:#536981}
+
+.v19-notice-summary{margin-bottom:10px;color:#44566e;font-weight:600}
+
+.result-quick-adjust-toggle{width:100%;display:flex;align-items:center;justify-content:space-between;border:0;background:transparent;padding:0;color:inherit;font:inherit;text-align:left;cursor:pointer}.result-quick-adjust-toggle i{font-style:normal;font-size:16px;color:#6f8298;transition:transform .18s}.quick-adjust.is-collapsed .result-quick-adjust-toggle i{transform:rotate(0deg)}.quick-adjust:not(.is-collapsed) .result-quick-adjust-toggle i{transform:rotate(180deg)}
+.result-task-context-menu{position:fixed;z-index:130;display:none;width:286px;padding:12px 13px;border:1px solid #d9e3ef;border-radius:8px;background:#fff;box-shadow:0 12px 32px rgba(25,47,79,.2);color:#34465f}.result-task-context-menu.show{display:block}.result-task-context-title{font-size:13px;font-weight:800;color:#203754;padding-bottom:9px;border-bottom:1px solid #edf1f6}.result-task-context-check{display:flex;align-items:flex-start;gap:8px;padding:11px 0 6px;font-size:12px;line-height:1.5;cursor:pointer}.result-task-context-check input{margin-top:3px;accent-color:#2f6fb7}.result-task-context-check b{color:#2f6fb7}.result-task-context-menu small{display:block;color:#8492a5;font-size:11px;line-height:1.5}.v20-task.result-task-dimmed{opacity:.28;filter:saturate(.65)}
+
+.result-task-context-adjust{width:100%;height:30px;margin-top:10px;border:1px solid #2f6fb7;border-radius:5px;background:#2f6fb7;color:#fff;font-size:12px;font-weight:700;cursor:pointer}.result-task-context-adjust:hover{background:#245d9b}.v20-gap-segment.gap-dimmed{opacity:.28;filter:saturate(.65)}
+
+/* 右键操作菜单：采用紧凑的系统上下文菜单样式 */
+.result-task-context-menu{width:248px;padding:6px;background:#fff;border:1px solid #d7dee8;border-radius:6px;box-shadow:0 8px 24px rgba(27,44,68,.18);color:#26384f}
+.result-task-context-title{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 9px 7px;font-size:11px;color:#8793a3;font-weight:600}.result-task-context-title b{font-size:12px;color:#263e5c;font-weight:800}.result-task-context-divider{height:1px;margin:0 3px 4px;background:#edf0f4}
+.result-task-context-item{position:relative;width:100%;min-height:34px;display:flex;align-items:center;gap:9px;padding:0 9px;border:0;border-radius:4px;background:transparent;color:#344960;font-size:12px;text-align:left;cursor:pointer}.result-task-context-item:hover{background:#f1f6fc;color:#225e9d}.result-task-context-item input{width:14px;height:14px;margin:0;accent-color:#2f6fb7;cursor:pointer}.result-task-context-item span{flex:1}.result-task-context-checkmark{display:none;font-style:normal;color:#2f6fb7;font-size:13px;font-weight:800}.result-task-context-item input:checked + span + .result-task-context-checkmark{display:block}.result-task-context-icon{width:16px;text-align:center;font-style:normal;color:#2f6fb7;font-size:15px;line-height:1}.result-task-context-hint{padding:2px 9px 7px;color:#9aa6b4;font-size:10px;line-height:1.4}
+
+/* 调整日志按抽屉宽度自适应，禁止出现左右滚动条 */
+.v19-drawer:has(.result-adjust-log-wrap){width:min(1100px,calc(100vw - 32px));overflow-x:hidden}.v19-drawer:has(.result-adjust-log-wrap) .v19-drawer-body{overflow-y:auto;overflow-x:hidden;min-width:0}
+.result-adjust-log-wrap{width:100%;max-width:100%;overflow-x:hidden;overflow-y:auto;padding-bottom:10px}.result-adjust-log-table{width:100%;min-width:0;table-layout:fixed;word-break:break-word}.result-adjust-log-table th,.result-adjust-log-table td{white-space:normal;overflow-wrap:anywhere}.result-adjust-log-table th:nth-child(1){width:8%}.result-adjust-log-table th:nth-child(2){width:11%}.result-adjust-log-table th:nth-child(3){width:10%}.result-adjust-log-table th:nth-child(4){width:11%}.result-adjust-log-table th:nth-child(5){width:12%}.result-adjust-log-table th:nth-child(6){width:13%}.result-adjust-log-table th:nth-child(7){width:14%}.result-adjust-log-table th:nth-child(8){width:9%}.result-adjust-log-table th:nth-child(9){width:5%}.result-adjust-log-table th:nth-child(10){width:7%}
+@media(max-width:900px){.v19-drawer:has(.result-adjust-log-wrap){width:calc(100vw - 20px)}.result-adjust-log-table{font-size:10px}.result-adjust-log-table th,.result-adjust-log-table td{padding:7px 5px}}
+
+.v20-track .v20-task.external{background:#b47c2e!important;border-color:#99671e!important;border-style:dashed!important}.v20-track .v20-task.blocked{background:#aeb7c4!important;border-color:#8f9aaa!important;border-style:dotted!important;color:#fff!important}.v20-track .v20-task.blocked small{color:#fff!important}
+/* V1.9.252 计划实绩暂停备注 */
+.actual-remark{max-width:180px;color:#687c92;white-space:normal;line-height:1.45}.pause-task-form{display:flex;flex-direction:column;gap:12px}.pause-remark-field{display:flex;flex-direction:column;gap:6px;color:#5d7189;font-size:12px}.pause-remark-field textarea{width:100%;min-height:78px;box-sizing:border-box;border:1px solid #d7e0ea;border-radius:6px;padding:8px;color:#334e68;font-size:12px;resize:vertical;outline:0}.pause-remark-field textarea:focus{border-color:#409eff;box-shadow:0 0 0 2px rgba(64,158,255,.08)}.actual-paused .actual-remark{color:#9b6c22}.actual-link.paused{color:#2f72ad}
+
+/* V1.9.254：委外与延期风险使用不同色系；未回厂后续工序显示灰色虚线“待回厂”。 */
+.v20-track .v20-task.external{background:#7651c7!important;border-color:#5637a9!important;border-style:dashed!important;color:#fff!important}
+.v20-track .v20-task.external small{color:#fff!important}
+.v20-track .v20-task.blocked{background:#919ba8!important;border-color:#667381!important;border-style:dashed!important;color:#fff!important;min-width:128px!important}
+.v20-track .v20-task.blocked small{color:#fff!important}
+.load-legend .external{background:#7651c7!important}
+.load-legend .blocked{background:#919ba8!important}
+
+/* V1.9.255：任务悬浮与换型节点解耦。任务悬浮不移动、不抬高换型条，也不把相邻换型节点并入任务的视觉高亮。 */
+.v20-track .v20-task:hover{
+  transform:none!important;
+  z-index:12!important;
+}
+.v20-track .v20-gap-segment:hover,
+.v20-track .v20-gap-segment.active{
+  z-index:10!important;
+}
+
+/* V1.9.256：任务悬浮高亮限制在任务自身边界内，不覆盖相邻换型节点。 */
+.v20-track .v20-task:hover{
+  transform:none!important;
+  z-index:12!important;
+  filter:none!important;
+  box-shadow:0 0 0 2px rgba(47,111,183,.30)!important;
+}
+.v20-track .v20-task.risk:hover{
+  box-shadow:0 0 0 2px rgba(245,128,3,.38)!important;
+}
+.v20-track .v20-task.external:hover{
+  box-shadow:0 0 0 2px rgba(118,81,199,.42)!important;
+}
+
+/* V1.9.257：任务保持独立圆角，同时保留任务与后续任务/换型节点之间的竖向白色分隔线。 */
+.v20-track .v20-task.task-next-divider:after{
+  content:"";
+  position:absolute;
+  right:0;
+  top:5px;
+  bottom:5px;
+  width:1px;
+  background:rgba(255,255,255,.72);
+  pointer-events:none;
+}
+.v20-track .v20-task.changeover-prev-edge{
+  border-top-left-radius:0!important;
+  border-bottom-left-radius:0!important;
+}
+
+/* V1.9.259：任务悬浮时保持换型节点在任务上层，避免任务底色覆盖换型条。 */
+.v20-track .v20-gap-segment{
+  z-index:16!important;
+}
+.v20-track .v20-gap-segment:hover,
+.v20-track .v20-gap-segment.active{
+  z-index:20!important;
+}
+
+/* V1.9.260：任务高亮改为内描边，避免外部阴影把相邻换型节点视觉包入任务。 */
+.v20-track .v20-task:hover{
+  box-shadow:inset 0 0 0 2px rgba(47,111,183,.42)!important;
+  outline:0!important;
+}
+.v20-track .v20-task.risk:hover{
+  box-shadow:inset 0 0 0 2px rgba(255,236,190,.90)!important;
+}
+.v20-track .v20-task.external:hover{
+  box-shadow:inset 0 0 0 2px rgba(235,224,255,.92)!important;
+}
+
+/* V1.9.261：恢复清晰的任务悬浮反馈，高亮仅作用于任务内部。 */
+.v20-track .v20-task:hover{
+  filter:brightness(1.16)!important;
+  box-shadow:inset 0 0 0 2px rgba(255,255,255,.95)!important;
+}
+
+/* V1.9.264：着色订单之外的换型节点必须降级显示，不能继续以黄色实体条出现。 */
+.v20-track .v20-gap-segment.gap-dimmed{
+  opacity:.22!important;
+  filter:grayscale(1)!important;
+  background:#aeb7c4!important;
+  border-color:#8f9aaa!important;
+  box-shadow:none!important;
+}
+
+/* V1.9.262：统一所有甘特条的悬浮/选中高亮，不再按任务状态使用不同的高亮方式。 */
+.v20-track .v20-task:hover,
+.v20-track .v20-task.active,
+.v20-track .v20-gap-segment:hover,
+.v20-track .v20-gap-segment.active,
+.v20-track .v20-maintenance:hover,
+.v20-track .v20-maintenance.active{
+  filter:brightness(1.12)!important;
+  outline:0!important;
+  box-shadow:inset 0 0 0 2px rgba(255,255,255,.92)!important;
+}
+
+/* V1.9.265：换型节点保持透明层，但先去除其下方被选中任务的颜色，避免透明叠加后变成黄色。 */
+.v20-track .v20-gap-segment.gap-dimmed{
+  opacity:1!important;
+  filter:grayscale(1)!important;
+  background:rgba(210,218,228,.62)!important;
+  backdrop-filter:grayscale(1) brightness(1.08)!important;
+  -webkit-backdrop-filter:grayscale(1) brightness(1.08)!important;
+  border-color:rgba(177,187,201,.56)!important;
+  box-shadow:none!important;
+}
+
+/* V1.9.266：换型节点的着色降级层使用浅灰透明色，与其他未选中甘特条保持同一视觉层级。 */
+.v20-track .v20-gap-segment.gap-dimmed{
+  background:rgba(210,218,228,.62)!important;
+  border-color:rgba(177,187,201,.56)!important;
+}
+
+/* V1.9.267：取消任务悬浮滤镜，避免任务下方的透明换型节点被间接提亮；任务用内描边表示高亮。 */
+.v20-track .v20-task:hover,
+.v20-track .v20-task.active{
+  filter:none!important;
+}
+
+/* V1.9.268：着色与悬浮严格隔离。换型节点始终是独立的方角节点，
+   用左右白色竖线与任务分隔；着色订单之外的换型节点只保留灰色半透明弱化层，
+   不再继承任务滤镜、阴影或 backdrop-filter。 */
+.v20-track .v20-gap-segment{
+  border-radius:0!important;
+  box-shadow:none!important;
+  overflow:hidden!important;
+}
+.v20-track .v20-gap-segment:before,
+.v20-track .v20-gap-segment:after{
+  content:""!important;
+  position:absolute!important;
+  top:4px!important;
+  bottom:4px!important;
+  width:1px!important;
+  background:rgba(255,255,255,.90)!important;
+  box-shadow:none!important;
+  pointer-events:none!important;
+  z-index:3!important;
+}
+.v20-track .v20-gap-segment:before{left:0!important;right:auto!important}
+.v20-track .v20-gap-segment:after{right:0!important;left:auto!important}
+.v20-track .v20-task:hover,
+.v20-track .v20-task.active{
+  transform:none!important;
+  filter:none!important;
+  outline:0!important;
+  box-shadow:inset 0 0 0 2px rgba(255,255,255,.95)!important;
+}
+.v20-track.result-highlight-on .v20-gap-segment,
+.v20-track.result-highlight-on .v20-gap-segment:hover,
+.v20-track.result-highlight-on .v20-gap-segment.active{
+  z-index:16!important;
+  opacity:.92!important;
+  filter:grayscale(1)!important;
+  background:#d8dfe7!important;
+  border:0!important;
+  border-radius:0!important;
+  box-shadow:none!important;
+  backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important;
+}
+.v20-track.result-highlight-on .v20-maintenance,
+.v20-track.result-highlight-on .v20-maintenance:hover,
+.v20-track.result-highlight-on .v20-maintenance.active,
+.v20-track.result-highlight-on .v20-maintenance.result-maintenance-dimmed{
+  z-index:9!important;
+  opacity:.28!important;
+  filter:grayscale(1)!important;
+  background:#aeb7c4!important;
+  border:0!important;
+  border-radius:0!important;
+  box-shadow:none!important;
+  outline:0!important;
+  backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important;
+}
+.v20-track.result-highlight-on .v20-task.result-task-dimmed:hover,
+.v20-track.result-highlight-on .v20-task.result-task-dimmed.active{
+  filter:none!important;
+  box-shadow:none!important;
+  outline:0!important;
+}
+/* 滚动计划：列表和计划/实际对比各自内部滚动，保证同一屏能看到两块内容。 */
+.actual-layout{align-items:start;min-height:0}
+.actual-main{min-height:0;overflow:hidden}
+.actual-main .tablebox{max-height:clamp(300px,42vh,470px);overflow:auto}
+.actual-timeline{min-height:0;overflow:hidden}
+.actual-timeline #actualBars{max-height:clamp(240px,34vh,380px);overflow:auto}
+/* 计划/实绩/滚动线条按实际数值显示，0 实绩不绘制误导性的空线。 */
+.actual-bar-row .bar-track.plan{background:#edf3fb}
+.actual-bar-row .bar-track.plan i{background:#9fc3f3}
+.actual-bar-row .bar-track.gap{background:transparent;border:2px dashed #f58003;box-sizing:border-box}
+.actual-bar-row .bar-track.gap i{background:#f58003;height:0}
+/* 与原型图一致：固定三条线，计划/实际/待滚动分别表达三种数据。 */
+.actual-bar-row .bar-track.plan{background:#edf1f5}
+.actual-bar-row .bar-track.plan i{background:#2877df}
+.actual-bar-row .bar-track.actual{background:#edf1f5;border:0}
+.actual-bar-row .bar-track.actual i{background:#3ba272;height:100%}
+.actual-bar-row .bar-track.gap{background:#edf1f5;border:0}
+.actual-bar-row .bar-track.gap i{background:#f58003;height:100%}

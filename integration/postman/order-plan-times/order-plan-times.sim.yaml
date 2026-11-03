@@ -1,0 +1,6 @@
+simulation: aps-order-plan-times
+routing: path
+mocks:
+  - name: aps-order-plan-times-offline
+    routeKey: k3
+    path: ./mock

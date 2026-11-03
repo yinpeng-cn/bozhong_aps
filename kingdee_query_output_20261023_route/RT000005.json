@@ -1,0 +1,1354 @@
+{
+  "Result": {
+    "ResponseStatus": {
+      "IsSuccess": true
+    },
+    "Result": {
+      "Id": 1995617,
+      "FFormId": "ENG_Route",
+      "msterID": 1995617,
+      "DocumentStatus": "C",
+      "ForbidStatus": "A",
+      "MultiLanguageText": [
+        {
+          "PkId": 100008,
+          "LocaleId": 2052,
+          "Name": "眉笔(细笔)",
+          "Description": " "
+        }
+      ],
+      "Name": [
+        {
+          "Key": 2052,
+          "Value": "眉笔(细笔)"
+        }
+      ],
+      "Number": "RT000005",
+      "Description": [
+        {
+          "Key": 2052,
+          "Value": " "
+        }
+      ],
+      "CreateOrgId_Id": 1,
+      "CreateOrgId": {
+        "Id": 1,
+        "MultiLanguageText": [
+          {
+            "PkId": 1,
+            "LocaleId": 2052,
+            "Name": "0409tt"
+          },
+          {
+            "PkId": 100001,
+            "LocaleId": 1033,
+            "Name": " "
+          },
+          {
+            "PkId": 100002,
+            "LocaleId": 3076,
+            "Name": " "
+          }
+        ],
+        "Name": [
+          {
+            "Key": 2052,
+            "Value": "0409tt"
+          },
+          {
+            "Key": 1033,
+            "Value": " "
+          },
+          {
+            "Key": 3076,
+            "Value": " "
+          }
+        ],
+        "Number": "100"
+      },
+      "UseOrgId_Id": 1,
+      "UseOrgId": {
+        "Id": 1,
+        "MultiLanguageText": [
+          {
+            "PkId": 1,
+            "LocaleId": 2052,
+            "Name": "0409tt"
+          },
+          {
+            "PkId": 100001,
+            "LocaleId": 1033,
+            "Name": " "
+          },
+          {
+            "PkId": 100002,
+            "LocaleId": 3076,
+            "Name": " "
+          }
+        ],
+        "Name": [
+          {
+            "Key": 2052,
+            "Value": "0409tt"
+          },
+          {
+            "Key": 1033,
+            "Value": " "
+          },
+          {
+            "Key": 3076,
+            "Value": " "
+          }
+        ],
+        "Number": "100"
+      },
+      "CreatorId_Id": 122369,
+      "CreatorId": {
+        "Id": 122369,
+        "Name": "吴旭红",
+        "UserAccount": "wxh"
+      },
+      "ModifierId_Id": 122369,
+      "ModifierId": {
+        "Id": 122369,
+        "Name": "吴旭红",
+        "UserAccount": "wxh"
+      },
+      "CreateDate": "2024-05-10T15:21:51.67",
+      "ModifyDate": "2025-06-24T21:22:29.71",
+      "ForbidderId_Id": 0,
+      "ForbidderId": null,
+      "ApproverId_Id": 122369,
+      "ApproverId": {
+        "Id": 122369,
+        "Name": "吴旭红",
+        "UserAccount": "wxh"
+      },
+      "ForbidDate": null,
+      "ApproveDate": "2025-06-24T21:22:30.723",
+      "MATERIALID_Id": 0,
+      "MATERIALID": null,
+      "EFFECTDATE": "2024-05-01T00:00:00",
+      "ExpireDate": "9999-12-31T00:00:00",
+      "IsSystemSet": false,
+      "ProcessType": "C",
+      "RouteGroupId_Id": 1995609,
+      "RouteGroupId": {
+        "Id": 1995609,
+        "Number": "01",
+        "MultiLanguageText": [
+          {
+            "PkId": 100003,
+            "LocaleId": 2052,
+            "Name": "配料"
+          }
+        ],
+        "Name": [
+          {
+            "Key": 2052,
+            "Value": "配料"
+          }
+        ]
+      },
+      "ProDepartmentId_Id": 181718,
+      "ProDepartmentId": {
+        "Id": 181718,
+        "msterID": 181718,
+        "MultiLanguageText": [
+          {
+            "PkId": 100083,
+            "LocaleId": 2052,
+            "Name": "配料车间(眉笔)"
+          }
+        ],
+        "Name": [
+          {
+            "Key": 2052,
+            "Value": "配料车间(眉笔)"
+          }
+        ],
+        "Number": "BM000078",
+        "F_ywzc_Base_Id": 0,
+        "F_ywzc_Base": null
+      },
+      "AlterNumber": " ",
+      "BatchFrom": 0.0,
+      "BatchTo": 9999999.0,
+      "UnitID_Id": 100028,
+      "UnitID": {
+        "Id": 100028,
+        "msterID": 100028,
+        "MultiLanguageText": [
+          {
+            "PkId": 100003,
+            "LocaleId": 2052,
+            "Name": "千克"
+          }
+        ],
+        "Name": [
+          {
+            "Key": 2052,
+            "Value": "千克"
+          }
+        ],
+        "Number": "千克",
+        "Precision": 6,
+        "RoundType": "1",
+        "UNITCONVERTRATE": [
+          {
+            "Id": 100003,
+            "ConvertType": "0"
+          }
+        ]
+      },
+      "MaterialGroupId_Id": 0,
+      "MaterialGroupId": null,
+      "PLMRouteId": " ",
+      "RouteSrc": "E",
+      "ProduceType": "C",
+      "BomId_Id": 0,
+      "BomId": null,
+      "AuxPropId_Id": 0,
+      "AuxPropId": null,
+      "AutoInStore": "C",
+      "ProcessCheckSchemaId_Id": 0,
+      "ProcessCheckSchemaId": null,
+      "InspectCheckSchemaId_Id": 0,
+      "InspectCheckSchemaId": null,
+      "FailAutoInStore": "A",
+      "F_ywzc_Text": " ",
+      "F_ywzc_Decimal": 1.0,
+      "F_ywzc_scnum": 0.0,
+      "F_ywzc_Text1": "",
+      "F_ywzc_Base_Id": 0,
+      "F_ywzc_Base": null,
+      "RouteOperSeq": [
+        {
+          "Id": 100008,
+          "Seq": 1,
+          "SeqNumber": "0",
+          "MultiLanguageText": [
+            {
+              "PkId": 100008,
+              "LocaleId": 2052,
+              "SeqName": "主序列",
+              "SeqRemark": " "
+            }
+          ],
+          "SeqName": [
+            {
+              "Key": 2052,
+              "Value": "主序列"
+            }
+          ],
+          "SeqType": "M",
+          "SeqAlignment": " ",
+          "SeqRefer": " ",
+          "SeqRemark": [
+            {
+              "Key": 2052,
+              "Value": " "
+            }
+          ],
+          "SeqOut": 0,
+          "SeqIn": 0,
+          "F_ywzc_Decimal6": 0.0,
+          "RouteOperDetail": [
+            {
+              "Id": 100016,
+              "Seq": 1,
+              "WorkCenterId_Id": 1995598,
+              "WorkCenterId": {
+                "Id": 1995598,
+                "FFormId": "ENG_WorkCenter",
+                "msterID": 1995598,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100004,
+                    "LocaleId": 2052,
+                    "Name": "配料车间(眉笔)"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "配料车间(眉笔)"
+                  }
+                ],
+                "Number": "WC000004",
+                "UseOrgId_Id": 1,
+                "UseOrgId": {
+                  "Id": 1,
+                  "Number": "100",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 1,
+                      "LocaleId": 2052,
+                      "Name": "0409tt"
+                    },
+                    {
+                      "PkId": 100001,
+                      "LocaleId": 1033,
+                      "Name": " "
+                    },
+                    {
+                      "PkId": 100002,
+                      "LocaleId": 3076,
+                      "Name": " "
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "0409tt"
+                    },
+                    {
+                      "Key": 1033,
+                      "Value": " "
+                    },
+                    {
+                      "Key": 3076,
+                      "Value": " "
+                    }
+                  ]
+                },
+                "DeptID_Id": 181718,
+                "DeptID": {
+                  "Id": 181718,
+                  "msterID": 181718,
+                  "Number": "BM000078",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 100083,
+                      "LocaleId": 2052,
+                      "Name": "配料车间(眉笔)"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "配料车间(眉笔)"
+                    }
+                  ]
+                },
+                "EffectDate": "2024-05-10T00:00:00",
+                "ExpireDate": "9999-12-31T00:00:00",
+                "OptCtrlCodeID_Id": 10818,
+                "OptCtrlCodeID": {
+                  "Id": 10818,
+                  "msterID": 10818,
+                  "Number": "OCC000001_SYS",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 1,
+                      "LocaleId": 2052,
+                      "Name": "质量+汇报"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "质量+汇报"
+                    }
+                  ]
+                },
+                "ProcessID_Id": 0,
+                "ProcessID": null,
+                "IsDiscreteOperDispDetail": false,
+                "WorkCenterScheduling": [
+                  {
+                    "Id": 100004,
+                    "Seq": 1,
+                    "StdQueueTime": 0.0,
+                    "StdQueueTimeUnit": "20",
+                    "StdWaitTime": 0.0,
+                    "StdWaitTimeUnit": "20",
+                    "StdCarryTime": 0.0,
+                    "StdCarryTimeUnit": "20",
+                    "MinQueueTime": 0.0,
+                    "MinQueueTimeUnit": "20",
+                    "MinWaitTime": 0.0,
+                    "MinWaitTimeUnit": "20",
+                    "MinCarryTime": 0.0,
+                    "MinCarryTimeUnit": "20"
+                  }
+                ]
+              },
+              "ProcessId_Id": 1995551,
+              "ProcessId": {
+                "Id": 1995551,
+                "msterID": 1995551,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100020,
+                    "LocaleId": 2052,
+                    "Name": "细笔研磨",
+                    "Description": " "
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "细笔研磨"
+                  }
+                ],
+                "Number": "PRC000005",
+                "Description": [
+                  {
+                    "Key": 2052,
+                    "Value": " "
+                  }
+                ],
+                "ExpireDate": "9999-12-31T00:00:00",
+                "EffectDate": "2024-05-10T00:00:00",
+                "DataAcOrder": "E",
+                "FeatureFlag": "A",
+                "F_zc_Decimal": 0.0,
+                "F_ZC_ZYGX_Id": 202273,
+                "F_ZC_ZYGX": {
+                  "Id": 202273,
+                  "msterID": 202273,
+                  "Number": "F01",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 100373,
+                      "LocaleId": 2052,
+                      "Name": "眉笔配料"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "眉笔配料"
+                    }
+                  ]
+                },
+                "F_ywzc_CheckBox": false
+              },
+              "MultiLanguageText": [
+                {
+                  "PkId": 100017,
+                  "LocaleId": 2052,
+                  "OperDescription": "细笔研磨"
+                }
+              ],
+              "OperDescription": [
+                {
+                  "Key": 2052,
+                  "Value": "细笔研磨"
+                }
+              ],
+              "OptCtrlCodeId_Id": 1995615,
+              "OptCtrlCodeId": {
+                "Id": 1995615,
+                "msterID": 1995615,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100002,
+                    "LocaleId": 2052,
+                    "Name": "免检"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "免检"
+                  }
+                ],
+                "Number": "OCC000001",
+                "ReportMode": "10",
+                "ProcessingMode": "10",
+                "OptTimeUnit": "20"
+              },
+              "Activity1Id_Id": 40381,
+              "Activity1Id": {
+                "Id": 40381,
+                "msterID": 40381,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 2,
+                    "LocaleId": 2052,
+                    "Name": "加工活动"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "加工活动"
+                  }
+                ],
+                "Number": "JBHD02_SYS",
+                "Phase": "20",
+                "FUnitID_Id": 80506,
+                "FUnitID": {
+                  "Id": 80506,
+                  "msterID": 80506,
+                  "Number": "minute",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 20192,
+                      "LocaleId": 2052,
+                      "Name": "分"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "分"
+                    }
+                  ]
+                },
+                "DefaultValue": 0.0
+              },
+              "Activity1Qty": 0.0,
+              "Activity2Id_Id": 0,
+              "Activity2Id": null,
+              "Activity2Qty": 0.0,
+              "Activity3Id_Id": 0,
+              "Activity3Id": null,
+              "Activity3Qty": 0.0,
+              "Activity4Id_Id": 0,
+              "Activity4Id": null,
+              "Activity4Qty": 0.0,
+              "Activity5Id_Id": 0,
+              "Activity5Id": null,
+              "Activity5Qty": 0.0,
+              "Activity6Id_Id": 0,
+              "Activity6Id": null,
+              "Activity6Qty": 0.0,
+              "BaseBatch": 1.0,
+              "OperUnitID_Id": 100028,
+              "OperUnitID": {
+                "Id": 100028,
+                "msterID": 100028,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100003,
+                    "LocaleId": 2052,
+                    "Name": "千克"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "千克"
+                  }
+                ],
+                "Number": "千克",
+                "Precision": 6,
+                "RoundType": "1",
+                "UNITCONVERTRATE": [
+                  {
+                    "Id": 100003,
+                    "ConvertType": "0"
+                  }
+                ]
+              },
+              "UnitTransHeadQty": 1.0,
+              "UnitTransOperQty": 1.0,
+              "KeyOper": "S",
+              "LeadTime": 0.0,
+              "OffsetTime": -1.0,
+              "IsSplitSchedule": false,
+              "AdviceSplitQty": 0.0,
+              "SplitMinWorkTimeUnit": "20",
+              "SplitMinWorkTime": 0.0,
+              "IsIteration": false,
+              "IterationMinTime": 0.0,
+              "IterationMinTimeUnit": "20",
+              "IterationMinBatch": 0.0,
+              "IsSameTime": false,
+              "StdQueueTime": 0.0,
+              "StdQueueTimeUnit": "20",
+              "MinQueueTime": 0.0,
+              "MinQueueTimeUnit": "20",
+              "StdWaitTime": 0.0,
+              "StdWaitTimeUnit": "20",
+              "MinWaitTime": 0.0,
+              "MinWaitTimeUnit": "20",
+              "StdMoveTime": 0.0,
+              "StdMoveTimeUnit": "20",
+              "MinMoveTime": 0.0,
+              "MinMoveTimeUnit": "20",
+              "PurchaseOrgId_Id": 0,
+              "PurchaseOrgId": null,
+              "PurchaseGroupId_Id": 0,
+              "PurchaseGroupId": null,
+              "OutSrcLeadTime": 0.0,
+              "Supplier_Id": 0,
+              "Supplier": null,
+              "OutSrcPrice": 0.0,
+              "OutSrcCurrency_Id": 0,
+              "OutSrcCurrency": null,
+              "ValuationQty": 0.0,
+              "ValuationUnitID_Id": 0,
+              "ValuationUnitID": null,
+              "RateOperQty": 0.0,
+              "RateValQty": 0.0,
+              "OperAlterNumber": " ",
+              "OperCreatorId_Id": 122369,
+              "OperCreatorId": {
+                "Id": 122369,
+                "Name": "吴旭红",
+                "UserAccount": "wxh"
+              },
+              "OperCreateDate": "2024-05-10T00:00:00",
+              "OperModifierId_Id": 122369,
+              "OperModifierId": {
+                "Id": 122369,
+                "Name": "吴旭红",
+                "UserAccount": "wxh"
+              },
+              "OperModifyDate": "2024-05-10T15:21:51.67",
+              "RejectionRate": 0.0,
+              "ProOrgId_Id": 1,
+              "ProOrgId": {
+                "Id": 1,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 1,
+                    "LocaleId": 2052,
+                    "Name": "0409tt"
+                  },
+                  {
+                    "PkId": 100001,
+                    "LocaleId": 1033,
+                    "Name": " "
+                  },
+                  {
+                    "PkId": 100002,
+                    "LocaleId": 3076,
+                    "Name": " "
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "0409tt"
+                  },
+                  {
+                    "Key": 1033,
+                    "Value": " "
+                  },
+                  {
+                    "Key": 3076,
+                    "Value": " "
+                  }
+                ],
+                "Number": "100"
+              },
+              "Activity1UnitID_Id": 80506,
+              "Activity1UnitID": {
+                "Id": 80506,
+                "msterID": 80506,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 20192,
+                    "LocaleId": 2052,
+                    "Name": "分"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "分"
+                  }
+                ],
+                "Number": "minute",
+                "Precision": 3,
+                "RoundType": "1",
+                "UNITCONVERTRATE": [
+                  {
+                    "Id": 20182,
+                    "ConvertType": "0"
+                  }
+                ]
+              },
+              "Activity2UnitID_Id": 0,
+              "Activity2UnitID": null,
+              "Activity3UnitID_Id": 0,
+              "Activity3UnitID": null,
+              "Activity4UnitID_Id": 0,
+              "Activity4UnitID": null,
+              "Activity5UnitID_Id": 0,
+              "Activity5UnitID": null,
+              "Activity6UnitID_Id": 0,
+              "Activity6UnitID": null,
+              "OperNumber": 10,
+              "IsDirty": false,
+              "DepartmentId_Id": 181718,
+              "DepartmentId": {
+                "Id": 181718,
+                "msterID": 181718,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100083,
+                    "LocaleId": 2052,
+                    "Name": "配料车间(眉笔)"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "配料车间(眉笔)"
+                  }
+                ],
+                "Number": "BM000078",
+                "F_ywzc_Base_Id": 0,
+                "F_ywzc_Base": null
+              },
+              "ScrapPrice": 0.0,
+              "FMatScrapPrice": 0.0,
+              "QCSchemeId_Id": 0,
+              "QCSchemeId": null,
+              "TaxRate": 0.0,
+              "PLMRouteEntryId": " ",
+              "RouteDetailSrc": "E",
+              "IsFirstPieceInspect": false,
+              "IsLinkageSchedule": false,
+              "ScheduleTime": "A",
+              "ScheduleResourceId_Id": 0,
+              "ScheduleResourceId": null,
+              "Activity1FormulaId_Id": 40387,
+              "Activity1FormulaId": {
+                "Id": 40387,
+                "msterID": 40387,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 5,
+                    "LocaleId": 2052,
+                    "Name": "加工活动总量内置公式"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "加工活动总量内置公式"
+                  }
+                ],
+                "Number": "CJGS05_SYS"
+              },
+              "Activity1RepFormulaId_Id": 40390,
+              "Activity1RepFormulaId": {
+                "Id": 40390,
+                "msterID": 40390,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 8,
+                    "LocaleId": 2052,
+                    "Name": "加工活动汇报量内置公式"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "加工活动汇报量内置公式"
+                  }
+                ],
+                "Number": "CJGS08_SYS"
+              },
+              "Activity2FormulaId_Id": 0,
+              "Activity2FormulaId": null,
+              "Activity2RepFormulaId_Id": 0,
+              "Activity2RepFormulaId": null,
+              "Activity3FormulaId_Id": 0,
+              "Activity3FormulaId": null,
+              "Activity3RepFormulaId_Id": 0,
+              "Activity3RepFormulaId": null,
+              "Activity4FormulaId_Id": 0,
+              "Activity4FormulaId": null,
+              "Activity4RepFormulaId_Id": 0,
+              "Activity4RepFormulaId": null,
+              "Activity5FormulaId_Id": 0,
+              "Activity5FormulaId": null,
+              "Activity5RepFormulaId_Id": 0,
+              "Activity5RepFormulaId": null,
+              "Activity6FormulaId_Id": 0,
+              "Activity6FormulaId": null,
+              "Activity6RepFormulaId_Id": 0,
+              "Activity6RepFormulaId": null,
+              "ScanFeatureCode": "N",
+              "OperPhase": 0,
+              "RateProQty": 0.0,
+              "ConvertType": " ",
+              "OutSrcTaxPrice": 0.0,
+              "ScrapTaxPrice": 0.0,
+              "MatScrapTaxPrice": 0.0,
+              "SelMoType": "A",
+              "DefectReworkMode": " ",
+              "EnableLocationNo": false,
+              "FirstInspectControl": " ",
+              "ReportCeilRatio": 0.0,
+              "ReportFloorRatio": 0.0,
+              "IsDiscreteOperDispDetail": false,
+              "IsProcessRecordStation": false,
+              "IsQualityInspectStation": false,
+              "ProcessCheckSchemaEntryId_Id": 0,
+              "ProcessCheckSchemaEntryId": null,
+              "InspectCheckSchemaEntryId_Id": 0,
+              "InspectCheckSchemaEntryId": null,
+              "IsCheckProcessRecord": false,
+              "IsCheckProcessInspect": false,
+              "F_ywzc_Decimal1": 0.0,
+              "F_ywzc_Decimal2": 0.0,
+              "F_ywzc_Decimal3": 1.0,
+              "F_ywzc_Decimal4": 1.0,
+              "F_ywzc_Decimal5": 0.0,
+              "F_ywzc_gxjg": 0.0,
+              "F_ywzc_Text2": "",
+              "F_ywzc_Decimal7": 0.0,
+              "F_ywzc_SubEntity": []
+            },
+            {
+              "Id": 100058,
+              "Seq": 2,
+              "WorkCenterId_Id": 1995598,
+              "WorkCenterId": {
+                "Id": 1995598,
+                "FFormId": "ENG_WorkCenter",
+                "msterID": 1995598,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100004,
+                    "LocaleId": 2052,
+                    "Name": "配料车间(眉笔)"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "配料车间(眉笔)"
+                  }
+                ],
+                "Number": "WC000004",
+                "UseOrgId_Id": 1,
+                "UseOrgId": {
+                  "Id": 1,
+                  "Number": "100",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 1,
+                      "LocaleId": 2052,
+                      "Name": "0409tt"
+                    },
+                    {
+                      "PkId": 100001,
+                      "LocaleId": 1033,
+                      "Name": " "
+                    },
+                    {
+                      "PkId": 100002,
+                      "LocaleId": 3076,
+                      "Name": " "
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "0409tt"
+                    },
+                    {
+                      "Key": 1033,
+                      "Value": " "
+                    },
+                    {
+                      "Key": 3076,
+                      "Value": " "
+                    }
+                  ]
+                },
+                "DeptID_Id": 181718,
+                "DeptID": {
+                  "Id": 181718,
+                  "msterID": 181718,
+                  "Number": "BM000078",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 100083,
+                      "LocaleId": 2052,
+                      "Name": "配料车间(眉笔)"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "配料车间(眉笔)"
+                    }
+                  ]
+                },
+                "EffectDate": "2024-05-10T00:00:00",
+                "ExpireDate": "9999-12-31T00:00:00",
+                "OptCtrlCodeID_Id": 10818,
+                "OptCtrlCodeID": {
+                  "Id": 10818,
+                  "msterID": 10818,
+                  "Number": "OCC000001_SYS",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 1,
+                      "LocaleId": 2052,
+                      "Name": "质量+汇报"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "质量+汇报"
+                    }
+                  ]
+                },
+                "ProcessID_Id": 0,
+                "ProcessID": null,
+                "IsDiscreteOperDispDetail": false,
+                "WorkCenterScheduling": [
+                  {
+                    "Id": 100004,
+                    "Seq": 1,
+                    "StdQueueTime": 0.0,
+                    "StdQueueTimeUnit": "20",
+                    "StdWaitTime": 0.0,
+                    "StdWaitTimeUnit": "20",
+                    "StdCarryTime": 0.0,
+                    "StdCarryTimeUnit": "20",
+                    "MinQueueTime": 0.0,
+                    "MinQueueTimeUnit": "20",
+                    "MinWaitTime": 0.0,
+                    "MinWaitTimeUnit": "20",
+                    "MinCarryTime": 0.0,
+                    "MinCarryTimeUnit": "20"
+                  }
+                ]
+              },
+              "ProcessId_Id": 1995556,
+              "ProcessId": {
+                "Id": 1995556,
+                "msterID": 1995556,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100023,
+                    "LocaleId": 2052,
+                    "Name": "细笔浇芯",
+                    "Description": " "
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "细笔浇芯"
+                  }
+                ],
+                "Number": "PRC000008",
+                "Description": [
+                  {
+                    "Key": 2052,
+                    "Value": " "
+                  }
+                ],
+                "ExpireDate": "9999-12-31T00:00:00",
+                "EffectDate": "2024-05-10T00:00:00",
+                "DataAcOrder": "E",
+                "FeatureFlag": "A",
+                "F_zc_Decimal": 0.0,
+                "F_ZC_ZYGX_Id": 168334,
+                "F_ZC_ZYGX": {
+                  "Id": 168334,
+                  "msterID": 168334,
+                  "Number": "F017",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 100230,
+                      "LocaleId": 2052,
+                      "Name": "制芯"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "制芯"
+                    }
+                  ]
+                },
+                "F_ywzc_CheckBox": false
+              },
+              "MultiLanguageText": [
+                {
+                  "PkId": 100059,
+                  "LocaleId": 2052,
+                  "OperDescription": "细笔浇芯"
+                }
+              ],
+              "OperDescription": [
+                {
+                  "Key": 2052,
+                  "Value": "细笔浇芯"
+                }
+              ],
+              "OptCtrlCodeId_Id": 10818,
+              "OptCtrlCodeId": {
+                "Id": 10818,
+                "msterID": 10818,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 1,
+                    "LocaleId": 2052,
+                    "Name": "质量+汇报"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "质量+汇报"
+                  }
+                ],
+                "Number": "OCC000001_SYS",
+                "ReportMode": "10",
+                "ProcessingMode": "10",
+                "OptTimeUnit": "20"
+              },
+              "Activity1Id_Id": 40381,
+              "Activity1Id": {
+                "Id": 40381,
+                "msterID": 40381,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 2,
+                    "LocaleId": 2052,
+                    "Name": "加工活动"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "加工活动"
+                  }
+                ],
+                "Number": "JBHD02_SYS",
+                "Phase": "20",
+                "FUnitID_Id": 80506,
+                "FUnitID": {
+                  "Id": 80506,
+                  "msterID": 80506,
+                  "Number": "minute",
+                  "MultiLanguageText": [
+                    {
+                      "PkId": 20192,
+                      "LocaleId": 2052,
+                      "Name": "分"
+                    }
+                  ],
+                  "Name": [
+                    {
+                      "Key": 2052,
+                      "Value": "分"
+                    }
+                  ]
+                },
+                "DefaultValue": 0.0
+              },
+              "Activity1Qty": 0.0,
+              "Activity2Id_Id": 0,
+              "Activity2Id": null,
+              "Activity2Qty": 0.0,
+              "Activity3Id_Id": 0,
+              "Activity3Id": null,
+              "Activity3Qty": 0.0,
+              "Activity4Id_Id": 0,
+              "Activity4Id": null,
+              "Activity4Qty": 0.0,
+              "Activity5Id_Id": 0,
+              "Activity5Id": null,
+              "Activity5Qty": 0.0,
+              "Activity6Id_Id": 0,
+              "Activity6Id": null,
+              "Activity6Qty": 0.0,
+              "BaseBatch": 1.0,
+              "OperUnitID_Id": 100028,
+              "OperUnitID": {
+                "Id": 100028,
+                "msterID": 100028,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100003,
+                    "LocaleId": 2052,
+                    "Name": "千克"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "千克"
+                  }
+                ],
+                "Number": "千克",
+                "Precision": 6,
+                "RoundType": "1",
+                "UNITCONVERTRATE": [
+                  {
+                    "Id": 100003,
+                    "ConvertType": "0"
+                  }
+                ]
+              },
+              "UnitTransHeadQty": 1.0,
+              "UnitTransOperQty": 1.0,
+              "KeyOper": "S",
+              "LeadTime": 0.0,
+              "OffsetTime": -1.0,
+              "IsSplitSchedule": false,
+              "AdviceSplitQty": 0.0,
+              "SplitMinWorkTimeUnit": "20",
+              "SplitMinWorkTime": 0.0,
+              "IsIteration": false,
+              "IterationMinTime": 0.0,
+              "IterationMinTimeUnit": "20",
+              "IterationMinBatch": 0.0,
+              "IsSameTime": false,
+              "StdQueueTime": 0.0,
+              "StdQueueTimeUnit": "20",
+              "MinQueueTime": 0.0,
+              "MinQueueTimeUnit": "20",
+              "StdWaitTime": 0.0,
+              "StdWaitTimeUnit": "20",
+              "MinWaitTime": 0.0,
+              "MinWaitTimeUnit": "20",
+              "StdMoveTime": 0.0,
+              "StdMoveTimeUnit": "20",
+              "MinMoveTime": 0.0,
+              "MinMoveTimeUnit": "20",
+              "PurchaseOrgId_Id": 0,
+              "PurchaseOrgId": null,
+              "PurchaseGroupId_Id": 0,
+              "PurchaseGroupId": null,
+              "OutSrcLeadTime": 0.0,
+              "Supplier_Id": 0,
+              "Supplier": null,
+              "OutSrcPrice": 0.0,
+              "OutSrcCurrency_Id": 0,
+              "OutSrcCurrency": null,
+              "ValuationQty": 0.0,
+              "ValuationUnitID_Id": 0,
+              "ValuationUnitID": null,
+              "RateOperQty": 0.0,
+              "RateValQty": 0.0,
+              "OperAlterNumber": " ",
+              "OperCreatorId_Id": 122369,
+              "OperCreatorId": {
+                "Id": 122369,
+                "Name": "吴旭红",
+                "UserAccount": "wxh"
+              },
+              "OperCreateDate": "2024-08-06T00:00:00",
+              "OperModifierId_Id": 122369,
+              "OperModifierId": {
+                "Id": 122369,
+                "Name": "吴旭红",
+                "UserAccount": "wxh"
+              },
+              "OperModifyDate": "2024-08-06T00:00:00",
+              "RejectionRate": 0.0,
+              "ProOrgId_Id": 1,
+              "ProOrgId": {
+                "Id": 1,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 1,
+                    "LocaleId": 2052,
+                    "Name": "0409tt"
+                  },
+                  {
+                    "PkId": 100001,
+                    "LocaleId": 1033,
+                    "Name": " "
+                  },
+                  {
+                    "PkId": 100002,
+                    "LocaleId": 3076,
+                    "Name": " "
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "0409tt"
+                  },
+                  {
+                    "Key": 1033,
+                    "Value": " "
+                  },
+                  {
+                    "Key": 3076,
+                    "Value": " "
+                  }
+                ],
+                "Number": "100"
+              },
+              "Activity1UnitID_Id": 80506,
+              "Activity1UnitID": {
+                "Id": 80506,
+                "msterID": 80506,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 20192,
+                    "LocaleId": 2052,
+                    "Name": "分"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "分"
+                  }
+                ],
+                "Number": "minute",
+                "Precision": 3,
+                "RoundType": "1",
+                "UNITCONVERTRATE": [
+                  {
+                    "Id": 20182,
+                    "ConvertType": "0"
+                  }
+                ]
+              },
+              "Activity2UnitID_Id": 0,
+              "Activity2UnitID": null,
+              "Activity3UnitID_Id": 0,
+              "Activity3UnitID": null,
+              "Activity4UnitID_Id": 0,
+              "Activity4UnitID": null,
+              "Activity5UnitID_Id": 0,
+              "Activity5UnitID": null,
+              "Activity6UnitID_Id": 0,
+              "Activity6UnitID": null,
+              "OperNumber": 20,
+              "IsDirty": false,
+              "DepartmentId_Id": 181718,
+              "DepartmentId": {
+                "Id": 181718,
+                "msterID": 181718,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 100083,
+                    "LocaleId": 2052,
+                    "Name": "配料车间(眉笔)"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "配料车间(眉笔)"
+                  }
+                ],
+                "Number": "BM000078",
+                "F_ywzc_Base_Id": 0,
+                "F_ywzc_Base": null
+              },
+              "ScrapPrice": 0.0,
+              "FMatScrapPrice": 0.0,
+              "QCSchemeId_Id": 0,
+              "QCSchemeId": null,
+              "TaxRate": 0.0,
+              "PLMRouteEntryId": " ",
+              "RouteDetailSrc": "E",
+              "IsFirstPieceInspect": false,
+              "IsLinkageSchedule": false,
+              "ScheduleTime": "A",
+              "ScheduleResourceId_Id": 0,
+              "ScheduleResourceId": null,
+              "Activity1FormulaId_Id": 40387,
+              "Activity1FormulaId": {
+                "Id": 40387,
+                "msterID": 40387,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 5,
+                    "LocaleId": 2052,
+                    "Name": "加工活动总量内置公式"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "加工活动总量内置公式"
+                  }
+                ],
+                "Number": "CJGS05_SYS"
+              },
+              "Activity1RepFormulaId_Id": 40390,
+              "Activity1RepFormulaId": {
+                "Id": 40390,
+                "msterID": 40390,
+                "MultiLanguageText": [
+                  {
+                    "PkId": 8,
+                    "LocaleId": 2052,
+                    "Name": "加工活动汇报量内置公式"
+                  }
+                ],
+                "Name": [
+                  {
+                    "Key": 2052,
+                    "Value": "加工活动汇报量内置公式"
+                  }
+                ],
+                "Number": "CJGS08_SYS"
+              },
+              "Activity2FormulaId_Id": 0,
+              "Activity2FormulaId": null,
+              "Activity2RepFormulaId_Id": 0,
+              "Activity2RepFormulaId": null,
+              "Activity3FormulaId_Id": 0,
+              "Activity3FormulaId": null,
+              "Activity3RepFormulaId_Id": 0,
+              "Activity3RepFormulaId": null,
+              "Activity4FormulaId_Id": 0,
+              "Activity4FormulaId": null,
+              "Activity4RepFormulaId_Id": 0,
+              "Activity4RepFormulaId": null,
+              "Activity5FormulaId_Id": 0,
+              "Activity5FormulaId": null,
+              "Activity5RepFormulaId_Id": 0,
+              "Activity5RepFormulaId": null,
+              "Activity6FormulaId_Id": 0,
+              "Activity6FormulaId": null,
+              "Activity6RepFormulaId_Id": 0,
+              "Activity6RepFormulaId": null,
+              "ScanFeatureCode": "N",
+              "OperPhase": 0,
+              "RateProQty": 0.0,
+              "ConvertType": " ",
+              "OutSrcTaxPrice": 0.0,
+              "ScrapTaxPrice": 0.0,
+              "MatScrapTaxPrice": 0.0,
+              "SelMoType": "A",
+              "DefectReworkMode": " ",
+              "EnableLocationNo": false,
+              "FirstInspectControl": " ",
+              "ReportCeilRatio": 0.0,
+              "ReportFloorRatio": 0.0,
+              "IsDiscreteOperDispDetail": false,
+              "IsProcessRecordStation": false,
+              "IsQualityInspectStation": false,
+              "ProcessCheckSchemaEntryId_Id": 0,
+              "ProcessCheckSchemaEntryId": null,
+              "InspectCheckSchemaEntryId_Id": 0,
+              "InspectCheckSchemaEntryId": null,
+              "IsCheckProcessRecord": false,
+              "IsCheckProcessInspect": false,
+              "F_ywzc_Decimal1": 0.0,
+              "F_ywzc_Decimal2": 0.0,
+              "F_ywzc_Decimal3": 1.0,
+              "F_ywzc_Decimal4": 1.0,
+              "F_ywzc_Decimal5": 0.0,
+              "F_ywzc_gxjg": 0.0,
+              "F_ywzc_Text2": "",
+              "F_ywzc_Decimal7": 0.0,
+              "F_ywzc_SubEntity": []
+            }
+          ]
+        }
+      ],
+      "F_zc_Entity1": [],
+      "BOS_ConvertTakeDataInfo": null
+    }
+  }
+}

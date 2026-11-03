@@ -1,0 +1,394 @@
+[
+  {
+    "id": "aps-sync-tab",
+    "type": "tab",
+    "label": "APS生产数据同步",
+    "disabled": false,
+    "info": "通过环境变量切换客户源系统地址，每周全量、每2小时增量同步。"
+  },
+  {
+    "id": "aps-full-inject",
+    "type": "inject",
+    "z": "aps-sync-tab",
+    "name": "每周日全量 02:00",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "00 02 * * 0",
+    "once": false,
+    "onceDelay": 0.1,
+    "payload": "full",
+    "payloadType": "str",
+    "x": 150,
+    "y": 100,
+    "wires": [
+      [
+        "aps-source-request"
+      ]
+    ]
+  },
+  {
+    "id": "aps-incremental-inject",
+    "type": "inject",
+    "z": "aps-sync-tab",
+    "name": "每2小时增量 第05分",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "05 */2 * * *",
+    "once": false,
+    "onceDelay": 0.1,
+    "payload": "incremental",
+    "payloadType": "str",
+    "x": 160,
+    "y": 160,
+    "wires": [
+      [
+        "aps-source-request"
+      ]
+    ]
+  },
+  {
+    "id": "aps-source-request",
+    "type": "function",
+    "z": "aps-sync-tab",
+    "name": "设置源系统请求",
+    "func": "const mode = msg.payload === 'full' ? 'full' : 'incremental';\nconst base = env.get('SOURCE_BASE_URL');\nconst path = mode === 'full' ? env.get('SOURCE_FULL_PATH') : env.get('SOURCE_INCREMENTAL_PATH');\nif (!base || !path) { node.error('SOURCE_BASE_URL 或同步路径未配置', msg); return null; }\nconst last = flow.get('lastSuccessAt') || '1970-01-01T00:00:00Z';\nmsg.syncMode = mode;\nmsg.batchId = `NODERED-${mode}-${Date.now()}`;\nmsg.url = `${base.replace(/\\/$/, '')}${path}`;\nif (mode === 'incremental') msg.url += `?since=${encodeURIComponent(last)}`;\nmsg.headers = { Authorization: `Bearer ${env.get('SOURCE_TOKEN') || ''}` };\nmsg.method = 'GET';\nreturn msg;",
+    "outputs": 1,
+    "x": 390,
+    "y": 130,
+    "wires": [
+      [
+        "aps-source-http"
+      ]
+    ]
+  },
+  {
+    "id": "aps-source-http",
+    "type": "http request",
+    "z": "aps-sync-tab",
+    "name": "读取 ERP 源数据",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "persist": false,
+    "authType": "",
+    "senderr": true,
+    "x": 610,
+    "y": 130,
+    "wires": [
+      [
+        "aps-source-retry-router"
+      ]
+    ]
+  },
+  {
+    "id": "aps-source-retry-router",
+    "type": "function",
+    "z": "aps-sync-tab",
+    "name": "源系统失败重试",
+    "func": "const status = Number(msg.statusCode || 0);\nconst ok = status >= 200 && status < 300;\nconst maxRetries = Number(env.get('SYNC_RETRY_COUNT') || 3);\nconst retryCount = Number(msg.sourceRetryCount || 0);\nif (ok) return [msg, null, null];\nif (retryCount < maxRetries) {\n  msg.sourceRetryCount = retryCount + 1;\n  msg.delay = Math.min(Number(env.get('SYNC_RETRY_BASE_MS') || 1000) * Math.pow(2, retryCount), 30000);\n  node.warn(`源系统请求失败，准备第 ${msg.sourceRetryCount} 次重试`);\n  return [null, msg, null];\n}\nmsg.syncAlert = { level: 'error', stage: 'source', batchId: msg.batchId, statusCode: status, retryCount, message: '源系统请求重试耗尽' };\nnode.warn(`[APS_SYNC_ALERT] ${JSON.stringify(msg.syncAlert)}`);\nreturn [null, null, msg];",
+    "outputs": 3,
+    "x": 840,
+    "y": 250,
+    "wires": [
+      [
+        "aps-normalize"
+      ],
+      [
+        "aps-source-retry-delay"
+      ],
+      [
+        "aps-sync-alert"
+      ]
+    ]
+  },
+  {
+    "id": "aps-source-retry-delay",
+    "type": "delay",
+    "z": "aps-sync-tab",
+    "name": "源系统退避重试",
+    "pauseType": "delayv",
+    "timeout": "1",
+    "timeoutUnits": "seconds",
+    "rate": "1",
+    "nbRateUnits": "1",
+    "randomFirst": "1",
+    "randomLast": "5",
+    "randomUnits": "seconds",
+    "drop": false,
+    "allowrate": false,
+    "outputs": 1,
+    "x": 1080,
+    "y": 250,
+    "wires": [
+      [
+        "aps-source-http"
+      ]
+    ]
+  },
+  {
+    "id": "aps-normalize",
+    "type": "function",
+    "z": "aps-sync-tab",
+    "name": "校验并拆分实体",
+    "func": "const body = msg.payload || {};\nconst entities = body.entities ? { ...body.entities } : null;\nconst apsBase = env.get('APS_BASE_URL');\nif (!entities || typeof entities !== 'object') { node.error('源响应缺少 entities', msg); return null; }\nif (!apsBase) { node.error('APS_BASE_URL 未配置', msg); return null; }\n// 只按生产订单业务状态筛选；单据审核/审批状态不作为排除条件。\nconst normalizeStatus = value => String(value == null ? '' : value).trim().toLowerCase().replace(/[ _-]/g, '');\nconst terminalStatuses = new Set(['5','6','7','完工','已完工','完成','已完成','结案','已结案','关闭','已关闭','结算','已结算','completed','finished','closed','close','settled']);\nconst businessFields = ['businessStatus','businessStatusName','FStatus','orderStatus','status','生产订单状态','业务状态'];\nconst closeFields = ['closeStatus','closedStatus','settlementStatus','orderCloseStatus','结案状态','关闭状态'];\nconst terminalFlags = ['isCompleted','completed','isFinished','finished','完工','isClosed','closed','结案','isSettled','settled','结算'];\n// 单据类型按金蝶编码筛选；旧载荷无此字段时保持兼容。\nconst wrongBillType = item => {\n  const code = String(item.billTypeCode || '').trim();\n  const name = String(item.billTypeName || '').trim();\n  return code ? !['SCDD03_SYS','SCDD031_SYS'].includes(code) : Boolean(name && !['直接入库-半成品普通生产','直接入库-包装普通生产'].includes(name));\n};\n// 按原订单明细数量筛选，500保留；不能按剩余待产量筛选。\nconst belowMinimumQuantity = item => item.orderQuantity != null && String(item.orderQuantity).trim() !== '' && Number.isFinite(Number(item.orderQuantity)) && Number(item.orderQuantity) < 500;\nconst excludedOrder = item => belowMinimumQuantity(item) || wrongBillType(item) || item.syncEligible === false || item.sync_eligible === false ||\n  terminalFlags.some(key => item[key] === true) ||\n  businessFields.some(key => terminalStatuses.has(normalizeStatus(item[key]))) ||\n  closeFields.some(key => { const value=normalizeStatus(item[key]); return !['5','6','7'].includes(value) && terminalStatuses.has(value); });\nconst sourceOrders = Array.isArray(entities.orders) ? entities.orders : [];\nconst excludedOrders = sourceOrders.filter(excludedOrder);\nconst excludedIds = new Set(excludedOrders.map(item => String(item.orderId || item.order_id || '')).filter(Boolean));\nentities.orders = sourceOrders.filter(item => !excludedOrder(item));\nif (Array.isArray(entities.materialReadiness)) {\n  entities.materialReadiness = entities.materialReadiness.filter(item => !excludedIds.has(String(item.orderId || item.order_id || '')));\n}\nmsg.orderStatusFilter = { sourceCount: sourceOrders.length, importedCount: entities.orders.length, excludedCount: excludedOrders.length, minimumOrderQuantity: 500, quantityExcludedCount: sourceOrders.filter(belowMinimumQuantity).length };\nif (excludedOrders.length) node.warn(`生产订单状态/单据类型/数量筛选（数量至少500）：排除 ${excludedOrders.length} 条，保留 ${entities.orders.length} 条`);\n\nconst endpoints = {\n  // 订单先于齐套明细写入；齐套接口需要更新已存在的订单。\n  customers: '/api/v1/integration/erp/customers/sync',\n  products: '/api/v1/integration/erp/products/sync',\n  routes: '/api/v1/integration/erp/routes/sync',\n  resources: '/api/v1/integration/erp/resources/sync',\n  calendar: '/api/v1/integration/erp/calendar/sync',\n  orders: '/api/v1/integration/erp/orders/sync',\n  materialInventory: '/api/v1/integration/erp/material-inventory/sync',\n  materialReadiness: '/api/v1/integration/erp/material-readiness/sync',\n  toolChangeover: '/api/v1/integration/erp/tool-changeover/sync',\n  mesReceipts: '/api/v1/integration/mes/receipts',\n  mesEvents: '/api/v1/integration/mes/events',\n  mesDeviceEvents: '/api/v1/integration/mes/device-events'\n};\nconst itemEndpoints = new Set(['mesEvents', 'mesDeviceEvents']);\nconst pending = Object.entries(endpoints).filter(([entity]) => Array.isArray(entities[entity]) && entities[entity].length > 0);\nif (!pending.length) { node.warn('本批没有可同步实体'); return null; }\nconst expected = pending.reduce((count, [entity]) => count + (itemEndpoints.has(entity) ? entities[entity].length : 1), 0);\nconst common = {\n  syncMode: msg.syncMode, batchId: msg.batchId, batchEntityCount: expected,\n  sourceUpdatedAt: body.sourceUpdatedAt || null\n};\nconst messages = [];\nfor (const [entity, endpoint] of pending) {\n  const url = `${apsBase.replace(/\\/$/, '')}${endpoint}`;\n  const headers = {\n    Authorization: `Bearer ${env.get('APS_TOKEN') || ''}`,\n    'Content-Type': 'application/json'\n  };\n  if (itemEndpoints.has(entity)) {\n    entities[entity].forEach((item, index) => messages.push({\n      ...common, entity, entityItemIndex: index, url, method: 'POST', headers,\n      payload: item\n    }));\n    continue;\n  }\n  let payload = { batchId: `${msg.batchId}-${entity}`, items: entities[entity] };\n  if (entity === 'mesReceipts') {\n    const first = entities[entity][0] || {};\n    const receiptBatchId = body.mesReceiptBatchId || first.batchId;\n    const scheduleVersionId = body.scheduleVersionId || first.scheduleVersionId;\n    if (!receiptBatchId || !scheduleVersionId) {\n      node.error('MES 回执同步缺少 mesReceiptBatchId 或 scheduleVersionId', msg);\n      return null;\n    }\n    payload = { batchId: receiptBatchId, scheduleVersionId, items: entities[entity] };\n  }\n  messages.push({ ...common, entity, url, method: 'POST', headers, payload });\n}\nreturn [messages];",
+    "outputs": 1,
+    "x": 840,
+    "y": 130,
+    "wires": [
+      [
+        "aps-aps-http"
+      ]
+    ]
+  },
+  {
+    "id": "aps-aps-http",
+    "type": "http request",
+    "z": "aps-sync-tab",
+    "name": "写入 APS 同步接口",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "persist": false,
+    "authType": "",
+    "senderr": true,
+    "x": 1080,
+    "y": 130,
+    "wires": [
+      [
+        "aps-aps-retry-router"
+      ]
+    ]
+  },
+  {
+    "id": "aps-aps-retry-router",
+    "type": "function",
+    "z": "aps-sync-tab",
+    "name": "APS接口失败重试",
+    "func": "const status = Number(msg.statusCode || 0);\nconst ok = status >= 200 && status < 300;\nconst maxRetries = Number(env.get('SYNC_RETRY_COUNT') || 3);\nconst retryCount = Number(msg.apsRetryCount || 0);\nif (ok) return [msg, null];\nif (retryCount < maxRetries) {\n  msg.apsRetryCount = retryCount + 1;\n  msg.delay = Math.min(Number(env.get('SYNC_RETRY_BASE_MS') || 1000) * Math.pow(2, retryCount), 30000);\n  node.warn(`APS 实体 ${msg.entity || ''} 写入失败，准备第 ${msg.apsRetryCount} 次重试`);\n  return [null, msg];\n}\nmsg.syncRetryExhausted = true;\nreturn [msg, null];",
+    "outputs": 2,
+    "x": 1300,
+    "y": 250,
+    "wires": [
+      [
+        "aps-sync-audit"
+      ],
+      [
+        "aps-aps-retry-delay"
+      ]
+    ]
+  },
+  {
+    "id": "aps-aps-retry-delay",
+    "type": "delay",
+    "z": "aps-sync-tab",
+    "name": "APS接口退避重试",
+    "pauseType": "delayv",
+    "timeout": "1",
+    "timeoutUnits": "seconds",
+    "rate": "1",
+    "nbRateUnits": "1",
+    "randomFirst": "1",
+    "randomLast": "5",
+    "randomUnits": "seconds",
+    "drop": false,
+    "allowrate": false,
+    "outputs": 1,
+    "x": 1510,
+    "y": 250,
+    "wires": [
+      [
+        "aps-aps-http"
+      ]
+    ]
+  },
+  {
+    "id": "aps-http-catch",
+    "type": "catch",
+    "z": "aps-sync-tab",
+    "name": "捕获 APS 网络错误",
+    "scope": [
+      "aps-aps-http"
+    ],
+    "uncaught": false,
+    "x": 1510,
+    "y": 330,
+    "wires": [
+      [
+        "aps-aps-retry-router"
+      ]
+    ]
+  },
+  {
+    "id": "aps-source-catch",
+    "type": "catch",
+    "z": "aps-sync-tab",
+    "name": "捕获源系统网络错误",
+    "scope": [
+      "aps-source-http"
+    ],
+    "uncaught": false,
+    "x": 1080,
+    "y": 330,
+    "wires": [
+      [
+        "aps-source-retry-router"
+      ]
+    ]
+  },
+  {
+    "id": "aps-audit-catch",
+    "type": "catch",
+    "z": "aps-sync-tab",
+    "name": "生成同步失败告警",
+    "scope": [
+      "aps-sync-audit"
+    ],
+    "uncaught": false,
+    "x": 1300,
+    "y": 400,
+    "wires": [
+      [
+        "aps-sync-alert"
+      ]
+    ]
+  },
+  {
+    "id": "aps-config-catch",
+    "type": "catch",
+    "z": "aps-sync-tab",
+    "name": "配置和源数据校验告警",
+    "scope": [
+      "aps-source-request",
+      "aps-normalize"
+    ],
+    "uncaught": false,
+    "x": 1080,
+    "y": 400,
+    "wires": [
+      [
+        "aps-sync-alert"
+      ]
+    ]
+  },
+  {
+    "id": "aps-sync-alert",
+    "type": "function",
+    "z": "aps-sync-tab",
+    "name": "同步失败告警",
+    "func": "const error = msg.error || {};\nmsg.syncAlert = msg.syncAlert || { level: 'error', stage: 'aps', batchId: msg.batchId || null, entity: msg.entity || null, statusCode: Number(msg.statusCode || 0), retryCount: Number(msg.apsRetryCount || msg.sourceRetryCount || 0), message: error.message || '同步失败' };\nnode.warn(`[APS_SYNC_ALERT] ${JSON.stringify(msg.syncAlert)}`);\nreturn msg;",
+    "outputs": 1,
+    "x": 1510,
+    "y": 400,
+    "wires": [
+      [
+        "aps-sync-alert-debug"
+      ]
+    ]
+  },
+  {
+    "id": "aps-sync-alert-debug",
+    "type": "debug",
+    "z": "aps-sync-tab",
+    "name": "APS同步失败告警",
+    "active": true,
+    "tosidebar": true,
+    "console": true,
+    "tostatus": true,
+    "complete": "syncAlert",
+    "targetType": "msg",
+    "x": 1740,
+    "y": 400,
+    "wires": []
+  },
+  {
+    "id": "aps-sync-audit",
+    "type": "function",
+    "z": "aps-sync-tab",
+    "name": "记录同步结果",
+    "func": "const status = Number(msg.statusCode || 0);\nconst key = `batch:${msg.batchId}`;\nconst timeoutKey = `batch-timeout:${msg.batchId}`;\nconst state = flow.get(key) || { expected: Number(msg.batchEntityCount || 1), completed: 0, failed: false, sourceUpdatedAt: msg.sourceUpdatedAt, retryCount: 0 };\nif (!flow.get(key)) {\n  const timeoutMs = Number(env.get('SYNC_BATCH_TIMEOUT_MS') || 300000);\n  const timer = setTimeout(() => {\n    const current = flow.get(key);\n    if (current && current.completed < current.expected) {\n      const timeoutMsg = { batchId: msg.batchId, syncAlert: { level: 'error', stage: 'batch', batchId: msg.batchId, message: '同步批次超时', completed: current.completed, expected: current.expected } };\n      node.error(`APS 同步批次 ${msg.batchId} 超时`, timeoutMsg);\n    }\n    flow.set(timeoutKey, null);\n  }, timeoutMs);\n  flow.set(timeoutKey, timer);\n}\nstate.completed += 1;\nstate.failed = state.failed || status < 200 || status >= 300 || Boolean(msg.syncRetryExhausted);\nstate.retryCount += Number(msg.apsRetryCount || msg.sourceRetryCount || 0);\nif (msg.sourceUpdatedAt) state.sourceUpdatedAt = msg.sourceUpdatedAt;\nflow.set(key, state);\nif (state.completed >= state.expected) {\n  const timer = flow.get(timeoutKey);\n  if (timer) clearTimeout(timer);\n  flow.set(timeoutKey, null);\n  if (!state.failed) flow.set('lastSuccessAt', state.sourceUpdatedAt || new Date().toISOString());\n  flow.set(key, null);\n}\nif (state.failed) node.error(`APS 同步批次 ${msg.batchId} 存在失败实体`, msg);\nmsg.syncResult = { batchId: msg.batchId, entity: msg.entity, statusCode: status, retryCount: Number(msg.apsRetryCount || msg.sourceRetryCount || 0), batchCompleted: state.completed, batchExpected: state.expected, batchFailed: state.failed, sourceUpdatedAt: state.sourceUpdatedAt, response: msg.payload };\nreturn msg;",
+    "outputs": 1,
+    "x": 1300,
+    "y": 130,
+    "wires": [
+      [
+        "aps-sync-debug"
+      ]
+    ]
+  },
+  {
+    "id": "aps-sync-debug",
+    "type": "debug",
+    "z": "aps-sync-tab",
+    "name": "APS同步审计",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "syncResult",
+    "targetType": "msg",
+    "x": 1510,
+    "y": 130,
+    "wires": []
+  },
+  {
+    "id": "aps-mes-actual-http",
+    "type": "http in",
+    "z": "aps-sync-tab",
+    "name": "手动触发MES报工同步",
+    "url": "api/mes/actual-sync",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 140,
+    "y": 360,
+    "wires": [
+      [
+        "aps-mes-actual-auth"
+      ]
+    ]
+  },
+  {
+    "id": "aps-mes-actual-auth",
+    "type": "function",
+    "z": "aps-sync-tab",
+    "name": "校验报工同步令牌",
+    "func": "const expected=env.get('NODERED_TRIGGER_TOKEN')||''; const supplied=msg.req?.headers?.authorization||''; if(!expected || supplied !== `Bearer ${expected}`){ msg.statusCode=401; msg.payload={accepted:false,code:'NODERED_TRIGGER_UNAUTHORIZED',message:'Node-RED 触发认证失败'}; return [msg,null]; } msg.statusCode=202; msg.payload={accepted:true,transport:'node-red',message:'MES报工同步已受理'}; const trigger={...msg,payload:'incremental',manualActualSync:true}; return [msg,trigger];",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 360,
+    "y": 360,
+    "wires": [
+      [
+        "aps-mes-actual-response"
+      ],
+      [
+        "aps-source-request"
+      ]
+    ]
+  },
+  {
+    "id": "aps-mes-actual-response",
+    "type": "http response",
+    "z": "aps-sync-tab",
+    "name": "返回报工同步受理结果",
+    "statusCode": "",
+    "headers": {},
+    "x": 610,
+    "y": 320,
+    "wires": []
+  }
+]

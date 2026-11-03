@@ -1,0 +1,207 @@
+[
+  {
+    "id": "k3-tab",
+    "type": "tab",
+    "label": "K3Cloud真实数据全量同步",
+    "disabled": false
+  },
+  {
+    "id": "k3-start",
+    "type": "inject",
+    "z": "k3-tab",
+    "name": "K3Cloud全量同步",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "once": false,
+    "payload": "full",
+    "payloadType": "str",
+    "x": 120,
+    "y": 100,
+    "wires": [
+      [
+        "k3-source-config"
+      ]
+    ]
+  },
+  {
+    "id": "k3-source-config",
+    "type": "function",
+    "z": "k3-tab",
+    "name": "配置K3源请求",
+    "func": "const base=env.get('SOURCE_BASE_URL'); const path=env.get('SOURCE_FULL_PATH')||'/api/aps/production/full'; if(!base){node.error('SOURCE_BASE_URL 未配置',msg);return null;} msg.method='GET'; msg.url=base.replace(/\\/$/,'')+path; msg.headers={Authorization:'Bearer '+(env.get('SOURCE_TOKEN')||'')}; msg.requestTimeout=600000; msg.batchId='NODERED-FULL-'+Date.now(); return msg;",
+    "outputs": 1,
+    "x": 340,
+    "y": 100,
+    "wires": [
+      [
+        "k3-source-http"
+      ]
+    ]
+  },
+  {
+    "id": "k3-source-http",
+    "type": "http request",
+    "z": "k3-tab",
+    "name": "读取K3标准化数据",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "persist": false,
+    "senderr": true,
+    "x": 560,
+    "y": 100,
+    "wires": [
+      [
+        "k3-prepare"
+      ]
+    ]
+  },
+  {
+    "id": "k3-prepare",
+    "type": "function",
+    "z": "k3-tab",
+    "name": "建立实体顺序队列",
+    "func": "const body=msg.payload||{}; const entities=body.entities?{...body.entities}:null; const base=env.get('APS_BASE_URL'); if(!entities||!base){node.error('K3响应缺少entities或APS_BASE_URL',msg);return null;} // 只按生产订单业务状态筛选；单据审核/审批状态不作为排除条件。\nconst normalizeStatus = value => String(value == null ? '' : value).trim().toLowerCase().replace(/[ _-]/g, '');\nconst terminalStatuses = new Set(['5','6','7','完工','已完工','完成','已完成','结案','已结案','关闭','已关闭','结算','已结算','completed','finished','closed','close','settled']);\nconst businessFields = ['businessStatus','businessStatusName','FStatus','orderStatus','status','生产订单状态','业务状态'];\nconst closeFields = ['closeStatus','closedStatus','settlementStatus','orderCloseStatus','结案状态','关闭状态'];\nconst terminalFlags = ['isCompleted','completed','isFinished','finished','完工','isClosed','closed','结案','isSettled','settled','结算'];\n// 单据类型按金蝶编码筛选；旧载荷无此字段时保持兼容。\nconst wrongBillType = item => {\n  const code = String(item.billTypeCode || '').trim();\n  const name = String(item.billTypeName || '').trim();\n  return code ? !['SCDD03_SYS','SCDD031_SYS'].includes(code) : Boolean(name && !['直接入库-半成品普通生产','直接入库-包装普通生产'].includes(name));\n};\n// 按原订单明细数量筛选，500保留；不能按剩余待产量筛选。\nconst belowMinimumQuantity = item => item.orderQuantity != null && String(item.orderQuantity).trim() !== '' && Number.isFinite(Number(item.orderQuantity)) && Number(item.orderQuantity) < 500;\nconst excludedOrder = item => belowMinimumQuantity(item) || wrongBillType(item) || item.syncEligible === false || item.sync_eligible === false ||\n  terminalFlags.some(key => item[key] === true) ||\n  businessFields.some(key => terminalStatuses.has(normalizeStatus(item[key]))) ||\n  closeFields.some(key => { const value=normalizeStatus(item[key]); return !['5','6','7'].includes(value) && terminalStatuses.has(value); });\nconst sourceOrders = Array.isArray(entities.orders) ? entities.orders : [];\nconst excludedOrders = sourceOrders.filter(excludedOrder);\nconst excludedIds = new Set(excludedOrders.map(item => String(item.orderId || item.order_id || '')).filter(Boolean));\nentities.orders = sourceOrders.filter(item => !excludedOrder(item));\nif (Array.isArray(entities.materialReadiness)) {\n  entities.materialReadiness = entities.materialReadiness.filter(item => !excludedIds.has(String(item.orderId || item.order_id || '')));\n}\nmsg.orderStatusFilter = { sourceCount: sourceOrders.length, importedCount: entities.orders.length, excludedCount: excludedOrders.length, minimumOrderQuantity: 500, quantityExcludedCount: sourceOrders.filter(belowMinimumQuantity).length };\nif (excludedOrders.length) node.warn(`生产订单状态/单据类型/数量筛选（数量至少500）：排除 ${excludedOrders.length} 条，保留 ${entities.orders.length} 条`);\n\nconst paths={fullReset:'/api/v1/integration/erp/full-reset',customers:'/api/v1/integration/erp/customers/sync',products:'/api/v1/integration/erp/products/sync',routes:'/api/v1/integration/erp/routes/sync',resources:'/api/v1/integration/erp/resources/sync',calendar:'/api/v1/integration/erp/calendar/sync',shiftTemplates:'/api/v1/integration/calendar/templates',orders:'/api/v1/integration/erp/orders/sync',materialInventory:'/api/v1/integration/erp/material-inventory/sync',materialReadiness:'/api/v1/integration/erp/material-readiness/sync'}; const headers={Authorization:'Bearer '+(env.get('APS_TOKEN')||''),'Content-Type':'application/json'}; const reset={entity:'fullReset',url:base.replace(/\\/$/,'')+paths.fullReset,headers,payload:{batchId:`${msg.batchId}-reset`,replaceAll:true,confirmation:'K3CLOUD_FULL_REPLACE'}}; const order=['customers','products','routes','resources','calendar','shiftTemplates','orders','materialInventory','materialReadiness']; msg.syncQueue=[reset,...order.filter(e=>Array.isArray(entities[e])&&entities[e].length).map(e=>{const payload=e==='shiftTemplates'?{shiftTemplates:entities[e]}:{batchId:`${msg.batchId}-${e}`,sourceUpdatedAt:body.sourceUpdatedAt||null,items:entities[e]}; return {entity:e,url:base.replace(/\\/$/,'')+paths[e],headers,payload};})]; msg.syncIndex=0; msg.syncCounts=Object.fromEntries(msg.syncQueue.map(x=>[x.entity,x.payload.items?.length||x.payload.shiftTemplates?.length||0])); msg.sourceDiagnostics=body.sourceDiagnostics||{}; return msg;",
+    "outputs": 1,
+    "x": 800,
+    "y": 100,
+    "wires": [
+      [
+        "k3-dispatch"
+      ]
+    ]
+  },
+  {
+    "id": "k3-dispatch",
+    "type": "function",
+    "z": "k3-tab",
+    "name": "逐实体发送APS",
+    "func": "const item=msg.syncQueue?.[msg.syncIndex]; if(!item){return [null,msg];} msg.entity=item.entity; msg.url=item.url; msg.method='POST'; msg.headers=item.headers; msg.payload=item.payload; return [msg,null];",
+    "outputs": 2,
+    "x": 1030,
+    "y": 100,
+    "wires": [
+      [
+        "k3-aps-http"
+      ],
+      [
+        "k3-done"
+      ]
+    ]
+  },
+  {
+    "id": "k3-aps-http",
+    "type": "http request",
+    "z": "k3-tab",
+    "name": "写入APS本地数据库",
+    "method": "use",
+    "ret": "obj",
+    "paytoqs": "ignore",
+    "url": "",
+    "persist": false,
+    "senderr": true,
+    "x": 1260,
+    "y": 100,
+    "wires": [
+      [
+        "k3-next"
+      ]
+    ]
+  },
+  {
+    "id": "k3-next",
+    "type": "function",
+    "z": "k3-tab",
+    "name": "校验并进入下一实体",
+    "func": "const status=Number(msg.statusCode||0); if(status<200||status>=300){msg.syncAlert={stage:'aps',entity:msg.entity,statusCode:status,response:msg.payload};return [null,msg];} msg.syncIndex+=1; msg.syncResult={batchId:msg.batchId,entity:msg.entity,statusCode:status,count:msg.syncCounts[msg.entity],response:msg.payload}; return [msg,null];",
+    "outputs": 2,
+    "x": 1490,
+    "y": 100,
+    "wires": [
+      [
+        "k3-dispatch"
+      ],
+      [
+        "k3-alert"
+      ]
+    ]
+  },
+  {
+    "id": "k3-done",
+    "type": "debug",
+    "z": "k3-tab",
+    "name": "K3全量同步完成",
+    "active": true,
+    "tosidebar": true,
+    "console": true,
+    "complete": "syncResult",
+    "targetType": "msg",
+    "x": 1260,
+    "y": 220,
+    "wires": []
+  },
+  {
+    "id": "k3-alert",
+    "type": "debug",
+    "z": "k3-tab",
+    "name": "K3同步失败",
+    "active": true,
+    "tosidebar": true,
+    "console": true,
+    "complete": "syncAlert",
+    "targetType": "msg",
+    "x": 1720,
+    "y": 220,
+    "wires": []
+  },
+  {
+    "id": "k3-http-in",
+    "type": "http in",
+    "z": "k3-tab",
+    "name": "前端触发K3全量同步",
+    "url": "api/k3/full-sync",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 120,
+    "y": 180,
+    "wires": [
+      [
+        "k3-http-ack"
+      ]
+    ]
+  },
+  {
+    "id": "k3-http-ack",
+    "type": "function",
+    "z": "k3-tab",
+    "name": "确认Node-RED同步已受理",
+    "func": "const expected=env.get('NODERED_TRIGGER_TOKEN')||''; const supplied=msg.req?.headers?.authorization||''; if(!expected || supplied !== `Bearer ${expected}`){ msg.statusCode=401; msg.payload={accepted:false,code:'NODERED_TRIGGER_UNAUTHORIZED',message:'Node-RED 触发认证失败'}; return [msg,null]; } const trigger={...msg,payload:'full',batchId:undefined}; msg.statusCode=202; msg.payload={accepted:true,transport:'node-red',message:'K3全量同步已受理'}; return [msg,trigger];",
+    "outputs": 2,
+    "x": 360,
+    "y": 180,
+    "wires": [
+      [
+        "k3-http-response"
+      ],
+      [
+        "k3-source-config"
+      ]
+    ]
+  },
+  {
+    "id": "k3-http-response",
+    "type": "http response",
+    "z": "k3-tab",
+    "name": "返回受理结果",
+    "statusCode": "",
+    "headers": {},
+    "x": 580,
+    "y": 180,
+    "wires": []
+  }
+]

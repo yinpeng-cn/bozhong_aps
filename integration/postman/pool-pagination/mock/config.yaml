@@ -1,0 +1,10 @@
+version: 1
+id: f20d9777-2f10-4b8b-b364-7c45fac12861
+name: aps-pool-pagination
+slug: aps-pool-pagination
+protocol: http
+port: 4500
+scenarios:
+  - name: default
+    path: ./default.js
+    default: true

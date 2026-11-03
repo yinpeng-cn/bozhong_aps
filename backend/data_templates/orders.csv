@@ -1,0 +1,1 @@
+order_id,order_no,order_line_no,customer_id,customer_grade,product_id,quantity,quantity_unit,due_time,urgent,order_status,material_ready_status,expected_arrival_time,source_update_time

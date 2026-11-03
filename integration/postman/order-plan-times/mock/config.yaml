@@ -1,0 +1,9 @@
+version: 1
+name: aps-order-plan-times-offline
+slug: aps-order-plan-times-offline
+protocol: http
+port: 4500
+scenarios:
+  - name: default
+    path: ./default.js
+    default: true

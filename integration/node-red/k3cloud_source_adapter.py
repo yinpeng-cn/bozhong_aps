@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Expose K3Cloud production data in the source shape expected by Node-RED.
+
+The adapter keeps K3 credentials in environment variables (or reads the local
+operator supplied document when explicitly enabled), creates the documented
+HTML5 session, and maps production orders/BOMs/routes/inventory to the APS
+integration contract.  It is intentionally a small localhost bridge: the
+Node-RED flow remains responsible for retries, batching and writing APS.
+"""
+from __future__ import annotations
+
+import json
+import os
+from decimal import Decimal, InvalidOperation
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+import requests
+
+
+class K3Error(RuntimeError):
+    pass
+
+
+def _source_request_authorized(authorization: str | None, expected: str | None = None) -> bool:
+    """Validate the shared Node-RED → K3 adapter bearer token."""
+    token = (expected if expected is not None else os.getenv("SOURCE_TOKEN", "")).strip()
+    return bool(token) and authorization == f"Bearer {token}"
+
+
+def _iso(value: Any, fallback: str | None = None) -> str:
+    if not value:
+        return fallback or datetime.now(timezone.utc).isoformat()
+    raw = str(value).strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return fallback or datetime.now(timezone.utc).isoformat()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
+
+
+def _plan_time(value: Any, field: str, *, required: bool = False) -> str | None:
+    """K3 plan times are Shanghai wall time, never an import-time fallback."""
+    if value is None or str(value).strip() == '':
+        if required:
+            raise K3Error(f'生产订单缺少 {field}，不能用导入时间代替计划时间')
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+    except ValueError as exc:
+        raise K3Error(f'生产订单 {field} 格式无效，不能用导入时间代替计划时间') from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=ZoneInfo('Asia/Shanghai'))
+    return parsed.astimezone(ZoneInfo('Asia/Shanghai')).isoformat()
+
+
+class K3Client:
+    def __init__(self) -> None:
+        # K3 credentials are injected into the Node-RED/adapter runtime only.
+        # Never read them from project documents or accept them from APS/the
+        # browser.  An empty base URL is intentional: a missing deployment
+        # secret must fail closed instead of silently targeting a real tenant.
+        self.base = os.getenv("K3_BASE_URL", "").strip().rstrip("/") + "/"
+        self.acct = os.getenv("K3_DBID", "").strip()
+        self.user = os.getenv("K3_USERNAME", "").strip()
+        self.password = os.getenv("K3_PASSWORD", "")
+        self.lcid = int(os.getenv("K3_LCID", "2052"))
+        self.timeout = float(os.getenv("K3_TIMEOUT_SECONDS", "60"))
+        self.session = requests.Session()
+        self.sid = ""
+        self.source_updated_at = datetime.now(timezone.utc).isoformat()
+
+    def _post(self, path: str, payload: dict, headers: dict | None = None) -> Any:
+        response = self.session.post(self.base + path, json=payload, headers=headers or {"Content-Type": "text/json"}, timeout=self.timeout)
+        response.raise_for_status()
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise K3Error(f"K3 返回非 JSON: HTTP {response.status_code}") from exc
+
+    def login(self) -> None:
+        missing = [name for name, value in (
+            ("K3_BASE_URL", self.base.strip("/")),
+            ("K3_DBID", self.acct),
+            ("K3_USERNAME", self.user),
+            ("K3_PASSWORD", self.password),
+        ) if not value]
+        if missing:
+            raise K3Error("K3 同步凭据未配置：" + ", ".join(missing))
+        inner = {
+            "Username": self.user,
+            "Password": self.password,
+            "AcctID": self.acct,
+            "Lcid": self.lcid,
+            "AuthenticateType": 1,
+            "ValidationCode": "",
+            "EncyptType": 1,
+            "PasswordIsEncrypted": False,
+            "AuthSign": "HTML5",
+            "EntryRole": "html5",
+        }
+        result = self._post(
+            "Kingdee.BOS.ServiceFacade.ServicesStub.User.UserService.ValidateLoginInfo.common.kdsvc",
+            {"ap0": "", "ap1": json.dumps(inner, ensure_ascii=False), "nonce": "", "v": "1.0", "format": "1", "sign": "", "compressed": False, "useragent": "KD.HTML5.GZIP", "clientinfo": "{}", "forminfo": "{}"},
+        )
+        if str(result.get("LoginResultType")) != "1":
+            raise K3Error("K3Cloud 登录失败")
+        token = (result.get("Context") or {}).get("UserToken")
+        if not token:
+            raise K3Error("K3Cloud 登录响应缺少 UserToken")
+        session_result = self._post(
+            "Kingdee.BOS.ServiceFacade.ServicesStub.User.UserService.BuildSessionWithHtml5.common.kdsvc",
+            {"ap0": token, "ap1": "{}"},
+        )
+        self.sid = session_result.get("KDSVCSessionId", "")
+        if not self.sid:
+            raise K3Error("K3Cloud 会话建立失败")
+
+    @property
+    def headers(self) -> dict:
+        return {"Content-Type": "text/json", "kdservice-sessionid": self.sid}
+
+    def query(self, form_id: str, fields: str, filters: list | str | None = None, limit: int = 100) -> list:
+        if not self.sid:
+            self.login()
+        payload = {"FormId": form_id, "FieldKeys": fields, "FilterString": filters or [], "OrderString": "FID DESC", "TopRowCount": 0, "StartRow": 0, "Limit": limit}
+        result = self._post(
+            "Kingdee.BOS.WebApi.ServicesStub.DynamicFormService.ExecuteBillQuery.common.kdsvc",
+            {"ap0": json.dumps(payload, ensure_ascii=False), "ap1": "", "ap2": "", "ap3": ""},
+            self.headers,
+        )
+        # Error responses are commonly wrapped in a one-element list.
+        if isinstance(result, list) and result and isinstance(result[0], list) and result[0] and isinstance(result[0][0], dict) and "Result" in result[0][0]:
+            status = result[0][0].get("Result", {}).get("ResponseStatus", {})
+            raise K3Error(status.get("Errors", [{}])[0].get("Message", "K3 查询失败"))
+        if isinstance(result, list) and result and isinstance(result[0], dict) and "Result" in result[0]:
+            status = result[0].get("Result", {}).get("ResponseStatus", {})
+            raise K3Error(status.get("Errors", [{}])[0].get("Message", "K3 查询失败"))
+        return result if isinstance(result, list) else []
+
+    def view(self, form_id: str, params: dict) -> dict:
+        if not self.sid:
+            self.login()
+        result = self._post(
+            "Kingdee.BOS.WebApi.ServicesStub.DynamicFormService.View.common.kdsvc",
+            {"ap0": form_id, "ap1": json.dumps(params, ensure_ascii=False)},
+            self.headers,
+        )
+        status = result.get("Result", {}).get("ResponseStatus", {})
+        if status and status.get("IsSuccess") is False:
+            message = (status.get("Errors") or [{}])[0].get("Message", "K3 View 失败")
+            raise K3Error(message)
+        return result.get("Result", {}).get("Result", {})
+
+
+def _first(value: Any) -> Any:
+    return value[0].get("Value") if isinstance(value, list) and value and isinstance(value[0], dict) and "Value" in value[0] else value
+
+
+def _number(value: Any) -> str:
+    """Return the display number from a K3 reference object."""
+    if isinstance(value, dict):
+        return str(value.get("Number") or value.get("Id") or "")
+    return str(value or "")
+
+
+def _name(value: Any) -> str:
+    """Return the Chinese display name from a K3 reference object."""
+    if isinstance(value, dict):
+        return str(_first(value.get("Name")) or value.get("name") or value.get("Number") or "")
+    return str(_first(value) or "")
+
+
+def _as_positive_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _clock(value: Any) -> str:
+    """Convert K3's 1970-01-01 time values to an APS HH:MM value."""
+    raw = str(value or "")
+    if "T" in raw:
+        raw = raw.split("T", 1)[1]
+    return raw[:5] if len(raw) >= 5 else raw
+
+
+def _duration_minutes(detail: dict) -> tuple[float, str, str | None]:
+    """Read an explicit K3 processing-time value without inventing one.
+
+    K3 route detail exposes the standard activity quantity as
+    ``Activity1Qty`` plus ``Activity1UnitID.Number``.  ``LeadTime`` is a
+    transfer/lead-time field and cannot be used as the operation's standard
+    run time.  Missing or zero values remain zero so the APS route contract
+    rejects the route and keeps scheduling blocked until the source is fixed.
+    """
+    raw = _as_positive_number(detail.get("Activity1Qty"))
+    if raw is None:
+        return 0.0, "K3_STANDARD_TIME_MISSING", None
+    unit_ref = detail.get("Activity1UnitID") or (detail.get("Activity1Id") or {}).get("FUnitID") or {}
+    unit = _number(unit_ref).lower()
+    if unit in {"hour", "hours", "h", "小时", "时"}:
+        return raw * 60.0, "K3_ENG_Route.Activity1Qty", unit
+    if unit in {"second", "seconds", "s", "秒"}:
+        return raw / 60.0, "K3_ENG_Route.Activity1Qty", unit
+    # K3's standard activity unit in the live route samples is `minute`.
+    return raw, "K3_ENG_Route.Activity1Qty", unit or None
+
+
+def _route_processes(route: dict) -> tuple[list[dict], list[dict]]:
+    """Map an ENG_Route View response to APS processes and resources.
+
+    K3's route detail stores the work center on each operation.  The embedded
+    work-center object is the authoritative resource reference for a route;
+    no synthetic equipment is created when a route has no work center.
+    """
+    processes: list[dict] = []
+    resources: list[dict] = []
+    for seq in route.get("RouteOperSeq") or []:
+        for detail in seq.get("RouteOperDetail") or []:
+            operation = detail.get("ProcessId") or {}
+            process_code = _number(operation)
+            if not process_code:
+                process_code = str(detail.get("OperNumber") or detail.get("Seq") or len(processes) + 1)
+            process_name = _name(operation) or process_code
+            sequence = int(detail.get("Seq") or seq.get("Seq") or len(processes) + 1)
+
+            duration, duration_source, duration_unit = _duration_minutes(detail)
+
+            work_center = detail.get("WorkCenterId") or {}
+            work_center_code = _number(work_center)
+            work_center_name = _name(work_center)
+            work_center_dept = work_center.get("DeptID") if isinstance(work_center, dict) else {}
+            workshop_code = _number(work_center_dept)
+            workshop_name = _name(work_center_dept)
+            if work_center_code:
+                resources.append({
+                    # Use the K3 work-center code as the APS resource key.  The
+                    # source system already provides a stable business code;
+                    # adding a synthetic K3- prefix would leak transport
+                    # details into APS master data.
+                    "resourceId": work_center_code,
+                    "resourceCode": work_center_code,
+                    "resourceName": work_center_name or work_center_code,
+                    "workshopCode": workshop_code or workshop_name or None,
+                    "resourceType": "work_center",
+                    "status": "available",
+                    "enabled": True,
+                    "capability": {
+                        "processCodes": [process_code],
+                        "productIds": [],
+                        "source": "K3_ENG_Route.RouteOperDetail.WorkCenterId",
+                        "sourceId": work_center.get("Id"),
+                        "workshopName": workshop_name,
+                        "effectDate": work_center.get("EffectDate"),
+                        "expireDate": work_center.get("ExpireDate"),
+                        "scheduling": work_center.get("WorkCenterScheduling") or [],
+                    },
+                    "sourceUpdateTime": route.get("ModifyDate") or route.get("CreateDate"),
+                })
+            processes.append({
+                "processId": f"{route.get('Id') or route.get('Number')}-{process_code}-{sequence}",
+                "processCode": process_code,
+                "processName": process_name,
+                "sequenceNo": sequence,
+                "required": True,
+                    "standardDuration": duration,
+                "durationUnit": "minute",
+                "resourceCandidates": [work_center_code] if work_center_code else [],
+                "constraints": {
+                    "durationSource": duration_source,
+                    "durationUnitSource": duration_unit,
+                    "leadTime": detail.get("LeadTime"),
+                    "scheduleTime": detail.get("ScheduleTime"),
+                    "customDecimal3": detail.get("F_ywzc_Decimal3"),
+                    "sourceOperationId": operation.get("Id"),
+                    "sourceRouteEntryId": detail.get("Id"),
+                },
+            })
+    return processes, resources
+
+
+def _merge_resource(resources: dict[str, dict], item: dict, product_code: str, process_code: str) -> None:
+    code = str(item.get("resourceCode") or "").strip()
+    if not code:
+        return
+    current = resources.setdefault(code, item)
+    capability = current.setdefault("capability", {})
+    process_codes = capability.setdefault("processCodes", [])
+    if process_code and process_code not in process_codes:
+        process_codes.append(process_code)
+    product_ids = capability.setdefault("productIds", [])
+    if product_code and product_code not in product_ids:
+        product_ids.append(product_code)
+
+
+def _optional_query(client: K3Client, form_id: str, fields: str, limit: int) -> list:
+    """Query an optional K3 table without making absent modules fatal."""
+    if not form_id:
+        return []
+    try:
+        return client.query(form_id, fields, limit=limit)
+    except Exception:
+        return []
+
+
+def _sales_demand_customers(client: K3Client, order_rows: list, limit: int) -> dict[str, tuple[str, str]]:
+    """Resolve customers for production orders whose header has no FCustId.
+
+    This K3 tenant stores the customer on the custom sales-demand document
+    referenced by ``FSaleOrderNo`` (``ZC_SCBOS_SCXQD``), while ``PRD_MO``
+    leaves ``FCustId`` empty.  Keeping this lookup in the source adapter makes
+    the ERP-to-APS contract carry the real customer instead of a local default.
+    """
+    refs = {
+        str(row[12]).strip()
+        for row in order_rows
+        if isinstance(row, list) and len(row) > 12 and row[12]
+    }
+    if not refs:
+        return {}
+    form_id = os.getenv("K3_FORM_SALES_DEMAND", "ZC_SCBOS_SCXQD")
+    fields = os.getenv(
+        "K3_SALES_DEMAND_FIELDS",
+        "FID,FBillNo,FCustId.FNumber,FCustId.FName",
+    )
+    rows = _optional_query(client, form_id, fields, max(limit, len(refs) * 5))
+    resolved: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        if isinstance(row, list) and len(row) >= 4 and row[1] and row[2]:
+            resolved[str(row[1]).strip()] = (str(row[2]).strip(), str(row[3] or row[2]).strip())
+    # A recent demand document may fall outside the source query's top rows;
+    # fetch only the still-missing references by exact bill number.
+    for ref in refs - resolved.keys():
+        try:
+            exact = client.query(
+                form_id,
+                fields,
+                filters=[{"Left": "(", "FieldName": "FBillNo", "Compare": "67", "Value": ref, "Right": ")", "Logic": "0"}],
+                limit=1,
+            )
+        except Exception:
+            continue
+        if exact and isinstance(exact[0], list) and len(exact[0]) >= 4 and exact[0][2]:
+            resolved[ref] = (str(exact[0][2]).strip(), str(exact[0][3] or exact[0][2]).strip())
+    return resolved
+
+
+def _bom_route_metadata(bom: dict) -> dict:
+    """Keep BOM use/group labels separate from the scheduling route key."""
+    use_code = str(bom.get('BOMUSE') or '').strip()
+    # 99=通用；其他枚举保留源值，不猜测其中文含义。
+    use_name = '通用' if use_code == '99' else (use_code if use_code and not use_code.isdigit() else '')
+    group = bom.get('GROUP') or {}
+    group_name = str((_first(group.get('Name')) or group.get('name') or '') if isinstance(group, dict) else group).strip()
+    use_label = use_name or (f'用途{use_code}' if use_code else '未维护用途')
+    return {
+        'bomId': str(bom.get('Id') or '') or None,
+        'bomNumber': str(bom.get('Number') or '') or None,
+        'bomUseCode': use_code or None,
+        'bomUseName': use_name or None,
+        'bomGroupCode': _number(group) or None,
+        'bomGroupName': group_name or None,
+        'name': f"{use_label}＋{group_name or '未维护分组'}",
+    }
+
+
+def _bom_item(row: dict) -> dict:
+    material = row.get("MATERIALIDCHILD") or {}
+    return {
+        "materialId": str(material.get("Number") or row.get("MATERIALIDCHILD_Id") or ""),
+        "materialCode": str(material.get("Number") or row.get("MATERIALIDCHILD_Id") or ""),
+        "materialName": _first(material.get("Name")) or "",
+        "requiredQuantity": float(row.get("Qty") or row.get("NUMERATOR") or 0),
+        "availableQuantity": 0,
+        "substituteGroup": str(row.get("ReplaceGroup") or "") or None,
+        "unit": _first((material.get("BaseUnitId") or {}).get("Name")) or "件",
+    }
+
+
+# PRD_MO 明细 FStatus 是业务状态；FDocumentStatus 只是单据审核状态。
+K3_MO_BUSINESS_STATUSES = {'1': '计划', '2': '计划确认', '3': '下达', '4': '开工', '5': '完工', '6': '结案', '7': '结算'}
+K3_MO_EXCLUDED_STATUSES = frozenset({'5', '6', '7', '完工', '已完工', '结案', '已结案', '结算', '已结算'})
+# 以源单据类型编码筛选；编号及名称已用生产订单只读查询核对。
+K3_MO_BILL_TYPES = {'SCDD03_SYS': '直接入库-半成品普通生产', 'SCDD031_SYS': '直接入库-包装普通生产'}
+K3_MO_ORDER_FILTER = "FBillType.FNumber IN ('SCDD03_SYS','SCDD031_SYS') AND FStatus NOT IN ('5','6','7') AND FQty >= 500"
+
+
+def _mo_status(value) -> str:
+    return str(value if value is not None else '').strip()
+
+
+def build_payload() -> dict:
+    client = K3Client()
+    max_rows = int(os.getenv("K3_MAX_ORDER_ROWS", "20"))
+    order_rows = client.query(
+        os.getenv("K3_FORM_MO", "PRD_MO"),
+        "FID,FBillNo,FDate,FDocumentStatus,FMaterialId.FNumber,FMaterialId.FName,FQty,FPlanStartDate,FPlanFinishDate,FPrdOrgId.FNumber,FCustId.FNumber,FCustId.FName,FSaleOrderNo,FMaterialId.FSpecification,FStatus,FBillType.FNumber,FBillType.FName",
+        filters=K3_MO_ORDER_FILTER,
+        limit=max_rows,
+    )
+    sales_demand_customers = _sales_demand_customers(client, order_rows, max_rows * 5)
+    sales_demand_form = os.getenv("K3_FORM_SALES_DEMAND", "ZC_SCBOS_SCXQD")
+    products: dict[str, dict] = {}
+    routes: list[dict] = []
+    route_views: dict[str, dict] = {}
+    resource_rows: dict[str, dict] = {}
+    shift_templates: list[dict] = []
+    material_rows: dict[str, dict] = {}
+    customers: dict[str, dict] = {}
+    orders: list[dict] = []
+    unmapped_customer_orders: list[str] = []
+    excluded_status_counts: dict[str, int] = {}
+    excluded_bill_type_count = 0
+    excluded_quantity_count = 0
+    now = datetime.now(timezone.utc).isoformat()
+    for row in order_rows:
+        if not isinstance(row, list) or len(row) < 7:
+            continue
+        if len(row) < 15 or not _mo_status(row[14]):
+            raise K3Error('生产订单缺少业务状态 FStatus，不能执行状态筛选')
+        if len(row) < 17 or not _mo_status(row[15]) or not _mo_status(row[16]):
+            raise K3Error('生产订单缺少单据类型 FBillType，不能执行单据类型筛选')
+        if _mo_status(row[15]) not in K3_MO_BILL_TYPES:
+            excluded_bill_type_count += 1
+            continue
+        business_status = _mo_status(row[14])
+        # 防止源端过滤未生效时将终态订单继续传给 Node-RED。
+        if business_status in K3_MO_EXCLUDED_STATUSES:
+            label = K3_MO_BUSINESS_STATUSES.get(business_status, business_status)
+            excluded_status_counts[label] = excluded_status_counts.get(label, 0) + 1
+            continue
+        fid, order_no, order_date, status, product_code, product_name, quantity = row[:7]
+        try:
+            source_quantity = Decimal(str(quantity))
+        except (InvalidOperation, ValueError) as exc:
+            raise K3Error(f'生产订单 {order_no} 的 FQty 无效') from exc
+        if not source_quantity.is_finite():
+            raise K3Error(f'生产订单 {order_no} 的 FQty 无效')
+        if source_quantity < 500:
+            excluded_quantity_count += 1
+            continue
+        if not product_code:
+            continue
+        product_code = str(product_code)
+        specification = str(row[13] or "").strip() if len(row) > 13 else ""
+        product = products.setdefault(product_code, {"productId": product_code, "productCode": product_code, "productName": product_name or product_code, "specification": specification or None, "unit": "件", "bom": {"items": []}, "sourceUpdateTime": now})
+        if specification and not product.get("specification"):
+            product["specification"] = specification
+        # FCustId is empty on PRD_MO in this K3 tenant.  Resolve it from the
+        # referenced custom sales-demand document before building APS orders.
+        customer_code = str(row[10] or "").strip() if len(row) > 10 else ""
+        customer_name = str(row[11] or customer_code).strip() if len(row) > 11 else customer_code
+        sales_demand_no = str(row[12] or "").strip() if len(row) > 12 else ""
+        if not customer_code and sales_demand_no in sales_demand_customers:
+            customer_code, customer_name = sales_demand_customers[sales_demand_no]
+        customer_id = customer_code
+        if not customer_id:
+            unmapped_customer_orders.append(str(order_no))
+            continue
+        plan_start = _plan_time(row[7], 'FPlanStartDate')
+        plan_finish = _plan_time(row[8], 'FPlanFinishDate', required=True)
+        customers.setdefault(customer_id, {
+            "customerId": customer_id,
+            "customerCode": customer_code or customer_id,
+            "customerName": customer_name or customer_id,
+            "customerGrade": "C",
+            "sourceUpdateTime": now,
+        })
+        orders.append({
+            # Keep the source identifiers themselves as the APS key.  FID is
+            # included only to distinguish multiple product lines sharing one
+            # production-order number; no transport prefix is added.
+            "orderId": f"{fid}-{product_code}",
+            "orderNo": str(order_no),
+            "businessStatus": business_status,
+            "businessStatusName": K3_MO_BUSINESS_STATUSES.get(business_status, business_status),
+            "documentStatus": str(status or ''),
+            "billTypeCode": _mo_status(row[15]),
+            "billTypeName": _mo_status(row[16]),
+            "customerId": customer_id,
+            "productId": product_code,
+            "specification": specification or product.get("specification"),
+            "salesOrderNo": sales_demand_no or None,
+            "orderQuantity": float(quantity or 0),
+            "quantityUnit": "件",
+            "plannedStartTime": plan_start,
+            "plannedFinishTime": plan_finish,
+            "customerDueTime": plan_finish,
+            "priority": "normal",
+            "materialReadyStatus": "UNKNOWN",
+            "sourceUpdateTime": now,
+        })
+
+    # ENG_Route is the K3 manufacturing route master.  Query it once and
+    # load the detailed route only for products represented by current orders.
+    # Its RouteOperDetail rows contain the real work-center mapping that the
+    # BOM custom entity does not expose.
+    route_form = os.getenv("K3_FORM_ROUTE", "ENG_Route")
+    route_fields = os.getenv(
+        "K3_ROUTE_FIELDS",
+        "FID,FNumber,FName,FDocumentStatus,FMaterialId.FNumber,FMaterialId.FName,FEffectDate,FExpireDate,FModifyDate",
+    )
+    route_rows = _optional_query(client, route_form, route_fields, int(os.getenv("K3_MAX_ROUTE_ROWS", str(max_rows * 3))))
+    route_by_product: dict[str, list] = {}
+    for row in route_rows:
+        if not isinstance(row, list) or len(row) < 5:
+            continue
+        material_code = str(row[4] or "").strip()
+        if material_code:
+            route_by_product.setdefault(material_code, []).append(row)
+
+    for product_code, product in products.items():
+        bom_rows = client.query("ENG_BOM", "FID,FNumber,FName,FMaterialId.FNumber,FMaterialId.FName,FDocumentStatus", [{"Left": "(", "FieldName": "FMaterialId.FNumber", "Compare": "67", "Value": product_code, "Right": ")", "Logic": "0"}], limit=1)
+        if bom_rows:
+            bom_id, bom_no = bom_rows[0][0], bom_rows[0][1]
+            bom = client.view("ENG_BOM", {"Id": str(bom_id)})
+            source_time = _iso(bom.get("ModifyDate"), now)
+            product["sourceUpdateTime"] = source_time
+            product["bomVersion"] = str(bom_no)
+            items = [_bom_item(row) for row in (bom.get("TreeEntity") or []) if isinstance(row, dict) and (row.get("MATERIALIDCHILD") or row.get("MATERIALIDCHILD_Id"))]
+            product["bom"] = {"items": items}
+            for item in items:
+                material_rows[item["materialCode"]] = {"materialId": item["materialId"], "materialCode": item["materialCode"], "materialName": item["materialName"], "availableQuantity": item["availableQuantity"], "unit": item["unit"], "sourceUpdateTime": source_time}
+        else:
+            # Keep the product in the synchronized snapshot even when K3 has
+            # no BOM for it; the route/quality gate will block scheduling.
+            bom = {}
+            bom_id, bom_no = product_code, product_code
+
+        processes: list[dict] = []
+        route_source = ""
+        route_row_candidates = route_by_product.get(product_code) or []
+        if route_row_candidates:
+            # Prefer the first enabled/current route.  If a route View is not
+            # readable, the BOM custom route below remains the audited fallback.
+            for route_row in route_row_candidates:
+                try:
+                    route_view = client.view(route_form, {"Id": str(route_row[0])})
+                    candidate_processes, candidate_resources = _route_processes(route_view)
+                    if candidate_processes:
+                        processes = candidate_processes
+                        route_views[product_code] = route_view
+                        for resource in candidate_resources:
+                            for process in candidate_processes:
+                                if resource.get("resourceCode") in (process.get("resourceCandidates") or []):
+                                    _merge_resource(resource_rows, resource, product_code, process.get("processCode", ""))
+                        route_source = "K3_ENG_Route"
+                        break
+                except Exception:
+                    continue
+        if not processes:
+            for process in bom.get("T_ENG_BOMgxmx") or []:
+                operation = process.get("F_ywzc_gxid") or {}
+                code = str(operation.get("Number") or "").strip()
+                if not code:
+                    # K3 may return an empty custom route row while the BOM
+                    # is still being maintained.  Do not turn its sequence
+                    # number into a fake operation code.
+                    continue
+                processes.append({"processId": f"{bom_id}-{code}", "processCode": code, "processName": _first(operation.get("Name")) or code, "sequenceNo": int(process.get("Seq") or len(processes) + 1), "required": True, "standardDuration": 0, "durationUnit": "minute", "constraints": {"durationSource": "K3_STANDARD_TIME_MISSING", "sourceOperationId": operation.get("Id")}})
+            route_source = "K3_ENG_BOM.T_ENG_BOMgxmx" if processes else ""
+        if processes or bom_rows:
+            route_row = (route_by_product.get(product_code) or [None])[0]
+            route_code = str((route_row[1] if route_row and len(route_row) > 1 else None) or bom_no)
+            source_time = _iso((route_views.get(product_code) or {}).get("ModifyDate"), product.get("sourceUpdateTime") or now)
+            route_id = str((route_views.get(product_code) or {}).get("Id") or (route_row[0] if route_row else bom_id))
+            routes.append({"routeId": route_id, "routeCode": route_code, "routeVersion": "1", "productId": product_code, "sourceUpdateTime": source_time, "name": str((route_views.get(product_code) or {}).get("Name") or route_code), "category": "K3Cloud", "products": [product_code], "orders": [str(x["orderNo"]) for x in orders if x["productId"] == product_code], "structure": [x["processName"] for x in processes], "processes": processes, "source": route_source, **_bom_route_metadata(bom)})
+    inventory = []
+    try:
+        inv_rows = client.query("STK_Inventory", "FMATERIALID.FNumber,FMATERIALID.FName,FSTOCKID.FNumber,FLOT.FNumber,FBASEUNITID.FNumber,FBASEQTY", limit=int(os.getenv("K3_MAX_INVENTORY_ROWS", "500")))
+        for row in inv_rows:
+            if isinstance(row, list) and len(row) >= 6:
+                material_rows.setdefault(str(row[0]), {"materialId": str(row[0]), "materialCode": str(row[0]), "materialName": row[1] or str(row[0]), "availableQuantity": float(row[5] or 0), "unit": row[4] or "件", "sourceUpdateTime": now})
+    except K3Error:
+        pass
+    # Readiness lines use BOM quantities and live stock rows when available.
+    readiness = []
+    readiness_time = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+    for order in orders:
+        product = products.get(order["productId"], {})
+        for item in (product.get("bom") or {}).get("items", []):
+            stock = material_rows.get(item["materialCode"], item)
+            required = float(item.get("requiredQuantity") or 0) * float(order["orderQuantity"] or 0)
+            available = float(stock.get("availableQuantity") or 0)
+            # Readiness is a snapshot calculated during this synchronization;
+            # use the batch timestamp so it can update the just-created order
+            # even when the inventory record itself has an older ERP timestamp.
+            readiness.append({"orderId": order["orderId"], "materialId": item["materialId"], "materialCode": item["materialCode"], "requiredQuantity": max(required, 0.0001), "availableQuantity": max(available, 0), "materialReadyStatus": "READY" if available >= required and required > 0 else "SHORTAGE", "sourceUpdateTime": readiness_time})
+    # K3 can contain multiple BOM records sharing a displayed number. APS has
+    # a unique (routeCode, version) key, so retain the source number in
+    # j_route_data and make the transport key deterministic for duplicates.
+    seen_route_codes: set[tuple[str, str]] = set()
+    for route in routes:
+        key = (str(route["routeCode"]), str(route["routeVersion"]))
+        if key in seen_route_codes:
+            route["routeCode"] = f'{route["routeCode"]}-{route["productId"]}'
+        seen_route_codes.add((str(route["routeCode"]), str(route["routeVersion"])))
+    # Optional K3 master forms can be enabled without changing the flow.  The
+    # adapter intentionally returns an empty entity when a form is absent or
+    # unauthorized; Node-RED still records the successful source response and
+    # the APS page exposes the missing-data gate.
+    resource_form = os.getenv("K3_FORM_RESOURCE", "ENG_WorkCenter")
+    resource_fields = os.getenv("K3_RESOURCE_FIELDS", "FID,FNumber,FName,FDeptID.FNumber,FDeptID.FName,FDocumentStatus")
+    for row in _optional_query(client, resource_form, resource_fields, int(os.getenv("K3_MAX_RESOURCE_ROWS", "2000"))):
+        if not isinstance(row, list) or len(row) < 3 or not row[1]:
+            continue
+        code = str(row[1]); item = {"resourceId": code, "resourceCode": code, "resourceName": str(row[2] or code), "workshopCode": str(row[3] or row[4] or "") or None, "resourceType": "work_center", "status": "available", "enabled": True, "capability": {"processCodes": [], "productIds": [], "source": f"K3_{resource_form}"}, "sourceUpdateTime": now}
+        _merge_resource(resource_rows, item, "", "")
+
+    # ENG_Shift is the K3 shift master.  It is separate from dated calendar
+    # exceptions, so it is sent through the APS calendar-template endpoint.
+    # A missing shift master leaves the entity empty and is visible as a data
+    # quality gate in the calendar page.
+    shift_form = os.getenv("K3_FORM_SHIFT", "ENG_Shift")
+    shift_fields = os.getenv("K3_SHIFT_FIELDS", "FID,FNumber,FName")
+    for row in _optional_query(client, shift_form, shift_fields, int(os.getenv("K3_MAX_SHIFT_ROWS", "200"))):
+        if not isinstance(row, list) or len(row) < 3 or not row[0]:
+            continue
+        try:
+            detail = client.view(shift_form, {"Id": str(row[0])})
+        except Exception:
+            continue
+        slices = []
+        for item in detail.get("ShiftData") or []:
+            start, end = _clock(item.get("StartTime")), _clock(item.get("EndTime"))
+            if not start or not end:
+                continue
+            slice_ref = item.get("ShiftSliceId") or {}
+            slices.append({"name": _name(slice_ref) or f"班次{item.get('Seq') or len(slices) + 1}", "start": start, "end": end, "break": 0})
+        if slices:
+            shift_templates.append({
+                "id": str(row[0]),
+                "name": _first(detail.get("Name")) or str(row[2] or row[1]),
+                "scope": "全厂" if _number(detail.get("UseOrgId")) in {"100", "1"} else (_number(detail.get("UseOrgId")) or "K3"),
+                "shifts": slices,
+                "hours": float(detail.get("AllHours") or sum(float(x.get("hours") or 0) for x in detail.get("ShiftData") or [])),
+                "overnight": any(x["end"] <= x["start"] for x in slices),
+                "effective": _iso(detail.get("EffectDate"), now)[:10],
+                "active": str(detail.get("ForbidStatus") or "A") == "A",
+                "sourceUpdateTime": _iso(detail.get("ModifyDate"), now),
+            })
+
+    # Calendar/shift tables vary by K3 manufacturing installation.  Their
+    # fields are configurable, but the default points at the standard ENG
+    # calendar object and never fabricates a working day when it is missing.
+    calendar_form = os.getenv("K3_FORM_CALENDAR", "ENG_Calendar")
+    calendar_fields = os.getenv("K3_CALENDAR_FIELDS", "FID,FNumber,FName,FDate,FStartTime,FEndTime,FWorkCenterId.FNumber,FIsWorkingDay")
+    calendar = []
+    for row in _optional_query(client, calendar_form, calendar_fields, int(os.getenv("K3_MAX_CALENDAR_ROWS", "5000"))):
+        if not isinstance(row, list) or len(row) < 4 or not row[3]:
+            continue
+        calendar.append({"calendarId": str(row[0]), "workshopCode": str(row[6] or "") if len(row) > 6 else None, "calendarDate": str(row[3]), "workingDay": bool(row[7]) if len(row) > 7 and row[7] is not None else True, "workPeriods": ([{"name": "K3", "start": str(row[4] or ""), "end": str(row[5] or ""), "break": 0}] if len(row) > 5 and row[4] and row[5] else []), "sourceUpdateTime": now})
+
+    # Some K3 production documents are internal semi-finished-goods orders
+    # (for example SCDD03_SYS) and intentionally have neither FCustId nor a
+    # referenced sales-demand document.  They cannot be written as APS
+    # customer orders without inventing a customer.  Keep the valid customer
+    # orders in this batch and expose the skipped source documents in the
+    # diagnostics so Node-RED/APS can report the data-quality gap.
+    process_count = sum(len(route.get("processes") or []) for route in routes)
+    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802
+        if urlparse(self.path).path not in {"/api/aps/production/full", "/api/aps/production/incremental"}:
+            self.send_error(404)
+            return
+        if not _source_request_authorized(self.headers.get("Authorization")):
+            self.send_error(401, "Node-RED source token required")
+            return
+        try:
+            payload = build_payload()
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as exc:  # do not expose credentials or response bodies
+            body = json.dumps({"error": str(exc)}).encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        print("[k3-adapter] " + fmt % args)
+
+
+if __name__ == "__main__":
+    host = os.getenv("K3_ADAPTER_HOST", "127.0.0.1")
+    port = int(os.getenv("K3_ADAPTER_PORT", "9001"))
+    print(f"K3Cloud source adapter listening on http://{host}:{port}")
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
