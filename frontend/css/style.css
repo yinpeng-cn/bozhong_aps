@@ -396,6 +396,7 @@ th.sortable{cursor:pointer;color:#2459a8;user-select:none}th.sortable:hover{back
 #poolGradeHeader{width:80px}
 #poolProductHeader{width:160px}
 #poolRouteHeader{width:240px}
+#pool .pool-route-cell .process-structure{min-width:0;max-width:none}
 #poolSpecHeader{width:136px}
 #poolQtyHeader{width:100px}
 #poolDueHeader{width:112px}
@@ -2967,12 +2968,47 @@ main>header .top-admin{height:38px;border-radius:9px;padding:3px 7px 3px 4px;tra
 .pool-page-actions button.on{background:#edf5ff;border-color:#8db4e8;color:#1f68bd;font-weight:700}
 .pool-page-actions button:disabled{opacity:.45;cursor:not-allowed}
 .pool-page-ellipsis{padding:0 2px;color:#9aa7b7}
-.pool-empty-row td{text-align:center!important;color:#8b98a9;background:#fbfcfe!important;padding:34px 10px!important}
+#pool #orders td.pool-empty-row{
+  text-align:center!important;
+  vertical-align:middle;
+  color:#8b98a9;
+  background:#fbfcfe!important;
+  padding:34px 10px!important;
+}
+/* 空列表时按当前可视区域铺开表格，避免提示文字按横向最小宽度偏到右侧；有数据时仍保留原有横向滚动。 */
+#pool .pool-body>.panel>.tablebox:has(#orders>tr>td.pool-empty-row)>table{
+  width:100%!important;
+  min-width:0!important;
+  height:100%;
+  table-layout:auto;
+}
+#pool .pool-body>.panel>.tablebox:has(#orders>tr>td.pool-empty-row)>table>thead>tr>th{
+  width:auto!important;
+}
 @media(max-width:760px){.pool-list-pager{align-items:flex-start;flex-direction:column}.pool-page-actions{width:100%;justify-content:flex-end}}
 
 /* V1.9.280 · 生产计划池页面外层不再滚动，滚动交给订单表区域 */
 #pool{overflow:hidden}
 #pool>.pool-body{overflow:hidden;min-height:0}
+
+/* V1.9.281：计划池表格独立横向滚动，避免宽表被外层 flex 容器裁切。 */
+#pool .pool-body>.panel,
+#pool .pool-body>.panel>.tablebox.pool-table-scroll{
+  min-width:0;
+  max-width:100%;
+}
+#pool .pool-body>.panel>.tablebox.pool-table-scroll{
+  width:100%;
+  overflow-x:auto;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  scrollbar-gutter:stable both-edges;
+}
+#pool .pool-body>.panel>.tablebox.pool-table-scroll>table{
+  width:100%;
+  min-width:1764px;
+  max-width:none;
+}
 /* 设备调试时间表 */
 .debug-time-panel{margin:20px 0;padding:0 20px 20px}.debug-time-panel .panel-title{align-items:flex-start;padding:18px 0}.debug-time-panel .panel-title>div{display:flex;flex-direction:column;gap:5px}.debug-time-panel .panel-title small{color:#687895;font-weight:400}.debug-time-toolbar{display:flex;gap:10px;align-items:center;margin-bottom:14px}.debug-time-toolbar label{display:flex;align-items:center;gap:6px;border:1px solid #dbe3f1;border-radius:6px;padding:0 10px;color:#71809a}.debug-time-toolbar input{border:0;outline:0;padding:9px 4px;min-width:260px}.debug-time-editor{border:1px solid #cfdbef;border-radius:8px;background:#f8fbff;padding:16px;margin-bottom:16px}.debug-time-editor-head,.debug-time-editor-foot{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.debug-time-editor-foot{justify-content:flex-end;gap:10px;margin:14px 0 0}.debug-time-form{display:grid;grid-template-columns:repeat(3,minmax(180px,1fr));gap:12px}.debug-time-form label{display:flex;flex-direction:column;gap:5px;color:#465675;font-size:13px}.debug-time-form label.full{grid-column:1/-1}.debug-time-form em{color:#e04d5b;font-style:normal}.debug-time-form input,.debug-time-form select,.debug-time-form textarea{border:1px solid #d5dfef;border-radius:5px;background:#fff;padding:8px;min-height:34px;box-sizing:border-box}.debug-time-form textarea{min-height:60px;resize:vertical}.debug-time-form .input-unit{display:flex;align-items:center}.debug-time-form .input-unit input{flex:1;border-radius:5px 0 0 5px}.debug-time-form .input-unit span{height:34px;display:flex;align-items:center;padding:0 9px;background:#edf2fb;border:1px solid #d5dfef;border-left:0;border-radius:0 5px 5px 0;color:#647492}.debug-time-table td{vertical-align:middle}.debug-time-table td:nth-child(4){white-space:nowrap}.debug-time-table .op{margin-right:6px}
 .promise-dimension-inputs{display:flex;align-items:center;gap:8px;width:100%}.promise-dimension-inputs input{min-width:0;flex:1}.promise-dimension-inputs i{font-style:normal;color:#94a3b8}.promise-dimension-inputs>span{color:#64748b;font-size:12px;white-space:nowrap}
@@ -2993,19 +3029,46 @@ main>header .top-admin{height:38px;border-radius:9px;padding:3px 7px 3px 4px;tra
 /* Show the complete ERP completion date and time. */
 #pool #poolDueHeader{width:168px}
 
-/* 2026-11-03: production-pool column resizing and full-text hover. */
-#pool table.pool-resizable-table{table-layout:fixed}
-#pool table.pool-resizable-table thead th{min-width:0!important;padding-right:16px}
-#pool table.pool-resizable-table thead th.filterable{padding-right:38px}
-#pool table.pool-resizable-table .pool-column-label{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#pool table.pool-resizable-table thead th .filt-icon{right:13px}
-#pool .pool-column-resizer{position:absolute;top:0;right:0;bottom:0;width:9px;z-index:4;cursor:col-resize;touch-action:none;outline:0}
-#pool .pool-column-resizer::after{content:'';position:absolute;right:3px;top:28%;bottom:28%;width:1px;background:#d9e1ed}
-#pool .pool-column-resizer:hover::after,#pool .pool-column-resizer:focus-visible::after{width:2px;background:#2877df;top:15%;bottom:15%}
-body.pool-column-resizing,body.pool-column-resizing *{cursor:col-resize!important;user-select:none!important}
-#pool table.pool-resizable-table tbody td{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#pool table.pool-resizable-table tbody td>b,#pool table.pool-resizable-table .pool-cell-line,#pool table.pool-resizable-table .material-link small{display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#pool table.pool-resizable-table tbody td>button,#pool table.pool-resizable-table .pool-select-seq{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-#pool table.pool-resizable-table .material-link{display:block;width:auto;max-width:100%;white-space:nowrap}
-#pool table.pool-resizable-table .pool-urgent-cell select{min-width:0;max-width:100%}
-#pool table.pool-resizable-table tbody td>.plan-state-chip,#pool table.pool-resizable-table tbody td>.urgent-chip{display:inline-block;min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+/* Column resizing in the production pool and route master. */
+:is(#pool,#processRoutePanel) table.resizable-table{table-layout:fixed}
+:is(#pool,#processRoutePanel) table.resizable-table thead th{min-width:0!important;padding-right:16px}
+#pool table.resizable-table thead th.filterable{padding-right:38px}
+.resizable-table .table-column-label{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pool table.resizable-table thead th .filt-icon{right:13px}
+.table-column-resizer{position:absolute;top:0;right:0;bottom:0;width:9px;z-index:4;cursor:col-resize;touch-action:none;outline:0}
+.table-column-resizer::after{content:'';position:absolute;right:3px;top:28%;bottom:28%;width:1px;background:#d9e1ed}
+.table-column-resizer:hover::after,.table-column-resizer:focus-visible::after{width:2px;background:#2877df;top:15%;bottom:15%}
+body.table-column-resizing,body.table-column-resizing *{cursor:col-resize!important;user-select:none!important}
+#pool table.resizable-table tbody td{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pool table.resizable-table tbody td>b,#pool table.resizable-table .pool-cell-line,#pool table.resizable-table .material-link small{display:block;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pool table.resizable-table tbody td>button,#pool table.resizable-table .pool-select-seq{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#pool table.resizable-table .material-link{display:block;width:auto;max-width:100%;white-space:nowrap}
+#pool table.resizable-table .pool-urgent-cell select{min-width:0;max-width:100%}
+#pool table.resizable-table tbody td>.plan-state-chip,#pool table.resizable-table tbody td>.urgent-chip{display:inline-block;min-width:0;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+
+.bz-overflow-tooltip {
+  position: fixed;
+  z-index: 100010;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  padding: 7px 10px;
+  border-radius: 5px;
+  background: #22324a;
+  color: #fff;
+  box-shadow: 0 3px 12px #101f3d40;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  cursor: text;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.bz-overflow-tooltip[hidden] { display: none; }
+
+
+#pool .pool-grade-edit{width:54px;max-width:100%;height:28px;box-sizing:border-box;border:1px solid #d6dee8;border-radius:5px;background:#fff;color:#405570;padding:0 3px;font:inherit;cursor:pointer}
+#pool .pool-select-seq.editing{gap:3px}
+#pool .pool-select-seq.editing em{min-width:0}
+#pool .pool-drag-handle{width:19px;flex-shrink:0}

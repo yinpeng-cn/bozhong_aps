@@ -1,35 +1,35 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 import json
+from hashlib import sha256
 from datetime import datetime, timezone
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.db.session import get_db
-from app.security import get_current_user, require_permission
+from app.services.adoption_baseline import lock_plan_writer
+from app.security import get_current_user, require_permission, apply_workshop_scope, get_scope_types
+from app.services.customer_grade import save_customer_grade
+from app.services.tooling_audit import record_route_changes, stored_tool_steps
 from app.services.ids import new_id
-from app.services.workshop_binding import WORKSHOPS, validate_scope, normalize_resource_capability, resolve_process_codes, process_workshops, as_list, valid_workshop, workshop_options
-from app.services.duration import CANONICAL_DURATION_UNIT, duration_to_minutes
+from app.services.workshop_binding import WORKSHOPS, validate_scope, normalize_resource_capability, normalize_dimension_range, process_workshops, valid_workshop, workshop_options
+from app.services.device_capabilities import device_capability_items
+from app.services.duration import route_step_timing, CANONICAL_DURATION_UNIT, duration_to_minutes
 
-router=APIRouter(prefix='/aps',tags=['master-data'])
+router=APIRouter(prefix='/aps',tags=['master-data'],dependencies=[Depends(lock_plan_writer)])
 
 @router.get('/customers')
-def customers(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def customers(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
     rows=db.execute(text('select c_customer_id,c_customer_code,c_customer_name,c_customer_grade,d_grade_effective_time,b_enabled from t_mst_customer_customer order by c_customer_code')).mappings().all(); return {'items':[dict(x) for x in rows]}
 
 @router.post('/customers/{customer_id}/grade')
 def update_customer_grade(customer_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
-    grade=str(payload.get('grade') or '').upper()
-    if grade not in {'S','A','B','C'}: raise HTTPException(422, detail={'code':'INVALID_CUSTOMER_GRADE','message':'客户等级必须为 S/A/B/C'})
-    before=db.execute(text('select c_customer_id,c_customer_code,c_customer_name,c_customer_grade from t_mst_customer_customer where c_customer_id=:id or c_customer_code=:id limit 1'), {'id':customer_id}).mappings().first()
-    if not before:
-        db.execute(text("insert into t_mst_customer_customer (c_customer_id,c_customer_code,c_customer_name,c_customer_grade,d_grade_effective_time) values (:id,:code,:name,:grade,now())"), {'id':customer_id,'code':customer_id,'name':payload.get('customerName',customer_id),'grade':grade})
-        before={'c_customer_id':customer_id,'c_customer_code':customer_id,'c_customer_name':payload.get('customerName',customer_id),'c_customer_grade':None}
-    db.execute(text('update t_mst_customer_customer set c_customer_grade=:grade,d_grade_effective_time=now(),d_update_time=now() where c_customer_id=:id or c_customer_code=:id'), {'id':customer_id,'grade':grade})
-    db.execute(text("insert into t_aud_log_operation_log (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values (:log,:user,'CUSTOMER_GRADE_UPDATE','customer',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':customer_id,'before':json.dumps(dict(before),default=str),'after':json.dumps({'grade':grade})})
-    db.commit(); return {'customerId':customer_id,'grade':grade,'status':'saved'}
+    grade = str(payload.get('grade') or '').strip().upper()
+    save_customer_grade(db, user['sub'], customer_id, grade, name=payload.get('customerName'), expected=payload.get('expectedGrade'))
+    db.commit()
+    return {'customerId':customer_id,'grade':grade,'status':'saved'}
 
 @router.get('/products')
-def products(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def products(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
     rows=db.execute(text('''select p.c_product_id,p.c_product_code,p.c_product_name,p.c_product_version,
         p.c_material_code,p.c_specification,p.c_unit,p.b_enabled,p.j_bom_data,
         r.c_route_id,r.c_route_code,r.c_route_version,r.j_route_data
@@ -55,7 +55,7 @@ def products(db: Session=Depends(get_db), user=Depends(get_current_user)):
     return {'items':items}
 
 @router.get('/materials')
-def materials(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def materials(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
     """Fixed material choices come from synchronized product/inventory masters."""
     rows=db.execute(text('''select material_code, max(material_name) as material_name from (
         select c_material_code as material_code, c_material_code as material_name
@@ -66,13 +66,16 @@ def materials(db: Session=Depends(get_db), user=Depends(get_current_user)):
     ) x group by material_code order by material_code''')).mappings().all()
     return {'items':[dict(row) for row in rows]}
 
-@router.get('/resources')
-def resources(db: Session=Depends(get_db), user=Depends(get_current_user)):
-    rows=db.execute(text('''select r.c_resource_id,r.c_resource_code,r.c_resource_name,r.c_workshop_code,r.c_resource_type,r.j_capability_data,r.c_resource_status,r.b_enabled,r.d_source_update_time,
-        coalesce((select jsonb_agg(jsonb_build_object('bindingId',b.c_binding_id,'processId',p.c_process_id,'processCode',p.c_process_code,'processName',p.c_process_name,'priority',b.n_priority) order by b.n_priority,p.c_process_code)
+def _resource_items(db, scope_sql, scope_params, *, display_order=False):
+    order_by = 'r.c_resource_code'
+    if display_order:
+        order_by = """nullif(trim(r.j_capability_data->>'workArea'),'') collate aps_device_display_order nulls last,
+            coalesce(nullif(r.c_resource_code,''),r.c_resource_id) collate aps_device_display_order, r.c_resource_code"""
+    rows=db.execute(text(f'''select r.c_resource_id,r.c_resource_code,r.c_resource_name,r.c_workshop_code,r.c_resource_type,r.j_capability_data,r.c_resource_status,r.b_enabled,r.d_source_update_time,
+        coalesce((select jsonb_agg(jsonb_build_object('bindingId',b.c_binding_id,'processId',p.c_process_id,'processCode',p.c_process_code,'processName',p.c_process_name,'priority',b.n_priority,'standardTakt',b.n_standard_takt,'taktUnit',b.c_takt_unit,'prepMinutes',b.n_setup_minutes) order by b.n_priority,p.c_process_code)
           from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
           where b.c_resource_id=r.c_resource_id and b.c_status='active' and p.c_status='active'),'[]'::jsonb) as process_bindings
-        from t_res_base_resource r order by r.c_resource_code''')).mappings().all()
+        from t_res_base_resource r where {scope_sql} order by {order_by}'''), scope_params).mappings().all()
     items=[]
     for row in rows:
         item=dict(row)
@@ -80,6 +83,8 @@ def resources(db: Session=Depends(get_db), user=Depends(get_current_user)):
         if isinstance(capability,str):
             try: capability=json.loads(capability)
             except Exception: capability={}
+        if not isinstance(capability, dict):
+            capability = {}
         code=str(item.get('c_resource_code') or '')
         explicit=capability.get('sourceSystem') or capability.get('source_system')
         if explicit:
@@ -90,15 +95,32 @@ def resources(db: Session=Depends(get_db), user=Depends(get_current_user)):
             source_system='联试/回放数据'
         else:
             source_system='APS本地配置'
-        codes=as_list(capability['processCodes']) if 'processCodes' in capability else resolve_process_codes(db,capability.get('process') or [])
+        item['j_capability_data']=capability
         item['workshopBindingStatus']='active' if valid_workshop(item.get('c_workshop_code')) else 'pending'
         item['sourceSystem']=source_system
         item['sourceUpdateTime']=item.get('d_source_update_time')
         items.append(item)
-    return {'items':items,'workshops':workshop_options(db)}
+    return items
+
+
+@router.get('/resources')
+def resources(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
+    scope_sql, scope_params = apply_workshop_scope(db, user['sub'], 'MASTER_DATA_WRITE', column='r.c_workshop_code')
+    return {'items': _resource_items(db, scope_sql, scope_params), 'workshops': workshop_options(db)}
+
+
+@router.get('/device-capabilities', summary='查询设备与能力清单')
+def device_capabilities(db: Session=Depends(get_db), user=Depends(require_permission('DEVICE_CAPABILITY_VIEW', action='read'))):
+    scope_sql, scope_params = apply_workshop_scope(db, user['sub'], 'DEVICE_CAPABILITY_VIEW', column='r.c_workshop_code')
+    rows = _resource_items(db, scope_sql, scope_params, display_order=True)
+    catalog = dict(db.execute(text("""select c_process_code,max(c_process_name)
+        from t_mst_route_process group by c_process_code order by c_process_code""")).all())
+    items = device_capability_items(rows, catalog)
+    return {'total': len(items), 'items': items}
+
 
 @router.get('/process-workshops')
-def list_process_workshops(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def list_process_workshops(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
     rows=db.execute(text("""with catalog as (
       select c_process_code,max(c_process_name) c_process_name from (
         select c_process_code,c_process_name from t_mst_route_process
@@ -133,7 +155,7 @@ def update_process_workshop(process_code: str, payload: dict, db: Session=Depend
 
 
 @router.get('/processes')
-def processes(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def processes(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
     # 设备能力与产品路线必须使用同一套真实工序目录。路线工序来自
     # Node-RED/K3 快照；local_process 只承担设备绑定的稳定引用，不再
     # 作为独立的、可能过期的工序来源。
@@ -182,24 +204,86 @@ def disable_process(process_id: str, db: Session=Depends(get_db), user=Depends(r
     db.commit(); return {'processId':row['c_process_id'],'status':'disabled'}
 
 @router.get('/resources/{resource_id}/process-bindings')
-def resource_process_bindings(resource_id: str, db: Session=Depends(get_db), user=Depends(get_current_user)):
-    rows=db.execute(text('''select b.c_binding_id,p.c_process_id,p.c_process_code,p.c_process_name,b.n_priority,b.c_status from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id where (b.c_resource_id=:id or b.c_resource_id=(select c_resource_id from t_res_base_resource where c_resource_code=:id limit 1)) and b.c_status='active' order by b.n_priority,p.c_process_code'''), {'id':resource_id}).mappings().all(); return {'items':[dict(x) for x in rows]}
+def resource_process_bindings(resource_id: str, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
+    rows=db.execute(text('''select b.c_binding_id,p.c_process_id,p.c_process_code,p.c_process_name,b.n_priority,b.c_status,
+        b.n_standard_takt,b.c_takt_unit,b.n_setup_minutes,b.j_binding_data
+        from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
+        where (b.c_resource_id=:id or b.c_resource_id=(select c_resource_id from t_res_base_resource where c_resource_code=:id limit 1))
+          and b.c_status='active' order by b.n_priority,p.c_process_code'''), {'id':resource_id}).mappings().all()
+    return {'items':[dict(x) for x in rows]}
+
+
+def _binding_parameters(payload: dict, current=None):
+    """Normalize device-level takt/setup values before writing the binding."""
+    current = current or {}
+    raw_takt = payload.get('standardTakt', payload.get('n_standard_takt', current.get('n_standard_takt')))
+    raw_unit = payload.get('taktUnit', payload.get('c_takt_unit', current.get('c_takt_unit') or 'piece/hour'))
+    raw_prep = payload.get('prepMinutes', payload.get('setupMinutes', payload.get('n_setup_minutes', current.get('n_setup_minutes') or 0)))
+    try:
+        takt = None if raw_takt in (None, '') else float(raw_takt)
+        prep = float(raw_prep or 0)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, detail={'code':'RESOURCE_PROCESS_TAKT_INVALID','message':'标准节拍和准备时间必须是数字'}) from exc
+    if takt is not None and takt < 0:
+        raise HTTPException(422, detail={'code':'RESOURCE_PROCESS_TAKT_INVALID','message':'标准节拍不能小于0'})
+    if prep < 0:
+        raise HTTPException(422, detail={'code':'RESOURCE_PROCESS_SETUP_INVALID','message':'工序准备时间不能小于0'})
+    unit = str(raw_unit or 'piece/hour').strip() or 'piece/hour'
+    # Validate the unit through the same conversion used by the scheduler.
+    if takt is not None:
+        try:
+            duration_to_minutes(takt, unit)
+        except ValueError as exc:
+            raise HTTPException(422, detail={'code':'RESOURCE_PROCESS_TAKT_UNIT_INVALID','message':str(exc)}) from exc
+    return takt, unit, prep
 
 @router.post('/resources/{resource_id}/process-bindings')
 def create_resource_process_binding(resource_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
     resource=db.execute(text('select c_resource_id from t_res_base_resource where c_resource_id=:id or c_resource_code=:id limit 1'), {'id':resource_id}).scalar()
     process=db.execute(text('select c_process_id from t_mst_local_process where (c_process_id=:value or c_process_code=:value) and c_status=\'active\''), {'value':str(payload.get('processId') or payload.get('processCode') or '').strip()}).scalar()
     if not resource or not process: raise HTTPException(422,detail={'code':'PROCESS_BINDING_REFERENCE_INVALID','message':'设备或本地工序不存在'})
-    resource_row=db.execute(text('select c_workshop_code from t_res_base_resource where c_resource_id=:id'), {'id':resource}).mappings().one()
+    resource_row=db.execute(text('select c_workshop_code,j_capability_data from t_res_base_resource where c_resource_id=:id'), {'id':resource}).mappings().one()
     code=db.execute(text('select c_process_code from t_mst_local_process where c_process_id=:id'), {'id':process}).scalar_one()
     validate_scope(db, resource_row['c_workshop_code'], [code])
+    existing=db.execute(text('select n_standard_takt,c_takt_unit,n_setup_minutes,j_binding_data from t_res_process_binding where c_resource_id=:resource and c_process_id=:process'), {'resource':resource,'process':process}).mappings().first()
+    takt, unit, prep = _binding_parameters(payload, existing)
     bid=str(payload.get('bindingId') or new_id('resource-process'))
     try: db.execute(text('''insert into t_res_process_binding(c_binding_id,c_resource_id,c_process_id,n_priority,c_created_by) values(:id,:resource,:process,:priority,:user) on conflict(c_resource_id,c_process_id) do update set c_status='active',n_priority=excluded.n_priority,d_update_time=now()'''), {'id':bid,'resource':resource,'process':process,'priority':int(payload.get('priority') or 0),'user':user['sub']})
     except Exception as exc: db.rollback(); raise HTTPException(409,detail={'code':'PROCESS_BINDING_DUPLICATE','message':'设备已绑定此工序'}) from exc
+    db.execute(text("""update t_res_process_binding set n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
+        j_binding_data=coalesce(j_binding_data,'{}'::jsonb) || cast(:extra as jsonb),d_update_time=now()
+        where c_resource_id=:resource and c_process_id=:process"""), {'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(payload.get('bindingData') or {}, ensure_ascii=False),'resource':resource,'process':process})
     db.execute(text("""update t_res_base_resource r set j_capability_data=coalesce(j_capability_data,'{}'::jsonb) || jsonb_build_object('processCodes',
         (select coalesce(jsonb_agg(p.c_process_code),'[]'::jsonb) from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
         where b.c_resource_id=r.c_resource_id and b.c_status='active')),d_update_time=now() where r.c_resource_id=:id"""), {'id':resource})
+    if 'dimensionRange' in payload:
+        dimension_range = normalize_dimension_range(payload.get('dimensionRange'))
+        db.execute(text("""update t_res_base_resource
+            set j_capability_data=coalesce(j_capability_data,'{}'::jsonb) || jsonb_build_object('dimensionRange', cast(:dimension_range as jsonb)),d_update_time=now()
+            where c_resource_id=:id"""), {'id':resource, 'dimension_range':json.dumps(dimension_range, ensure_ascii=False)})
     db.commit(); return {'bindingId':bid,'status':'created'}
+
+
+@router.put('/resources/process-bindings/{binding_id}')
+def update_resource_process_binding(binding_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
+    before=db.execute(text('''select b.*,p.c_process_code,p.c_process_name,r.c_resource_code
+        from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
+        join t_res_base_resource r on r.c_resource_id=b.c_resource_id where b.c_binding_id=:id and b.c_status='active' limit 1'''), {'id':binding_id}).mappings().first()
+    if not before:
+        raise HTTPException(404, detail={'code':'PROCESS_BINDING_NOT_FOUND','message':'设备工序绑定不存在'})
+    takt, unit, prep = _binding_parameters(payload, before)
+    db.execute(text('''update t_res_process_binding set n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
+        j_binding_data=coalesce(j_binding_data,'{}'::jsonb) || cast(:extra as jsonb),d_update_time=now()
+        where c_binding_id=:id'''), {'id':binding_id,'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(payload.get('bindingData') or {}, ensure_ascii=False)})
+    if 'dimensionRange' in payload:
+        dimension_range = normalize_dimension_range(payload.get('dimensionRange'))
+        db.execute(text("""update t_res_base_resource
+            set j_capability_data=coalesce(j_capability_data,'{}'::jsonb) || jsonb_build_object('dimensionRange', cast(:dimension_range as jsonb)),d_update_time=now()
+            where c_resource_id=:id"""), {'id':before['c_resource_id'], 'dimension_range':json.dumps(dimension_range, ensure_ascii=False)})
+    db.execute(text("""insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status)
+        values(:log,:user,'RESOURCE_PROCESS_BINDING_UPDATE','resource_process_binding',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"""), {'log':new_id('audit'),'user':user['sub'],'id':binding_id,'before':json.dumps(dict(before),default=str),'after':json.dumps(payload,ensure_ascii=False)})
+    db.commit()
+    return {'bindingId':binding_id,'standardTakt':takt,'taktUnit':unit,'prepMinutes':prep,'status':'updated'}
 
 @router.delete('/resources/process-bindings/{binding_id}')
 def delete_resource_process_binding(binding_id: str, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
@@ -271,7 +355,7 @@ def list_debug_times(
     process: str = Query('', alias='process'),
     resource: str = Query('', alias='resource'),
     status: str = Query('', alias='status'),
-    db: Session = Depends(get_db), user=Depends(get_current_user),
+    db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read')),
 ):
     clauses = ['1=1']
     params = {}
@@ -369,17 +453,26 @@ def disable_debug_time(debug_time_id: str, db: Session = Depends(get_db), user=D
 
 def _replace_resource_bindings(db, resource_id, capability, user_id):
     """Save scope/capability/bindings atomically; never delete and rebind in the browser."""
+    existing_rows=db.execute(text('''select b.c_process_id,b.n_standard_takt,b.c_takt_unit,b.n_setup_minutes,b.j_binding_data
+        from t_res_process_binding b where b.c_resource_id=:id'''), {'id':resource_id}).mappings().all()
+    existing={str(row['c_process_id']):row for row in existing_rows}
     db.execute(text("update t_res_process_binding set c_status='disabled',d_update_time=now() where c_resource_id=:id"), {'id':resource_id})
     priorities=capability.get('processPriorities') or {}
+    binding_parameters={str(item.get('processId') or item.get('processCode')):item for item in (capability.get('processBindings') or []) if isinstance(item,dict)}
     for code in capability.get('processCodes') or []:
         process=db.execute(text('select c_process_id,c_process_name from t_mst_local_process where c_process_code=:code'), {'code':code}).mappings().first()
         if not process:
             continue
+        old=existing.get(str(process['c_process_id'])) or {}
+        supplied=binding_parameters.get(str(process['c_process_id'])) or binding_parameters.get(str(code)) or {}
+        takt,unit,prep=_binding_parameters(supplied,old)
         db.execute(text("""insert into t_res_process_binding(c_binding_id,c_resource_id,c_process_id,n_priority,c_created_by)
             values(:id,:resource,:process,:priority,:user) on conflict(c_resource_id,c_process_id) do update set
-            c_status='active',n_priority=excluded.n_priority,d_update_time=now()"""),
+            c_status='active',n_priority=excluded.n_priority,n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
+            j_binding_data=coalesce(t_res_process_binding.j_binding_data,'{}'::jsonb) || cast(:extra as jsonb),d_update_time=now()"""),
             {'id':new_id('resource-process'),'resource':resource_id,'process':process['c_process_id'],
-             'priority':int(priorities.get(code) or priorities.get(process['c_process_name']) or 0),'user':user_id})
+             'priority':int(priorities.get(code) or priorities.get(process['c_process_name']) or 0),'user':user_id,
+             'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(supplied.get('bindingData') or {},ensure_ascii=False)})
 
 
 @router.post('/resources')
@@ -406,10 +499,17 @@ def update_resource(resource_id: str, payload: dict, db: Session=Depends(get_db)
     before=db.execute(text('select * from t_res_base_resource where c_resource_id=:id or c_resource_code=:id limit 1'),{'id':resource_id}).mappings().first()
     if not before:
         raise HTTPException(404, detail={'code':'RESOURCE_NOT_FOUND','message':'设备不存在'})
-    capability=normalize_resource_capability(db, {**dict(before['j_capability_data'] or {}), **(payload.get('capability') or {})})
+    capability_payload = payload.get('capability') if isinstance(payload.get('capability'), dict) else {}
+    merged_capability = {**dict(before['j_capability_data'] or {}), **capability_payload}
+    process_keys = ('processCodes', 'processCode', 'processes', 'process_code', 'process')
     # A supplied process list replaces the old list even if legacy keys differ.
-    if isinstance(payload.get('capability'),dict) and any(k in payload['capability'] for k in ('processCodes','processCode','processes','process_code','process')):
-        capability.update(normalize_resource_capability(db, payload['capability']))
+    if any(key in capability_payload for key in process_keys):
+        for key in process_keys:
+            if key not in capability_payload:
+                merged_capability.pop(key, None)
+    if 'sizeRange' in capability_payload and 'dimensionRange' not in capability_payload:
+        merged_capability['dimensionRange'] = capability_payload['sizeRange']
+    capability = normalize_resource_capability(db, merged_capability)
     validate_scope(db, payload.get('workshopCode', before['c_workshop_code']), capability['processCodes'])
     result=db.execute(text('''update t_res_base_resource set
         c_resource_name=coalesce(:name,c_resource_name),
@@ -424,11 +524,15 @@ def update_resource(resource_id: str, payload: dict, db: Session=Depends(get_db)
         raise HTTPException(404, detail={'code':'RESOURCE_NOT_FOUND','message':'设备不存在'})
     db.execute(text("insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values(:log,:user,'RESOURCE_UPDATE','resource',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"),
                {'log':new_id('audit'),'user':user['sub'],'id':resource_id,'before':json.dumps(dict(before),default=str),'after':json.dumps(payload,ensure_ascii=False,default=str)})
-    _replace_resource_bindings(db, before['c_resource_id'], capability, user['sub'])
+    # Capability-only edits, such as dimension limits, must preserve the
+    # existing process bindings. Rebuild bindings only when the caller sent
+    # binding/process fields explicitly.
+    if any(key in capability_payload for key in (*process_keys, 'processBindings', 'processPriorities')):
+        _replace_resource_bindings(db, before['c_resource_id'], capability, user['sub'])
     db.commit(); return {'resourceId':before['c_resource_id'],'status':'updated'}
 
 @router.get('/resource-areas')
-def resource_areas(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def resource_areas(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
     rows=db.execute(text('''select c_work_area_id,c_work_area_code,c_work_area_name,c_workshop_code,c_area_status,b_enabled
         from t_res_work_area where b_enabled=true order by c_work_area_code''')).mappings().all()
     return {'items':[dict(row) for row in rows]}
@@ -461,7 +565,7 @@ def sync_resource_areas(payload: dict, db: Session=Depends(get_db), user=Depends
     db.commit(); return {'createdOrUpdated':len(items),'resourceUpdated':len(updates),'status':'saved'}
 
 @router.get('/routes')
-def routes(db: Session=Depends(get_db), user=Depends(get_current_user), pool_only: bool=False):
+def routes(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read')), pool_only: bool=False):
     if not pool_only:
         rows=db.execute(text('select c_route_id,c_route_code,c_route_version,c_product_id,c_route_status,j_route_data from t_mst_route_process_route order by c_route_code,c_route_version')).mappings().all()
         return {'items':[dict(x) for x in rows]}
@@ -475,10 +579,11 @@ def _pool_routes(db: Session) -> dict:
     routes. Its order/material labels use the same rules as the pool list.
     """
     rows=db.execute(text('''with pool as (
-        select o.*,
+        select o.c_order_id,o.c_order_no,o.c_order_line_no,o.c_product_id,o.c_specification,
+            o.c_order_status,o.c_route_id,o.c_route_code,
             count(*) over (partition by coalesce(o.c_order_no,o.c_order_id)) as line_count,
             row_number() over (partition by coalesce(o.c_order_no,o.c_order_id) order by o.c_order_id) as line_index
-        from t_ord_base_production_order o where o.c_order_status <> 'source_excluded'
+        from t_ord_base_production_order o where o.c_order_status <> 'source_excluded' and o.b_source_excluded=false
     )
     select o.c_order_id,o.c_order_no,o.c_order_line_no,o.line_count,o.line_index,
         o.c_product_id,coalesce(p.c_product_name,o.c_product_id) as c_product_name,
@@ -488,13 +593,17 @@ def _pool_routes(db: Session) -> dict:
     from pool o
     left join t_mst_product_product p on p.c_product_id=o.c_product_id or p.c_product_code=o.c_product_id
     left join lateral (
-        select r.* from t_mst_route_process_route r
+        select r.* from (
+            select r.* from t_mst_route_process_route r where r.c_route_id=nullif(o.c_route_id,'')
+            union all
+            select r.* from t_mst_route_process_route r
+            where nullif(o.c_route_id,'') is null and r.c_route_code=nullif(o.c_route_code,'')
+            union all
+            select r.* from t_mst_route_process_route r
+            where nullif(o.c_route_id,'') is null and nullif(o.c_route_code,'') is null
+              and r.c_route_status='active' and r.c_product_id in (o.c_product_id,p.c_product_id,p.c_product_code)
+        ) r
         where (r.c_product_id is null or r.c_product_id in (o.c_product_id,p.c_product_id,p.c_product_code))
-          and case
-            when nullif(o.c_route_id,'') is not null then r.c_route_id=o.c_route_id
-            when nullif(o.c_route_code,'') is not null then r.c_route_code=o.c_route_code
-            else r.c_route_status='active' and r.c_product_id in (o.c_product_id,p.c_product_id,p.c_product_code)
-          end
         order by r.c_route_version desc,r.c_route_id limit 1
     ) r on true
     order by r.c_route_code,r.c_route_version,o.c_order_no,o.c_order_id''')).mappings().all()
@@ -515,6 +624,9 @@ def _pool_routes(db: Session) -> dict:
                 **{key:row[key] for key in ('c_route_id','c_route_code','c_route_version','c_route_status','j_route_data')},
                 'c_product_id':row['route_product_id'],
             })
+    missing_rows = [rid for rid, route in items.items() if not (route.get('j_route_data') or {}).get('processes')]
+    for rid, steps in _stored_route_steps(db, missing_rows).items():
+        items[rid]['j_route_data'] = {**(items[rid]['j_route_data'] or {}), 'processes': steps}
     return {'items':list(items.values()),'orders':orders,'scope':'plan_pool',
             'unmatchedOrderCount':sum(not order['c_route_id'] for order in orders)}
 
@@ -535,59 +647,35 @@ def _route_process_payload(route_id: str, route_data: dict) -> list[dict]:
         raw = [{'processName': step, 'processCode': f'OP-{index + 1:03d}', 'sequenceNo': index + 1}
                for index, step in enumerate(route_data.get('structure') or [])]
     variants = route_data.get('variants') or []
-    duration_by_name: dict[str, float] = {}
-    constraints_by_name: dict[str, dict] = {}
-    for variant in variants:
-        config = (variant or {}).get('config') or {}
-        takt = config.get('takt') or {}
-        for name, value in takt.items():
-            if name in duration_by_name:
-                continue
-            if isinstance(value, dict):
-                explicit = value.get('standardDuration') or value.get('durationMinutes')
-                if explicit is not None:
-                    try:
-                        explicit_minutes = float(explicit)
-                    except (TypeError, ValueError):
-                        explicit_minutes = 0
-                    if explicit_minutes > 0:
-                        duration_by_name[name] = explicit_minutes
-                        continue
-                rate = str(value.get('rate') or '').strip()
-                import re
-                match = re.match(r'^([0-9]+(?:\.[0-9]+)?)\s*(?:件/小时|件\/小时|/小时|小时)?', rate)
-                if match and float(match.group(1)) > 0:
-                    duration_by_name[name] = 60.0 / float(match.group(1))
-                    constraints_by_name[name] = {'ratePerHour': float(match.group(1)), 'durationSource': 'APS_TAKT_RATE'}
+    # Only the standard variant belongs in the shared route master. Order-specific
+    # overrides stay in the variant snapshot and are applied for that order.
+    standard_takt = ((variants[0].get('config') or {}).get('takt') or {}) if variants else {}
     normalized: list[dict] = []
-    seen_codes: set[str] = set()
+    seen_ids: set[str] = set()
     for index, item in enumerate(raw):
         item = item if isinstance(item, dict) else {'processName': str(item)}
         name = str(item.get('processName') or item.get('name') or item.get('processCode') or '').strip()
         code = str(item.get('processCode') or item.get('code') or f'OP-{index + 1:03d}').strip()
         if not name or not code:
             raise HTTPException(422, detail={'code': 'ROUTE_PROCESS_REQUIRED', 'message': '工序编码和工序名称不能为空'})
-        if code in seen_codes:
-            raise HTTPException(422, detail={'code': 'ROUTE_PROCESS_DUPLICATE', 'message': f'工序编码重复：{code}'})
-        seen_codes.add(code)
+        process_id = str(item.get('processId') or f'{route_id}-{code}')
+        if len(process_id) > 64:
+            process_id = _route_key('process', route_id, process_id)
+        if process_id in seen_ids:
+            raise HTTPException(422, detail={'code': 'ROUTE_PROCESS_DUPLICATE', 'message': f'工序行标识重复：{code}'})
+        seen_ids.add(process_id)
         raw_duration = item.get('standardDuration')
         if raw_duration is None:
             raw_duration = item.get('durationMinutes')
         duration_unit = item.get('durationUnit') or CANONICAL_DURATION_UNIT
         duration = raw_duration
-        if duration is None:
-            duration = duration_by_name.get(name)
-        else:
-            try:
-                explicit_value = float(duration)
-            except (TypeError, ValueError):
-                explicit_value = 0
-            # A synchronized K3 route can intentionally carry zero while the
-            # implementation variant already contains a maintained takt.
-            # In that case use the explicit variant conversion; a zero with
-            # no variant remains a hard validation error.
-            if explicit_value <= 0 and name in duration_by_name:
-                duration = duration_by_name[name]
+        takt = standard_takt.get(code, standard_takt.get(name)) or {}
+        timing = route_step_timing(takt)
+        if timing.get('ratePerHour'):
+            duration = 60 / timing['ratePerHour']
+            duration_unit = CANONICAL_DURATION_UNIT
+        elif duration is None or str(duration) in ('0', '0.0'):
+            duration = takt.get('standardDuration') or takt.get('durationMinutes') or duration
         if duration is None:
             if allow_incomplete:
                 duration = 0
@@ -603,13 +691,15 @@ def _route_process_payload(route_id: str, route_data: dict) -> list[dict]:
         if duration_minutes <= 0 and not allow_incomplete:
             raise HTTPException(422, detail={'code': 'ROUTE_DURATION_REQUIRED', 'message': f'工序 {name} 必须填写大于 0 的标准工时（分钟/工单）或标准节拍（件/小时）'})
         constraints = item.get('constraints') if isinstance(item.get('constraints'), dict) else {}
-        constraints = {**constraints_by_name.get(name, {}), **constraints}
+        constraints = {**constraints, **timing}
+        if timing.get('ratePerHour'):
+            constraints['durationQuality'] = 'CONFIGURED'
         if duration_minutes <= 0 and allow_incomplete:
             constraints = {**constraints, 'durationQuality': 'MISSING', 'durationSource': constraints.get('durationSource') or 'APS_IMPLEMENTATION_PENDING'}
         if str(duration_unit).strip().lower() not in {'minute', 'minutes', 'min', 'm', '分钟', '分', 'minute/order', '分钟/工单'}:
             constraints = {**constraints, 'durationSourceUnit': str(duration_unit)}
         normalized.append({
-            'processId': str(item.get('processId') or f'{route_id}-{code}'),
+            'processId': process_id,
             'processCode': code,
             'processName': name,
             'sequenceNo': int(item.get('sequenceNo') or index + 1),
@@ -623,58 +713,164 @@ def _route_process_payload(route_id: str, route_data: dict) -> list[dict]:
         item['sequenceNo'] = index
     return normalized
 
-def _sync_manual_route_processes(db: Session, route_id: str, route_data: dict) -> int:
-    processes = _route_process_payload(route_id, route_data)
+def _stored_route_steps(db, route_ids):
+    result = {}
+    if route_ids:
+        rows = db.execute(text("""select c_route_id,c_process_id as "processId",c_process_code as "processCode",
+            c_process_name as "processName",n_sequence_no as "sequenceNo",b_required as required,
+            n_standard_duration as "standardDuration",c_duration_unit as "durationUnit",j_process_constraints as constraints
+            from t_mst_route_process where c_route_id=any(:ids) order by c_route_id,n_sequence_no"""),
+            {'ids':route_ids}).mappings()
+        for row in rows:
+            step = dict(row)
+            result.setdefault(step.pop('c_route_id'), []).append(step)
+    return result
+
+
+def _route_key(prefix, *values):
+    raw = json.dumps(values, ensure_ascii=False).encode()
+    return prefix + '-' + sha256(raw).hexdigest()[:40]
+
+
+def _write_process_rows(db, route_id, processes):
     incoming = {item['processId'] for item in processes}
-    existing = db.execute(text('select c_process_id from t_mst_route_process where c_route_id=:route'), {'route': route_id}).scalars().all()
-    stale = set(existing) - incoming
+    existing = set(db.execute(text('select c_process_id from t_mst_route_process where c_route_id=:route'),
+                              {'route': route_id}).scalars())
+    stale = existing - incoming
     if stale:
-        referenced = db.execute(text('select c_process_id from t_ord_route_order_process where c_process_id = any(:ids) limit 1'), {'ids': list(stale)}).scalar()
-        if referenced:
-            raise HTTPException(409, detail={'code': 'ROUTE_PROCESS_IN_USE', 'message': '已有订单引用被删除的工序，不能直接删除，请先处理订单工艺'})
-        db.execute(text('delete from t_mst_route_process where c_route_id=:route and c_process_id = any(:ids)'), {'route': route_id, 'ids': list(stale)})
+        # Preserve FK-by-ID lookups from historical tasks, without exposing deleted steps on this route.
+        db.execute(text("""update t_mst_route_process set c_route_id='retired-' || md5(:route || ':' || c_process_id)
+            where c_route_id=:route and c_process_id=any(:ids)"""), {'route': route_id, 'ids': list(stale)})
+    if incoming:
+        foreign = db.execute(text("""select c_process_id from t_mst_route_process where c_process_id=any(:ids)
+            and c_route_id<>:route and c_route_id<>('retired-' || md5(:route || ':' || c_process_id)) limit 1"""),
+            {'ids':list(incoming), 'route':route_id}).scalar()
+        if foreign:
+            raise HTTPException(409, detail={'code':'PROCESS_ROUTE_CONFLICT','message':'工序行标识已经属于其他路线，请刷新工艺配置'})
+    # Vacate the unique sequence slots before assigning the new positive order.
+    if existing & incoming:
+        db.execute(text('update t_mst_route_process set n_sequence_no=-n_sequence_no where c_route_id=:route'),
+                   {'route': route_id})
     for item in processes:
         db.execute(text('''insert into t_mst_route_process
             (c_process_id,c_route_id,c_process_code,c_process_name,n_sequence_no,b_required,
-             n_standard_duration,c_duration_unit,j_process_constraints,d_source_update_time)
-            values(:id,:route,:code,:name,:seq,:required,:duration,:unit,cast(:constraints as jsonb),null)
+             n_standard_duration,c_duration_unit,j_process_constraints,d_source_update_time,b_manual_override)
+            values(:id,:route,:code,:name,:seq,:required,:duration,:unit,cast(:constraints as jsonb),null,true)
             on conflict(c_process_id) do update set
               c_route_id=excluded.c_route_id,c_process_code=excluded.c_process_code,
               c_process_name=excluded.c_process_name,n_sequence_no=excluded.n_sequence_no,
               b_required=excluded.b_required,n_standard_duration=excluded.n_standard_duration,
               c_duration_unit=excluded.c_duration_unit,j_process_constraints=excluded.j_process_constraints,
-              d_source_update_time=null,d_update_time=now()'''), {
+              d_source_update_time=null,b_manual_override=true,d_update_time=now()'''), {
             'id': item['processId'], 'route': route_id, 'code': item['processCode'],
             'name': item['processName'], 'seq': item['sequenceNo'], 'required': item['required'],
             'duration': item['standardDuration'], 'unit': item['durationUnit'],
             'constraints': json.dumps(item['constraints'], ensure_ascii=False, default=str),
         })
-    return len(processes)
+        db.execute(text("""insert into t_mst_local_process
+            (c_process_id,c_process_code,c_process_name,c_process_type,c_status,c_created_by)
+            values (:id,:code,:name,'route','active','APS') on conflict(c_process_code) do nothing"""),
+            {'id': _route_key('catalog', item['processCode']), 'code':item['processCode'], 'name':item['processName']})
+
+
+def _save_route_data(db, route_id, incoming, previous, *, write_standard=True):
+    if previous and not previous.get('processes'):
+        rows = _stored_route_steps(db, [route_id]).get(route_id)
+        if rows:
+            previous = {**previous, 'processes':rows}
+    data = {**previous, **incoming}
+    if 'processes' not in data and 'structure' not in data:
+        return data
+    if write_standard:
+        standard = _route_process_payload(route_id, data)
+        _write_process_rows(db, route_id, standard)
+    else:
+        standard = previous.get('processes') or []
+        if not standard or any(not isinstance(step, dict) or not step.get('processName') for step in standard):
+            standard = _route_process_payload(route_id, {**previous, 'allowIncomplete':True})
+        data['structureManaged'] = bool(previous.get('structureManaged'))
+        if data.get('variants'):
+            base = data['variants'][0]
+            previous_base = (previous.get('variants') or [{}])[0]
+            base['config'] = previous_base.get('config') or {}
+    data.update(processes=standard, structure=[step['processName'] for step in standard])
+    variants = data.get('variants') or []
+    previous_variants = {v.get('code'): v for v in previous.get('variants', [])}
+    codes, bound = set(), set()
+    for index, variant in enumerate(variants):
+        code = variant.get('code')
+        if not code or code in codes:
+            raise HTTPException(422, detail={'message':'配置编码不能为空或重复'})
+        codes.add(code)
+        if index == 0:
+            variant.pop('processes', None)
+            variant.pop('routeId', None)
+            continue
+        orders = set(variant.get('orders') or [])
+        if orders & bound:
+            raise HTTPException(422, detail={'message':'同一订单只能关联一个工艺变体'})
+        bound.update(orders)
+        stored = previous_variants.get(code, {})
+        # Freeze a legacy config-only variant against its original standard structure on its first edit.
+        steps = variant.get('processes', stored.get('processes', previous.get('processes', standard)))
+        if not steps:
+            raise HTTPException(422, detail={'message':'变体至少需要一道工序'})
+        private_route = _route_key('variant', route_id, code)
+        private_steps = _route_process_payload(private_route, {'processes':steps, 'variants':[variant],
+                                                              'allowIncomplete':data.get('allowIncomplete')})
+        existing_ids = {p['processId'] for p in stored.get('processes', [])} if stored.get('routeId') == private_route else set()
+        for step in private_steps:
+            pid = step['processId']
+            if pid not in existing_ids:
+                step['processId'] = _route_key('step', private_route, pid)
+        _write_process_rows(db, private_route, private_steps)
+        variant.update(routeId=private_route, processes=private_steps)
+    for code in previous_variants.keys() - codes:
+        if previous_variants[code].get('routeId') == _route_key('variant', route_id, code):
+            _write_process_rows(db, _route_key('variant', route_id, code), [])
+    data['configRevision'] = int(previous.get('configRevision') or 0) + 1
+    return data
+
 
 @router.post('/routes')
 def create_route(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
-    route_id=str(payload.get('routeId') or new_id('route')); code=str(payload.get('routeCode') or route_id)
-    route_data = payload.get('routeData') if isinstance(payload.get('routeData'), dict) else {}
-    process_count = _sync_manual_route_processes(db, route_id, route_data) if (route_data.get('processes') or route_data.get('structure')) else 0
-    db.execute(text('''insert into t_mst_route_process_route(c_route_id,c_route_code,c_route_version,c_product_id,c_route_status,j_route_data) values(:id,:code,:version,:product,:status,cast(:data as jsonb))'''), {'id':route_id,'code':code,'version':payload.get('version','V1.0'),'product':payload.get('productId'),'status':payload.get('status','active'),'data':json.dumps({**route_data,'processes':_route_process_payload(route_id, route_data) if process_count else []},ensure_ascii=False,default=str)})
-    db.commit(); return {'routeId':route_id,'routeCode':code,'status':'saved'}
+    route_id = str(payload.get('routeId') or new_id('route'))
+    code = str(payload.get('routeCode') or route_id)
+    data = _save_route_data(db, route_id, payload.get('routeData') or {}, {})
+    db.execute(text("""insert into t_mst_route_process_route(c_route_id,c_route_code,c_route_version,c_product_id,c_route_status,j_route_data)
+        values(:id,:code,:version,:product,:status,cast(:data as jsonb))"""),
+        {'id':route_id,'code':code,'version':payload.get('version','V1.0'),'product':payload.get('productId'),
+         'status':payload.get('status','active'),'data':json.dumps(data, ensure_ascii=False,default=str)})
+    record_route_changes(db, user, code, {}, data)
+    db.commit()
+    return {'routeId':route_id,'routeCode':code,'routeData':data,'status':'saved'}
+
 
 @router.put('/routes/{route_id}')
 def update_route(route_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
-    route = db.execute(text('select c_route_id from t_mst_route_process_route where c_route_id=:id or c_route_code=:id limit 1'), {'id': route_id}).scalar()
+    route = db.execute(text("""select c_route_id,c_route_code,j_route_data from t_mst_route_process_route
+        where c_route_id=:id or c_route_code=:id order by (c_route_id=:id) desc,c_route_version desc limit 1 for update"""),
+        {'id':route_id}).mappings().first()
     if not route:
         raise HTTPException(404, detail={'code':'ROUTE_NOT_FOUND','message':'工艺路线不存在'})
-    actual_route_id = str(route)
-    route_data = payload.get('routeData') if isinstance(payload.get('routeData'), dict) else {}
-    process_count = _sync_manual_route_processes(db, actual_route_id, route_data) if (route_data.get('processes') is not None or route_data.get('structure') is not None) else None
-    if process_count is not None:
-        route_data = {**route_data, 'processes': _route_process_payload(actual_route_id, route_data)}
-    result=db.execute(text('''update t_mst_route_process_route set c_route_code=coalesce(:code,c_route_code),c_product_id=coalesce(:product,c_product_id),c_route_status=coalesce(:status,c_route_status),j_route_data=cast(:data as jsonb),d_update_time=now() where c_route_id=:id'''), {'id':actual_route_id,'code':payload.get('routeCode'),'product':payload.get('productId'),'status':payload.get('status'),'data':json.dumps(route_data,ensure_ascii=False,default=str)})
-    if result.rowcount != 1: raise HTTPException(404,detail={'code':'ROUTE_NOT_FOUND','message':'工艺路线不存在'})
-    db.commit(); return {'routeId':actual_route_id,'processes':process_count,'status':'saved'}
+    previous = route['j_route_data'] or {}
+    if 'expectedRevision' in payload and payload['expectedRevision'] != int(previous.get('configRevision') or 0):
+        raise HTTPException(409, detail={'code':'ROUTE_CONFIG_CHANGED','message':'该工艺已由他人更新，请刷新后重新编辑'})
+    route_id = route['c_route_id']
+    audit_before = previous if previous.get('processes') else {**previous, 'processes':stored_tool_steps(db, route_id)}
+    data = _save_route_data(db, route_id, payload.get('routeData') or {}, previous,
+                            write_standard=payload.get('writeStandard', True))
+    db.execute(text("""update t_mst_route_process_route set c_route_code=coalesce(:code,c_route_code),
+        c_product_id=coalesce(:product,c_product_id),c_route_status=coalesce(:status,c_route_status),
+        j_route_data=cast(:data as jsonb),d_update_time=now() where c_route_id=:id"""),
+        {'id':route_id,'code':payload.get('routeCode'),'product':payload.get('productId'),'status':payload.get('status'),
+         'data':json.dumps(data,ensure_ascii=False,default=str)})
+    record_route_changes(db, user, payload.get('routeCode') or route['c_route_code'], audit_before, data)
+    db.commit()
+    return {'routeId':route_id,'processes':len(data.get('processes', [])),'routeData':data,'status':'saved'}
 
 @router.get('/rules')
-def rules(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def rules(db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_PARAM_VIEW', action='read'))):
     rows=db.execute(text('select c_rule_version_id,c_rule_version_no,c_rule_status,j_rule_snapshot,c_created_by,d_published_time,d_create_time from t_cfg_rule_schedule_rule_version order by d_create_time desc')).mappings().all(); return {'items':[dict(x) for x in rows]}
 
 @router.post('/rules/{rule_id}/publish')
@@ -694,11 +890,53 @@ def publish_rule(rule_id: str, db: Session=Depends(get_db), user=Depends(require
     db.commit(); return {'ruleVersionId':rule_id,'status':'published','snapshot':snapshot}
 
 @router.get('/audit')
-def audit(db: Session=Depends(get_db), user=Depends(get_current_user)):
-    rows=db.execute(text('select c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status,c_failure_reason,d_create_time from t_aud_log_operation_log order by d_create_time desc limit 200')).mappings().all(); return {'items':[dict(x) for x in rows]}
+def audit(db: Session=Depends(get_db), user=Depends(require_permission('AUDIT', action='read'))):
+    grants=get_scope_types(db, user['sub'], 'AUDIT', 'read')
+    scope_types={str(g.get('c_scope_type') or 'all') for g in grants}
+    clauses=[]; params={}
+    if 'all' in scope_types:
+        clauses.append('1=1')
+    if 'business' in scope_types:
+        # Business audit excludes identity/permission administration and the
+        # interface trail.  Keep the allow-list explicit so a newly added IAM
+        # event cannot accidentally become visible to business users.
+        clauses.append("c_business_type in ('production_order','schedule_task','schedule_version','risk','rule','evaluation','customer','product','process','route','resource','resource_area','tooling','outsource','plan','execution','order','task_adjustment')")
+    if 'self' in scope_types:
+        clauses.append('c_operator_id=:audit_user')
+        params['audit_user']=user['sub']
+    if 'interface' in scope_types:
+        clauses.append("(c_business_type in ('interface_log','mes_compensation','mes_dispatch') or c_action_code ilike 'MES_%' or c_action_code ilike '%INTERFACE%')")
+    if 'customer' in scope_types:
+        # Customer-scoped audit grants are uncommon, but retaining only events
+        # whose payload carries a matching customer id fails closed when the
+        # log has no customer context.
+        customer_sql, customer_params = _audit_customer_scope(db, user['sub'])
+        clauses.append(customer_sql)
+        params.update(customer_params)
+    predicate=' or '.join(f'({clause})' for clause in clauses) or '1=0'
+    rows=db.execute(text(f'''select c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status,c_failure_reason,d_create_time
+        from t_aud_log_operation_log where {predicate} order by d_create_time desc limit 200'''), params).mappings().all()
+    return {'items':[dict(x) for x in rows]}
+
+
+def _audit_customer_scope(db: Session, user_id: str) -> tuple[str, dict]:
+    """Build a JSON customer predicate for optional customer-scoped audits."""
+    rows=db.execute(text("""select c_scope_value from t_sys_acl_scope_binding
+        where c_scope_type='customer' and coalesce(b_enabled,true)=true
+          and ((c_principal_type='user' and c_principal_id=:user_id)
+            or (c_principal_type='role' and c_principal_id in
+              (select c_role_id from t_sys_acl_user_role where c_user_id=:user_id and coalesce(b_enabled,true)=true)))"""), {'user_id':user_id}).scalars().all()
+    values=[str(v) for v in rows]
+    if '*' in values:
+        return "(j_before_data ? 'c_customer_id' or j_after_data ? 'c_customer_id')", {}
+    if not values:
+        return '1=0', {}
+    params={f'audit_customer_{i}':value for i,value in enumerate(sorted(set(values)))}
+    refs=', '.join(':'+key for key in params)
+    return f"(j_before_data->>'c_customer_id' in ({refs}) or j_after_data->>'c_customer_id' in ({refs}) or j_before_data->>'customerId' in ({refs}) or j_after_data->>'customerId' in ({refs}))", params
 
 @router.get('/permissions/summary')
-def permission_summary(db: Session=Depends(get_db), user=Depends(get_current_user)):
+def permission_summary(db: Session=Depends(get_db), user=Depends(require_permission('AUDIT', action='read'))):
     """Return live ACL counters used by the settings permission view.
 
     The page must not display hard-coded permission metrics: roles/users and the
@@ -708,10 +946,8 @@ def permission_summary(db: Session=Depends(get_db), user=Depends(get_current_use
     role_count = db.execute(text("select count(*) from t_sys_base_role where b_enabled=true")).scalar() or 0
     user_count = db.execute(text("select count(*) from t_sys_base_user where b_enabled=true and c_user_status='active'")).scalar() or 0
     high_risk = db.execute(text("""
-        select count(distinct c_permission_code)
-        from t_sys_acl_role_permission
-        where c_permission_action='write'
-          and c_permission_code in ('RULE_PUBLISH','SCHEDULE_ADOPT','TASK_ADJUST','ORDER_LOCK','MES_PUSH','RISK_CLOSE','MASTER_DATA_WRITE')
+        select count(*) from t_sys_acl_permission_catalog
+        where b_enabled=true and c_risk_level in ('high','critical')
     """)).scalar() or 0
     last_change = db.execute(text("""
         select d_create_time
@@ -729,7 +965,7 @@ def permission_summary(db: Session=Depends(get_db), user=Depends(get_current_use
     }
 
 @router.post('/rules/compare')
-def compare_rules(payload: dict, db: Session=Depends(get_db), user=Depends(get_current_user)):
+def compare_rules(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_PARAM_VIEW', action='read'))):
     ids=payload.get('versionIds') or payload.get('version_ids') or []
     if len(ids)<2: raise HTTPException(422,detail={'code':'COMPARE_REQUIRES_TWO','message':'至少选择两个规则版本'})
     rows=db.execute(text("select c_rule_version_id,c_rule_version_no,c_rule_status,j_rule_snapshot,d_published_time from t_cfg_rule_schedule_rule_version where c_rule_version_id = any(:ids)"),{'ids':ids}).mappings().all()

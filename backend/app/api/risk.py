@@ -9,7 +9,7 @@ from app.security import get_current_user, require_permission
 
 router=APIRouter(prefix='/aps/risks',tags=['risk'])
 @router.get('')
-def risks(status: str|None=None, level: str|None=None, db: Session=Depends(get_db), user=Depends(get_current_user)):
+def risks(status: str|None=None, level: str|None=None, db: Session=Depends(get_db), user=Depends(require_permission('AUDIT', action='read'))):
     where=['1=1']; p={}
     if status: where.append('c_risk_status=:status'); p['status']=status
     if level: where.append('c_risk_level=:level'); p['level']=level

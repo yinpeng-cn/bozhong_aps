@@ -18,6 +18,7 @@
   };
   const nextManualNo = () => ui.nextNo?.() || `ATP-${Date.now()}`;
   let productCatalog = [];
+  let dimensionProductKey = '';
   let materialCatalog = [];
   let materialProductKey = '';
   let materialCheckTimer;
@@ -51,9 +52,13 @@
     return structure.join(' → ') || String(routeData.name || product.c_route_code || '').trim();
   }
 
+  const dimensionInputs = ['#pcSpecLength', '#pcSpecWidth', '#pcSpecHeight'];
+
   function normalizeDimensions() {
-    const values = ['#pcSpecLength','#pcSpecWidth','#pcSpecHeight'].map(selector => Number($(selector)?.value || 0));
-    if (values.every(value => value > 0)) return values.join(' × ');
+    const inputs = dimensionInputs.map(selector => $(selector));
+    const values = inputs.map(input => Number(input.value));
+    if (!inputs.some(input => input.validity.badInput) && values.every(Number.isFinite) &&
+        values[0] > 0 && values[1] > 0 && values[2] >= 0) return values.join(' × ');
     return '';
   }
 
@@ -74,7 +79,7 @@
               <label><span>评估单号 <em>*</em></span><input id="pcOrderNo"></label>
               <label><span>来源</span><select id="pcSource"><option>人工新增</option><option>客户询单</option><option>销售补录</option></select></label>
               <label><span>客户名称 <em>*</em></span><input id="pcCustomer" placeholder="请输入客户名称"></label>
-              <label><span>客户等级 <em>*</em></span><select id="pcGrade"><option>S</option><option selected>A</option><option>B</option><option>C</option></select></label>
+              <label><span>客户等级 <em>*</em></span><select id="pcGrade"><option>S</option><option>A</option><option>B</option><option selected>C</option></select></label>
               <label><span>订单类型</span><select id="pcOrderType"><option>普通订单</option><option>急单</option><option>定制单</option><option>现货补库</option></select></label>
             </div>
           </section>
@@ -84,7 +89,7 @@
             <div class="promise-form-grid">
               <label><span>产品名称 <em>*</em></span><input id="pcProduct" list="pcProductOptions" placeholder="输入编码/名称搜索产品"><datalist id="pcProductOptions"></datalist><small class="promise-field-hint" id="pcProductHint">输入关键词后从数据库匹配产品</small></label>
               <label><span>产品品类 <em>*</em></span><select id="pcCategory"><option>礼品袋</option><option>笔记本</option><option>礼品盒</option></select></label>
-              <label class="full"><span>规格尺寸 <em>*</em></span><div class="promise-dimension-inputs"><input id="pcSpecLength" type="number" min="0.01" step="0.01" placeholder="长"><i>×</i><input id="pcSpecWidth" type="number" min="0.01" step="0.01" placeholder="宽"><i>×</i><input id="pcSpecHeight" type="number" min="0.01" step="0.01" placeholder="高"><span>mm</span></div><small class="promise-field-hint">只填写数字，系统统一按 mm 保存和展示</small></label>
+              <label class="full"><span>规格尺寸 <em>*</em></span><div class="promise-dimension-inputs"><input id="pcSpecLength" type="number" min="0.01" step="0.01" placeholder="长"><i>×</i><input id="pcSpecWidth" type="number" min="0.01" step="0.01" placeholder="宽"><i>×</i><input id="pcSpecHeight" type="number" min="0" step="0.01" placeholder="高"><span>mm</span></div><small class="promise-field-hint">长、宽必填，无高度时可填 0 或留空。</small></label>
               <label><span>计划数量 <em>*</em></span><div class="promise-input-unit"><input id="pcQty" type="number" min="1" placeholder="0"><span>件</span></div></label>
               <label><span>客户要求交期 <em>*</em></span><input id="pcDue" type="date"></label>
               <label class="promise-check-label"><span>交期属性</span><span class="promise-check"><input id="pcHardDue" type="checkbox"> 硬交期，不允许自动顺延</span></label>
@@ -324,8 +329,16 @@
         ? `固定路线：${routeText || product.c_route_code}（编码 ${product.c_route_code} · 版本 ${product.c_route_version || '—'}），由产品主数据维护`
         : '产品未维护启用中的固定工艺路线';
     }
-    const spec = String(product.c_specification || '').replace(/毫米|mm/ig,'').replace(/[x×*]/g,' ').trim().split(/\s+/).map(Number).filter(v => v > 0);
-    ['#pcSpecLength','#pcSpecWidth','#pcSpecHeight'].forEach((selector, index) => { if ($(selector) && spec[index]) $(selector).value = spec[index]; });
+    const productKey = String(product.c_product_id || product.c_product_code);
+    if (productKey !== dimensionProductKey) {
+      dimensionProductKey = productKey;
+      const spec = String(product.c_specification || '').replace(/毫米|mm/ig, '').trim().split(/[x×*\s,，]+/i).map(Number);
+      const validSpec = [2, 3].includes(spec.length) && spec.every(Number.isFinite) &&
+        spec[0] > 0 && spec[1] > 0 && (spec[2] ?? 0) >= 0;
+      dimensionInputs.forEach((selector, index) => {
+        $(selector).value = validSpec ? (spec[index] ?? 0) : '';
+      });
+    }
     loadMaterialOptions(product);
     const material = $('#pcMaterial');
     if (material && product.c_material_code && [...material.options].some(option => option.value === product.c_material_code)) material.value = product.c_material_code;
@@ -358,6 +371,7 @@
 
   function openCreateDrawer() {
     ensureCreateDrawer();
+    dimensionProductKey = '';
     $('#promiseMaterialCheckMask')?.classList.remove('show');
     $('#promiseMaterialCheckMask')?.setAttribute('aria-hidden', 'true');
     $("#pcOrderNo").value = nextManualNo();
@@ -400,7 +414,6 @@
       ["#pcProduct", "请填写产品名称"],
       ["#pcSpecLength", "请填写规格长度"],
       ["#pcSpecWidth", "请填写规格宽度"],
-      ["#pcSpecHeight", "请填写规格高度"],
       ["#pcQty", "请填写计划数量"],
       ["#pcDue", "请选择客户要求交期"],
     ];
@@ -411,6 +424,10 @@
         node?.focus();
         return false;
       }
+    }
+    if (!normalizeDimensions()) {
+      ui.notify('规格长度和宽度必须大于 0，无高度时可留空或填 0');
+      return false;
     }
     const exists = ui.records?.().some((r) => r[0] === $("#pcOrderNo").value.trim());
     if (exists) {

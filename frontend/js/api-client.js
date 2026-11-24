@@ -30,7 +30,9 @@
     base,
     request,
     login: (username, password) => request('/auth/login', {method:'POST', body:JSON.stringify({username,password})}),
+    currentPermissions: () => request('/auth/me/permissions'),
     orders: (params = {}) => request(`/aps/orders?${new URLSearchParams(params)}`),
+    replaceOrderBusinessOwners: (orderId, payload) => request(`/aps/orders/${encodeURIComponent(orderId)}/business-owners`, {method:'PUT', body:JSON.stringify(payload)}),
     // 订单列表由页面自行分页展示，但数据同步、排程和批量操作必须先
     // 拉齐后端 total 对应的全部页，不能把第一页 100 条当成全量数据。
     allOrders: async (params = {}) => {
@@ -47,22 +49,43 @@
     },
     evaluations: () => request('/aps/evaluations'),
     schedule: (orderIds, ruleVersionId='rule-default') => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick'})}),
+    scheduleReadiness: (orderIds=[]) => {
+      const query = new URLSearchParams();
+      orderIds.forEach(id => query.append('order_ids', id));
+      return request(`/aps/schedule-readiness?${query}`);
+    },
     versions: () => request('/aps/schedule-versions'),
     risks: () => request('/aps/risks'),
     mesPush: payload => request('/integration/mes/push', {method:'POST', body:JSON.stringify(payload)}),
     integrationLogs: () => request('/integration/logs'),
+    erpSyncStatus: () => request('/integration/erp/sync-status'),
+    triggerK3FullSync: () => request('/integration/erp/k3/full-sync', {method:'POST', body:'{}'}),
     mesCompensations: (status='') => request(`/integration/mes/compensations${status ? `?status=${encodeURIComponent(status)}` : ''}`),
     retryMesCompensation: id => request(`/integration/mes/compensations/${encodeURIComponent(id)}/retry`, {method:'POST', body:'{}'}),
     closeMesCompensation: id => request(`/integration/mes/compensations/${encodeURIComponent(id)}/close`, {method:'POST', body:'{}'}),
     syncMesActual: () => request('/integration/mes/actual-sync', {method:'POST', body:'{}'}),
+    mesReports: page => request(`/integration/mes/reports?page=${encodeURIComponent(page)}`),
+    mesReportTasks: key => request(`/integration/mes/reports/${encodeURIComponent(key)}/tasks`),
+    confirmMesReport: (key, payload) => request(`/integration/mes/reports/${encodeURIComponent(key)}/confirm`, {method:'POST', body:JSON.stringify(payload)}),
     rules: () => request('/aps/rules'),
     debugTimes: (params = {}) => request(`/aps/debug-times?${new URLSearchParams(params)}`),
     createDebugTime: payload => request('/aps/debug-times', {method:'POST', body:JSON.stringify(payload)}),
     updateDebugTime: (id, payload) => request(`/aps/debug-times/${encodeURIComponent(id)}`, {method:'PUT', body:JSON.stringify(payload)}),
     disableDebugTime: id => request(`/aps/debug-times/${encodeURIComponent(id)}`, {method:'DELETE', body:'{}'}),
     permissionSummary: () => request('/aps/permissions/summary'),
+    permissionCatalog: () => request('/aps/permissions/catalog'),
+    roles: (params = {}) => request(`/aps/roles?${new URLSearchParams(params)}`),
+    users: (params = {}) => request(`/aps/users?${new URLSearchParams(params)}`),
+    permissionMatrix: () => request('/aps/permission-matrix'),
+    scopeBindings: () => request('/aps/scope-bindings'),
+    createScopeBinding: payload => request('/aps/scope-bindings', {method:'POST', body:JSON.stringify(payload)}),
+    deleteScopeBinding: id => request(`/aps/scope-bindings/${encodeURIComponent(id)}`, {method:'DELETE'}),
     rollingComparison: versionId => request(`/aps/rolling-comparison${versionId ? `?version_id=${encodeURIComponent(versionId)}` : ''}`),
     adjustTask: (taskId, payload) => request(`/aps/tasks/${encodeURIComponent(taskId)}/adjust`, {method:'POST', body:JSON.stringify(payload)}),
+    requestTaskAdjustment: (taskId, payload) => request(`/aps/tasks/${encodeURIComponent(taskId)}/adjustment-requests`, {method:'POST', body:JSON.stringify(payload)}),
+    listAdjustmentRequests: (status='') => request(`/aps/tasks/adjustment-requests${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+    approveAdjustment: (requestId, payload={}) => request(`/aps/tasks/adjustment-requests/${encodeURIComponent(requestId)}/approve`, {method:'POST', body:JSON.stringify(payload)}),
+    rejectAdjustment: (requestId, payload) => request(`/aps/tasks/adjustment-requests/${encodeURIComponent(requestId)}/reject`, {method:'POST', body:JSON.stringify(payload)}),
     pauseTask: (taskId, payload={}) => request(`/aps/tasks/${encodeURIComponent(taskId)}/pause`, {method:'POST', body:JSON.stringify(payload)}),
     resumeTask: taskId => request(`/aps/tasks/${encodeURIComponent(taskId)}/resume`, {method:'POST', body:'{}'}),
     mesEvent: payload => request('/integration/mes/events',{method:'POST',body:JSON.stringify(payload)})

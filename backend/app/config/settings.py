@@ -2,12 +2,17 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlparse
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import model_validator
+from pydantic import SecretStr, model_validator
 
 
 class Settings(BaseSettings):
+    _env_dir = Path(__file__).resolve().parents[2] / "env"
     model_config = SettingsConfigDict(
-        env_file=str(Path(__file__).resolve().parents[2] / "env/.env.dev"),
+        env_file=(
+            str(_env_dir / ".env.dev"),
+            str(_env_dir / ".env.mes.local"),
+            str(_env_dir / ".env.external.local"),
+        ),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -21,6 +26,13 @@ class Settings(BaseSettings):
     api_prefix: str = "/api/v1"
     secret_key: str = "bozhong-local-dev-secret-change-before-production"
     allow_origins: str = "*"
+    # Optional credentials for an external read-only integration account.
+    # The account is resolved to an existing active database user so normal
+    # ACL checks still apply; its token is additionally restricted to the
+    # schedule-result and equipment-capability read endpoints in app.security.
+    external_read_enabled: bool = False
+    external_read_username: str = ""
+    external_read_password: SecretStr = SecretStr("")
     # Deprecated compatibility field. ERP/K3 traffic is owned by Node-RED;
     # APS keeps this value only so older env files still parse.
     erp_base_url: str = ""
@@ -31,8 +43,10 @@ class Settings(BaseSettings):
     nodered_k3_trigger_url: str = "http://127.0.0.1:1880/api/k3/full-sync"
     nodered_trigger_token: str = ""
     nodered_trigger_timeout_seconds: int = 5
-    # MES 报工同步同样由 Node-RED 触发；APS 只接收并计算已同步的执行事实。
-    nodered_mes_actual_trigger_url: str = "http://127.0.0.1:1880/api/mes/actual-sync"
+    nodered_mes_actual_trigger_url: str = ""  # 旧环境兼容
+    mes_report_openapi_url: str = ""
+    mes_report_openapi_appkey: SecretStr = SecretStr("")
+    mes_report_openapi_secret: SecretStr = SecretStr("")
 
     @model_validator(mode="after")
     def validate_production_security(self):
@@ -69,6 +83,8 @@ class Settings(BaseSettings):
             for origin in origins
         ):
             raise ValueError("生产环境 ALLOW_ORIGINS 必须使用明确的 HTTPS 来源，不能为 *")
+        if self.mes_report_openapi_url:
+            validate_https_url("MES_REPORT_OPENAPI_URL", self.mes_report_openapi_url)
         if self.mes_status_url:
             validate_https_url("MES_STATUS_URL", self.mes_status_url)
         if self.integration_timeout_seconds <= 0:

@@ -153,6 +153,7 @@ create table if not exists t_res_shift_template (
     c_shift_name varchar(255) not null,
     c_scope varchar(128) not null,
     j_shifts jsonb not null default '[]'::jsonb,
+    j_device_overtime jsonb not null default '[]'::jsonb,
     n_hours numeric default 0,
     b_overnight boolean default false,
     d_effective_date date,
@@ -214,9 +215,10 @@ create table if not exists t_ord_route_order_process (
     d_earliest_start_time timestamptz,
     d_create_time timestamptz not null default now(),
     d_update_time timestamptz,
-    unique (c_order_process_id),
-    unique (c_order_id, n_sequence_no)
+    unique (c_order_process_id)
 );
+create unique index if not exists ux_order_process_active_sequence
+    on t_ord_route_order_process(c_order_id,n_sequence_no) where c_process_status <> 'superseded';
 
 create table if not exists t_cfg_rule_schedule_rule_version (
     n_record_seq bigint generated always as identity,

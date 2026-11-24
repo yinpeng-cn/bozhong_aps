@@ -1,5 +1,6 @@
 """Resource ownership and optional process defaults; process capability is independent."""
 import json
+from math import isfinite
 from fastapi import HTTPException
 from sqlalchemy import text
 
@@ -22,6 +23,35 @@ def as_list(value):
         except ValueError:
             return [value] if value else []
     return list(value) if isinstance(value, (list, tuple, set)) else ([] if value is None else [value])
+
+
+def normalize_dimension_range(value):
+    """Store positive equipment limits. Zero and blank leave that bound open."""
+    if value in (None, ''):
+        return {}
+    if not isinstance(value, dict):
+        raise HTTPException(422, detail={'code': 'RESOURCE_DIMENSION_RANGE_INVALID', 'message': '设备尺寸范围必须是长、宽、高的最小值和最大值'})
+    normalized = {}
+    labels = {'length': '长', 'width': '宽', 'height': '高'}
+    for axis, label in labels.items():
+        raw_min = value.get(f'{axis}Min', value.get(f'{axis}_min'))
+        raw_max = value.get(f'{axis}Max', value.get(f'{axis}_max'))
+        try:
+            minimum = 0 if raw_min in (None, '') else float(raw_min)
+            maximum = 0 if raw_max in (None, '') else float(raw_max)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise HTTPException(422, detail={'code': 'RESOURCE_DIMENSION_RANGE_INVALID', 'message': f'{label}的尺寸边界必须是非负数字'}) from exc
+        if any(not isfinite(bound) or bound < 0 for bound in (minimum, maximum)):
+            raise HTTPException(422, detail={'code': 'RESOURCE_DIMENSION_RANGE_INVALID', 'message': f'{label}的尺寸边界必须是非负数字'})
+        if maximum and minimum > maximum:
+            raise HTTPException(422, detail={'code': 'RESOURCE_DIMENSION_RANGE_INVALID', 'message': f'{label}的最小值不能大于最大值'})
+        if minimum:
+            normalized[f'{axis}Min'] = minimum
+        if maximum:
+            normalized[f'{axis}Max'] = maximum
+    if normalized:
+        normalized['unit'] = str(value.get('unit') or 'mm')
+    return normalized
 
 
 def resolve_process_codes(db, values):
@@ -60,4 +90,7 @@ def normalize_resource_capability(db, capability):
     cap = dict(capability or {})
     values = next((cap[k] for k in ('processCodes','processCode','processes','process_code','process') if k in cap), [])
     cap['processCodes'] = resolve_process_codes(db, values)
+    raw_range = cap.get('dimensionRange', cap.get('sizeRange'))
+    cap['dimensionRange'] = normalize_dimension_range(raw_range)
+    cap.pop('sizeRange', None)
     return cap

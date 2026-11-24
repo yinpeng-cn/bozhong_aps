@@ -43,7 +43,28 @@
 @media(max-width:1180px){.quality-config-grid,.quality-view-grid{grid-template-columns:1fr}.process-batch-editor{grid-template-columns:1fr}.process-device-rule-line{grid-template-columns:1fr}}
 
 /* V1.9.179 设备使用规则按金工产品排产工艺样式统一 */
-.process-device-list{padding:10px 12px}.process-device-rule-card{min-width:0;padding:10px;border:1px solid #dfe5ed;border-radius:7px;background:#fff}.process-device-rule-title{height:30px;display:flex;align-items:center;gap:8px;border-bottom:1px solid #ebeef5;margin-bottom:8px}.process-device-rule-title b{font-size:13px;color:#303133}.process-device-badge{display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:11px;background:#eef5ff;color:#2f7bff;font-size:11px;font-weight:600}.device-source-tip{min-height:44px;padding:8px 10px;border:1px solid #dce7f8;border-radius:5px;background:#f7faff;display:flex;align-items:center;gap:10px}.device-source-tip span{color:#7a8495;font-size:11px}.device-source-tip b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#2f7bff;font-size:12px}.process-device-rule-card label{min-height:34px;display:grid;grid-template-columns:72px minmax(0,1fr);gap:7px;align-items:center;margin-top:6px}.process-device-rule-card label>span,.process-device-read-row>span{color:#606266;font-size:12px}.process-device-rule-card input,.process-device-rule-card select{min-width:0;width:100%;height:34px;border:1px solid #dcdfe6;border-radius:4px;padding:0 7px;background:#fff;outline:0;font-size:12px}.process-device-rule-card input:focus,.process-device-rule-card select:focus{border-color:#409eff;box-shadow:0 0 0 2px rgba(64,158,255,.08)}.process-device-rule-card select:disabled{background:#f5f7fa;color:#a8abb2;cursor:not-allowed}.process-device-rule-tip{font-size:10px;color:#8a91a4;line-height:1.45;margin-top:8px}.process-device-read-row{min-height:34px;display:grid;grid-template-columns:90px minmax(0,1fr);gap:8px;align-items:center;border-bottom:1px solid #f0f2f5}.process-device-read-row:last-of-type{border-bottom:0}.process-device-read-row b{font-size:12px;color:#303133;font-weight:500}.process-kv-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.process-kv:nth-last-child(-n+3){border-bottom:0}
+.process-device-list{padding:10px 12px}.process-device-rule-card{min-width:0}.process-device-rule-card label{min-height:34px;display:grid;grid-template-columns:72px minmax(0,1fr);gap:7px;align-items:center;margin-top:6px}.process-device-rule-card label>span,.process-device-read-row>span{color:#606266;font-size:12px}.process-device-rule-card input,.process-device-rule-card select{min-width:0;width:100%;height:34px;border:1px solid #dcdfe6;border-radius:4px;padding:0 7px;background:#fff;outline:0;font-size:12px}.process-device-rule-card input:focus,.process-device-rule-card select:focus{border-color:#409eff;box-shadow:0 0 0 2px rgba(64,158,255,.08)}.process-device-rule-card select:disabled{background:#f5f7fa;color:#a8abb2;cursor:not-allowed}.process-device-read-row{min-height:34px;display:grid;grid-template-columns:90px minmax(0,1fr);gap:8px;align-items:center;border-bottom:1px solid #f0f2f5}.process-device-read-row:last-of-type{border-bottom:0}.process-device-read-row b{font-size:12px;color:#303133;font-weight:500;overflow-wrap:anywhere}.process-kv-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.process-kv:nth-last-child(-n+3){border-bottom:0}
+.process-device-card{align-self:start}
+.process-device-rule-card label[hidden]{display:none}
+.device-roster{min-width:0;margin-bottom:5px;border:1px solid #dde7f3;border-radius:6px;background:#f7faff}
+.device-roster summary{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 12px;padding:9px 12px;min-height:40px;list-style:none;cursor:pointer;border-radius:5px}
+.device-roster summary::-webkit-details-marker{display:none}
+.device-roster summary:hover{background:#eef5ff}
+.device-roster summary:focus-visible,.device-roster ul:focus-visible{outline:2px solid #337ecc;outline-offset:-2px}
+.device-roster-count{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 8px;color:#41556e;font-size:12px}
+.device-roster-count>*{white-space:nowrap}
+.device-roster-count strong{font-size:14px;font-variant-numeric:tabular-nums;color:#203f60}
+.device-roster-count small{font-size:11px;color:#64778d}
+.device-roster summary::after{content:"";flex:none;width:6px;height:6px;margin-left:auto;color:#286eb7;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg)}
+.device-roster[open] summary::after{transform:translateY(1px) rotate(225deg)}
+.device-roster ul{list-style:none;margin:0;padding:0 12px;max-height:13rem;overflow-y:auto;border-top:1px solid #dde7f3;border-radius:0 0 5px 5px;background:#fff}
+.device-roster li{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid #edf1f6}
+.device-roster li:last-child{border:0}
+.device-roster li>div{min-width:0;overflow-wrap:anywhere}
+.device-roster li b,.device-roster li small{display:block;line-height:1.45}
+.device-roster li b{color:#33485f;font-size:12px;font-weight:500}
+.device-roster li small,.device-roster-status{color:#64778d;font-size:11px}
+.device-roster-status{flex:none}
 @media(max-width:1180px){.process-device-rule-card label{grid-template-columns:64px minmax(0,1fr)}.process-kv-grid{grid-template-columns:1fr}}
 
 
@@ -52,19 +73,18 @@
 .process-takt-focus-head{min-height:46px;height:auto;padding:8px 14px;border-bottom:1px solid #ebeef5;background:#fff;display:flex;align-items:center;justify-content:space-between;gap:10px}
 .process-takt-focus-head h3{margin:0;font-size:14px;color:#303133}
 .process-takt-focus-head span{font-size:12px;color:#a8abb2}
-.process-takt-focus-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0}
+.process-takt-focus-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));min-width:0}
 .process-takt-focus-item{min-height:72px;padding:11px 12px;border-right:1px solid #ebeef5;display:flex;flex-direction:column;justify-content:center;background:#fff}
-.process-takt-focus-item:last-child{border-right:0;background:#f5f9ff}
+.process-takt-focus-item:last-child{border-right:0;background:#fff}
 .process-takt-focus-item span{font-size:12px;color:#909399}
 .process-takt-focus-item b{margin-top:7px;font-size:16px;color:#303133;font-weight:600}
-.process-takt-focus-item:last-child b{color:#2f7bff}
 .process-takt-config-field{position:relative;min-height:76px;padding:9px 10px;border-right:1px solid #ebeef5;display:grid;grid-template-columns:1fr auto;grid-template-rows:auto 34px;column-gap:6px;align-items:center;background:#fff}
-.process-takt-config-field:last-child{border-right:0;background:#f5f9ff}
+.process-takt-config-field:last-child{border-right:0;background:#fff}
 .process-takt-config-field>span:first-child{grid-column:1/-1;color:#606266;font-size:12px}
 .process-takt-config-field input{min-width:0;width:100%;height:34px;border:1px solid #dcdfe6;border-radius:4px;padding:0 8px;outline:0;background:#fff;font-size:12px}
 .process-takt-config-field input:focus{border-color:#409eff;box-shadow:0 0 0 2px rgba(64,158,255,.09)}
 .process-takt-config-field i{font-style:normal;color:#909399;font-size:11px;white-space:nowrap}
-@media(max-width:1180px){.process-takt-focus-grid{grid-template-columns:1fr}.process-takt-focus-item,.process-takt-config-field{border-right:0;border-bottom:1px solid #ebeef5}.process-takt-focus-item:last-child,.process-takt-config-field:last-child{border-bottom:0}}
+
 /* V1.9.182 工序级委外规则：生产方式、外部能力、提前期与限制统一维护 */
 .process-outsource-card{grid-column:auto}.process-outsource-card>header{background:#fffaf1;border-bottom-color:#f1dfbf}.process-outsource-card>header h3{color:#79551d}.outsource-rule-card{padding:12px 14px}.outsource-rule-card.warn{background:#fffdf8}.outsource-rule-card.danger{background:#fffafa}.outsource-rule-banner{display:flex;align-items:center;gap:9px;padding:9px 10px;border:1px solid #e6edf4;border-radius:7px;background:#fff}.outsource-rule-banner b{font-size:14px;color:#2c4964}.outsource-rule-banner small{margin-left:auto;color:#7f8ea0;font-size:11px}.outsource-rule-badge{display:inline-flex;align-items:center;justify-content:center;height:22px;padding:0 8px;border-radius:11px;background:#fff0d7;color:#ad6a13;font-size:11px;font-weight:700}.outsource-rule-card.danger .outsource-rule-badge{background:#fde7e7;color:#c34e4e}.outsource-rule-card.ok .outsource-rule-badge{background:#edf7f2;color:#25805e}.outsource-rule-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:9px}.outsource-rule-grid>div{padding:9px 10px;border:1px solid #e6edf4;border-radius:6px;background:#fff}.outsource-rule-grid small,.outsource-rule-detail span{display:block;color:#8796a8;font-size:10px;margin-bottom:4px}.outsource-rule-grid b,.outsource-rule-detail b{display:block;color:#334e68;font-size:12px;line-height:1.45}.outsource-rule-detail{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:9px}.outsource-rule-detail p{margin:0;padding:8px 9px;border-radius:6px;background:#f8fafc;border:1px solid #edf1f5}.outsource-rule-editor{padding:11px 13px}.outsource-rule-callout{display:flex;align-items:flex-start;gap:8px;padding:9px 10px;border:1px solid #f0dfbf;border-radius:6px;background:#fffaf0;color:#7f6a46;font-size:11px;line-height:1.55}.outsource-rule-callout b{color:#9b6c22;white-space:nowrap}.outsource-rule-form{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:10px}.outsource-rule-form label{display:flex;flex-direction:column;gap:5px;min-width:0}.outsource-rule-form label.full{grid-column:1/-1}.outsource-rule-form label>span{color:#697d93;font-size:11px}.outsource-rule-form input,.outsource-rule-form select,.outsource-rule-form textarea{min-width:0;width:100%;height:32px;border:1px solid #d7e0ea;border-radius:5px;background:#fff;color:#334e68;padding:0 8px;font-size:11px;outline:0}.outsource-rule-form textarea{height:52px;padding:7px 8px;resize:vertical;line-height:1.45}.outsource-rule-form input:focus,.outsource-rule-form select:focus,.outsource-rule-form textarea:focus{border-color:#409eff;box-shadow:0 0 0 2px rgba(64,158,255,.08)}.outsource-rule-form .process-input-unit{height:32px}.outsource-rule-form .process-input-unit input{height:30px;border:0;box-shadow:none}.outsource-rule-form .process-input-unit span{height:30px}.outsource-rule-form .outsource-disabled{background:#f5f7fa;color:#a8b0bc;cursor:not-allowed}.outsource-approval{display:flex!important;flex-direction:row!important;align-items:center;gap:8px;padding:8px 10px;border:1px solid #e5ebf3;border-radius:6px;background:#f8fbff}.outsource-approval input{width:15px!important;height:15px!important;flex:0 0 auto}.outsource-approval span{color:#4f6881!important;font-size:11px!important}.outsource-rule-editor + .process-edit-note{margin-top:0}
 @media(max-width:1180px){.outsource-rule-grid,.outsource-rule-detail{grid-template-columns:repeat(2,minmax(0,1fr))}.outsource-rule-form{grid-template-columns:repeat(2,minmax(0,1fr))}}
@@ -82,6 +102,7 @@
 
 .process-structure-main b{display:block;font-weight:600}.process-structure-main small{display:block;margin-top:4px;color:#7d8da3;font-size:11px}
 .process-structure .process-flow-step,.process-flow .process-flow-step{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:3px 0}
+.process-structure .process-flow-step{max-width:100%;text-align:center}
 .process-structure .process-flow-name,.process-flow .process-flow-name{display:block;padding:0;background:transparent}
 .process-flow-step .process-flow-code{display:block;margin:1px 0 0;color:#7d8da3;font-size:11px;font-weight:400;line-height:1.4}
 .process-flow-arrow{display:inline-block;vertical-align:middle;font-style:normal;color:#9aacbf}
@@ -90,17 +111,48 @@
 .process-route-table{table-layout:fixed;min-width:1180px}
 .process-route-table th,.process-route-table td{padding:10px 12px}
 .process-route-table th:nth-child(2){width:17%}.process-route-table th:nth-child(3){width:15%}.process-route-table th:nth-child(4){width:30%}.process-route-table th:nth-child(5){width:15%}.process-route-table th:nth-child(6){width:9%}.process-route-table th:nth-child(7){width:8%}.process-route-table th:nth-child(8){width:210px}
-.process-route-products{white-space:normal;line-height:1.8}.process-route-products .process-source-chip{margin:2px 4px 2px 0;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+.process-route-table td{min-width:0}.process-route-name,.process-route-products,.process-order-refs{min-width:0;overflow:hidden}.process-route-name b,.process-route-name small{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;overflow-wrap:anywhere}.process-route-products{white-space:normal;line-height:1.8}.process-route-products .process-source-chip{box-sizing:border-box;margin:2px 4px 2px 0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
 .process-order-refs{white-space:normal}.process-order-refs b{display:block;color:#315f8f}.process-order-refs small{word-break:break-all}
 .process-route-actions{justify-content:flex-start;gap:10px;white-space:nowrap}.process-route-actions .op{padding:0 8px;min-width:0}
 .process-disabled-action{display:inline-flex;align-items:center;height:26px;padding:0 8px;color:#a1adbb;font-size:11px;white-space:nowrap;cursor:not-allowed}
 @media(max-width:1200px){.process-route-table{min-width:1080px}.process-route-table th:nth-child(8){width:190px}.process-route-actions{gap:5px}.process-route-actions .op{padding:0 5px}}
 
 /* 路线主档固定在工作区内，数据量再大也只在主档框内部滚动。 */
-#process .process-model-page{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden}
+#process .process-model-page{flex:1;min-height:0;overflow:hidden}
 #processRoutePanel{display:flex;flex:1;min-height:0;flex-direction:column;overflow:hidden}
 #processRoutePanel.hide{display:none}
+#processRoutePager:not([hidden]){display:flex;flex:none;justify-content:flex-end;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid #e4eaf2}
+#processRoutePager select{height:30px;border:1px solid #d7e0ea;border-radius:4px;background:white;padding:0 6px}
+#processRoutePager button:disabled{color:#9aa8b8;cursor:default}
 #processRoutePanel .tablebox{flex:1;min-height:0;overflow:auto}
 #processRoutePanel .tablebox thead th{position:sticky;top:0;z-index:2;background:#f7f9fc}
+#processRoutePanel .resizable-table td{overflow:hidden}
+#processRoutePanel .resizable-table .process-structure{max-width:none}
+#processRoutePanel .resizable-table thead th:last-child{right:0;z-index:3;box-shadow:-1px 0 #e2e8f0}
+#processRoutePanel .resizable-table tbody td:last-child:not([colspan]){position:sticky;right:0;z-index:1;background:#fff;box-shadow:-1px 0 #e2e8f0}
+#processRoutePanel .resizable-table tbody tr:hover td:last-child:not([colspan]){background:#f7faff}
+#processRouteActionsHeader .table-column-resizer{left:0;right:auto}
+#processRouteActionsHeader .table-column-resizer::after{left:0;right:auto}
+
+/* 路线详情拆成左右两个独立滚动区域：左侧只滚动工序列表，右侧只滚动配置内容。 */
+.process-model-workbench{flex:1;min-height:0;align-items:stretch;overflow:hidden}
+.process-step-pane{display:flex;flex-direction:column;min-height:0;height:100%;max-height:none;position:static}
+.process-step-list{min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:#b9c9da transparent}
+.process-model-main{min-height:0;height:100%;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:#b9c9da transparent}
+.process-model-main>*{flex-shrink:0}
+.process-flow{flex:0 0 auto;min-height:45px;box-sizing:border-box}
+/* 流程步骤本身不能参与 flex 压缩，否则路线较长时名称和编号会挤成一条细线。 */
+.process-flow>.process-flow-step,.process-flow>.process-flow-arrow{flex:0 0 auto}
+.process-flow>.process-flow-step{min-width:max-content;text-align:center}
+.process-flow>.process-flow-step .process-flow-name{white-space:nowrap}
 
 .process-route-table th:first-child{width:56px}.process-route-table .process-route-seq{text-align:center;color:#7d8da3}
+
+.process-step-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.process-step-heading h3{margin:0}
+.route-process-editor input{box-sizing:border-box;min-width:0;width:100%;max-width:240px}
+.route-process-editor td:last-child{white-space:nowrap}
+.route-process-editor button{margin-right:5px}
+.route-process-editor button:disabled{opacity:.35;cursor:default}
+#routeProcessAdd{margin-top:10px}
+.variant-order-picker{max-height:300px;overflow:auto}

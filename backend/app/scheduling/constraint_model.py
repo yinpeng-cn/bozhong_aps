@@ -6,8 +6,10 @@ semantics for primary scheduling, rolling scheduling and promise evaluation.
 """
 import json
 from datetime import datetime, timedelta, timezone
+from math import ceil, floor, isfinite
 from zoneinfo import ZoneInfo
 from sqlalchemy import text
+from app.services.product_dimensions import DIMENSION_AXES, parse_product_dimensions
 
 TRANSITION_FIELDS = ('changeoverMinutes', 'setupMinutes', 'changeMoldMinutes', 'trialMinutes', 'cleaningMinutes', 'lineClearMinutes')
 COMBINATION_TRANSITION_MODE = 'max_parallel'
@@ -38,7 +40,7 @@ def tooling_keys(operation):
     return {str(x) for x in values}
 
 
-def tooling_requirements(operation):
+def tooling_requirements(operation, process_bindings=None):
     """Return normalized AND tools and OR groups for every planning path."""
     c = as_constraints(operation.get('constraints') or operation.get('_constraints'))
     required = {str(x) for x in (c.get('toolIds') or c.get('toolCodes') or c.get('tool_ids') or [])}
@@ -52,21 +54,80 @@ def tooling_requirements(operation):
                 groups.append(values)
         else:
             required.update(values)
+    if not required and not groups and process_bindings and not c.get('explicitTooling'):
+        process = operation.get('process_code') or operation.get('c_process_code')
+        if bound_tools := process_bindings.get(str(process)):
+            groups.append(bound_tools)
     return required, groups
+
+
+# Older masters store the process list directly. Use the same fallback as the
+# tooling drawer so an old binding cannot silently turn into a tool-free step.
+TOOL_BINDINGS_SQL = """select b.c_process_code,b.c_tool_id
+    from t_mst_tooling_process_binding b join t_mst_tooling_resource r using (c_tool_id)
+    where b.c_status='active' and r.b_enabled
+    union all
+    select process.code,r.c_tool_id from t_mst_tooling_resource r
+    cross join lateral jsonb_array_elements_text(case when jsonb_typeof(r.j_processes)='array'
+        then r.j_processes else '[]'::jsonb end) process(code)
+    where r.b_enabled and process.code not in ('','未绑定标准工序')
+      and not exists(select 1 from t_mst_tooling_process_binding b where b.c_tool_id=r.c_tool_id and b.c_status='active')"""
+
+
+def load_tool_process_bindings(db):
+    rows = db.execute(text(TOOL_BINDINGS_SQL)).mappings()
+    bindings = {}
+    for row in rows:
+        bindings.setdefault(str(row['c_process_code']), set()).add(str(row['c_tool_id']))
+    return bindings
+
+
+def resource_dimension_matches(resource, operation):
+    """Return whether an order's L/W/H fits the resource's configured range."""
+    capability = as_constraints(resource.get('j_capability_data'))
+    dimension_range = capability.get('dimensionRange', capability.get('sizeRange'))
+    if not isinstance(dimension_range, dict) or not dimension_range:
+        return True
+    dimensions = parse_product_dimensions(
+        operation.get('specification')
+        or operation.get('product_specification')
+        or as_constraints(operation.get('constraints') or operation.get('_constraints')).get('specification'),
+        allow_labels=True,
+    )
+    if dimensions is None:
+        return True
+    for axis, actual in zip(DIMENSION_AXES, dimensions):
+        if actual == 0:
+            continue
+        try:
+            raw_min = dimension_range.get(f'{axis}Min', dimension_range.get(f'{axis}_min'))
+            raw_max = dimension_range.get(f'{axis}Max', dimension_range.get(f'{axis}_max'))
+            minimum = 0 if raw_min in (None, '') else float(raw_min)
+            maximum = 0 if raw_max in (None, '') else float(raw_max)
+        except (OverflowError, TypeError, ValueError):
+            return False
+        if any(not isfinite(bound) or bound < 0 for bound in (minimum, maximum)):
+            return False
+        if (minimum and actual < minimum) or (maximum and actual > maximum):
+            return False
+    return True
+
+
+AVAILABLE_TOOL_SQL = """r.b_enabled=true and (r.j_extra_data->>'participatesInAps') is distinct from 'false'
+    and r.c_tool_status in ('available','ready','可用','正常','就绪','紧张')
+    and i.c_tool_status in ('available','ready','可用','正常','就绪')"""
 
 
 def load_tool_instances(db, tooling_rows=None, started=None):
     """读取现场工装实例；不再根据主档数量伪造 ``tool#0`` 实例。"""
-    rows = db.execute(text("""select c_tool_instance_id,c_tool_id,c_instance_code,c_tool_status,
-        c_workshop_code,c_resource_code,j_product_ids,j_process_codes,c_specification,d_calibration_due_time
-        from t_mst_tooling_instance
-        where c_tool_id in (select c_tool_id from t_mst_tooling_resource where b_enabled=true and c_tool_status in ('available','ready','可用','正常','就绪','紧张'))
-          and c_tool_status in ('available','ready','可用','就绪')
-          and (d_calibration_due_time is null or d_calibration_due_time > coalesce(:started, now()))"""),
+    rows = db.execute(text(f"""select i.c_tool_instance_id,i.c_tool_id,i.c_instance_code,r.c_tool_code
+        from t_mst_tooling_instance i join t_mst_tooling_resource r on r.c_tool_id=i.c_tool_id
+        where {AVAILABLE_TOOL_SQL}
+          and (i.d_calibration_due_time is null or i.d_calibration_due_time > coalesce(:started, now()))"""),
         {'started': started}).mappings().all()
     result = {}
     for row in rows:
-        keys = {str(row['c_tool_instance_id']), str(row['c_instance_code']), str(row['c_tool_id'])}
+        keys = {str(row[key]) for key in ('c_tool_instance_id','c_instance_code','c_tool_id','c_tool_code') if row.get(key)}
         for key in keys:
             result.setdefault(key, []).append(str(row['c_tool_instance_id']))
     return result
@@ -82,7 +143,8 @@ def eligible_tool_instances(db, tool_instances, operation):
         coalesce((select jsonb_agg(b.c_process_code) from t_mst_tooling_process_binding b
           where b.c_tool_id=r.c_tool_id and b.c_status='active'),'[]'::jsonb) as bound_processes
         from t_mst_tooling_instance i join t_mst_tooling_resource r on r.c_tool_id=i.c_tool_id
-        where i.c_tool_instance_id=any(:ids) and r.b_enabled=true"""), {'ids': ids}).mappings().all()
+        where i.c_tool_instance_id=any(:ids) and r.b_enabled=true
+          and (r.j_extra_data->>'participatesInAps') is distinct from 'false'"""), {'ids': ids}).mappings().all()
     constraints = as_constraints(operation.get('constraints') or operation.get('_constraints'))
     product = operation.get('product_id') or operation.get('c_product_id')
     process = operation.get('process_code') or operation.get('c_process_code')
@@ -99,9 +161,9 @@ def eligible_tool_instances(db, tool_instances, operation):
         if isinstance(processes, str):
             try: processes = json.loads(processes)
             except (TypeError, ValueError): processes = [processes]
-        if products and product is not None and str(product) not in {str(x) for x in products}:
+        if products and str(product) not in {str(x) for x in products}:
             continue
-        if processes and process is not None and str(process) not in {str(x) for x in processes}:
+        if processes and str(process) not in {str(x) for x in processes}:
             continue
         if workshop:
             # NULL is unconfigured; cross-workshop use requires an explicit shared
@@ -126,6 +188,21 @@ def eligible_tool_instances(db, tool_instances, operation):
     return {key: [instance for instance in values if instance in allowed] for key, values in tool_instances.items()}
 
 
+def possible_bound_tool_instances(db, tool_instances, process_bindings, operation, resource=None):
+    """Protect possible occupancy of an older formal task lacking instance facts."""
+    if as_constraints(operation.get('constraints') or operation.get('_constraints')).get('explicitTooling'):
+        return set()
+    process = operation.get('process_code') or operation.get('c_process_code')
+    candidates = {tool: tool_instances[tool] for tool in process_bindings.get(str(process), ())
+                  if tool in tool_instances}
+    if candidates and resource and resource.get('c_workshop_code'):
+        candidates = eligible_tool_instances(db, candidates, {
+            **operation, 'workshop_code': resource['c_workshop_code'], 'resource_code': resource.get('c_resource_code'),
+            'resource_id': resource.get('c_resource_id'),
+        })
+    return {instance for instances in candidates.values() for instance in instances}
+
+
 def resource_capability_matches(resource, operation, product_id=None):
     """Common resource/product/process/material capability filtering."""
     capability = as_constraints(resource.get('j_capability_data'))
@@ -146,10 +223,16 @@ def resource_capability_matches(resource, operation, product_id=None):
         and process_matches
         and match(('productIds', 'products', 'productId'), product_id or operation.get('product_id'))
         and match(('materials', 'materialCodes', 'materialCode'), constraints.get('materialCode'))
+        and resource_dimension_matches(resource, operation)
     )
 
 
-def calendar_block_intervals(calendar, base_minute, day_end_minute):
+def _clock_minute(value):
+    hour, minute = map(int, value.split(':')[:2])
+    return hour * 60 + minute
+
+
+def calendar_block_intervals(calendar, base_minute, day_end_minute, overtime_windows=()):
     """Return non-working intervals for one local calendar day.
 
     Missing calendars are deliberately a full-day block.  All three planning
@@ -158,27 +241,39 @@ def calendar_block_intervals(calendar, base_minute, day_end_minute):
     start=max(0, int(base_minute)); end=max(start, int(day_end_minute))
     if not calendar or not calendar.get('b_working_day'):
         return [(start, end)] if end > start else []
-    periods=calendar.get('j_work_periods') or []
-    if not periods:
-        return [(start, end)] if end > start else []
     working=[]
-    for period in periods:
-        sh, sm = map(int, str(period.get('start','00:00')).split(':')[:2])
-        eh, em = map(int, str(period.get('end','23:59')).split(':')[:2])
-        ws=base_minute + sh*60 + sm; we=base_minute + eh*60 + em
+    for period in calendar.get('j_work_periods') or []:
+        ws = base_minute + _clock_minute(period.get('start', '00:00'))
+        we = base_minute + _clock_minute(period.get('end', '23:59'))
         if we <= ws: we += 1440
         working.append((ws, we))
     # Staff breaks and split shifts do not power down production equipment.
-    # Machine downtime is modelled separately by shutdown/maintenance/MES
-    # fault intervals, never by a crew's lunch or breakMinutes field.
-    working=[(min(ws for ws, _ in working), max(we for _, we in working))]
-    blocked=[]; cursor=start
-    for ws,we in sorted(working):
-        ws=max(start,ws); we=min(end,we)
-        if ws>cursor: blocked.append((cursor,ws))
-        cursor=max(cursor,we)
-    if cursor<end: blocked.append((cursor,end))
-    return [(max(start,a), min(end,b)) for a,b in blocked if b>a]
+    # Keep the standard periods as one continuous base window, but preserve
+    # gaps between explicitly configured device overtime windows. Otherwise a
+    # device with 20:00-22:00 overtime would incorrectly gain 18:00-20:00.
+    if working:
+        working = [(min(ws for ws, _ in working), max(we for _, we in working))]
+    working.extend((base_minute + ws, base_minute + we) for ws, we in overtime_windows)
+    blocked = []
+    cursor = start
+    for ws, we in merge_intervals((max(start, ws), min(end, we)) for ws, we in working):
+        if ws > cursor:
+            blocked.append((cursor, ws))
+        cursor = we
+    if cursor < end:
+        blocked.append((cursor, end))
+    return blocked
+
+
+def merge_intervals(blocks):
+    """Merge overlapping fixed intervals before binding them to NoOverlap."""
+    merged=[]
+    for begin,end in sorted((a,b) for a,b in blocks if b>a):
+        if merged and begin<=merged[-1][1]:
+            merged[-1]=(merged[-1][0],max(merged[-1][1],end))
+        else:
+            merged.append((begin,end))
+    return merged
 
 
 def mes_fault_intervals(db, resource_id, started, horizon):
@@ -223,32 +318,34 @@ def resource_unavailable_intervals(db, resource_id, started, horizon):
     return sorted(blocks)
 
 def tooling_unavailable_intervals(db, tool_instance_id, started, horizon):
-    """读取 APS 工装临时不可用时段并转换为求解器相对分钟。
-
-    工装页面保存的时段属于工装主档，实际占用由真实工装实例承担；
-    因此同一主档下的每个实例都必须在 CP-SAT 中避开这些区间。
-    无法解析的时段直接忽略并由数据校验/接口层报告，不得伪造可用时间。
-    """
+    """Read master/instance closures and calibration expiry as real occupancy."""
     if db is None or not tool_instance_id or started is None:
         return []
-    row = db.execute(text("""select r.j_extra_data
+    row = db.execute(text("""select r.j_extra_data,i.d_calibration_due_time,
+          coalesce((select jsonb_agg(jsonb_build_object('start',u.d_start_time,'end',u.d_end_time))
+            from t_mst_tooling_unavailability u
+            where u.c_tool_id=i.c_tool_id and u.c_status='active'
+              and (u.c_tool_instance_id is null or u.c_tool_instance_id=i.c_tool_instance_id)
+              and u.d_end_time>:started and u.d_start_time<:until),'[]'::jsonb) as periods
         from t_mst_tooling_instance i
         join t_mst_tooling_resource r on r.c_tool_id=i.c_tool_id
-        where i.c_tool_instance_id=:instance limit 1"""), {'instance': str(tool_instance_id)}).mappings().first()
+        where i.c_tool_instance_id=:instance"""), {'instance': str(tool_instance_id), 'started': started,
+                                                   'until': started + timedelta(minutes=horizon)}).mappings().first()
     if not row:
         return []
-    extra = row.get('j_extra_data') or {}
-    if isinstance(extra, str):
-        try:
-            extra = json.loads(extra)
-        except (TypeError, ValueError):
-            extra = {}
-    periods = extra.get('unavailablePeriods') if isinstance(extra, dict) else []
-    if not isinstance(periods, list):
-        return []
+    periods = list(row.get('periods') or [])
+    extra = as_constraints(row.get('j_extra_data'))
+    legacy = extra.get('unavailablePeriods') if isinstance(extra, dict) else None
+    if isinstance(legacy, list):
+        periods.extend(period for period in legacy if isinstance(period, dict) and not period.get('id')
+                       and period.get('instanceId') in (None, '', tool_instance_id))
     blocks = []
     tz = started.tzinfo or ZoneInfo('Asia/Shanghai')
+    started = started.replace(tzinfo=tz)
     until = started + timedelta(minutes=horizon)
+    calibration_due = row.get('d_calibration_due_time')
+    if calibration_due:
+        periods.append({'start': calibration_due, 'end': until})
     for period in periods:
         if not isinstance(period, dict):
             continue
@@ -263,13 +360,13 @@ def tooling_unavailable_intervals(db, tool_instance_id, started, horizon):
             begin, finish = begin.astimezone(tz), finish.astimezone(tz)
             if finish <= begin or finish <= started or begin >= until:
                 continue
-            bs = max(0, int((begin - started).total_seconds() / 60))
-            be = min(horizon, int((finish - started).total_seconds() / 60))
+            bs = max(0, floor((begin - started).total_seconds() / 60))
+            be = min(horizon, ceil((finish - started).total_seconds() / 60))
             if be > bs:
                 blocks.append((bs, be))
         except (TypeError, ValueError, OverflowError):
             continue
-    return sorted(blocks)
+    return merge_intervals(blocks)
 
 def transition_minutes(previous, current, force=False):
     """Return sequence-dependent setup when product, process or tooling changes.
@@ -365,26 +462,76 @@ def debug_time_minutes(db, previous, current, resource_code=None):
     return max(0, int(float(row['n_debug_minutes']))), row.get('c_debug_time_id')
 
 
-def resolve_transition_minutes(db, previous, current, resource_code=None, force=False):
+def default_tool_changeover_minutes(db, tool_keys, cache):
+    missing = sorted(tool_keys - cache.keys())
+    if missing:
+        rows = db.execute(text("""select i.c_tool_instance_id,i.c_instance_code,r.c_tool_id,r.c_tool_code,r.n_changeover_minutes
+            from t_mst_tooling_resource r
+            left join t_mst_tooling_instance i on i.c_tool_id=r.c_tool_id
+            where i.c_tool_instance_id=any(:keys) or i.c_instance_code=any(:keys)
+               or r.c_tool_id=any(:keys) or r.c_tool_code=any(:keys)"""), {'keys': missing}).mappings()
+        lookup = dict.fromkeys(missing, 0)
+        for row in rows:
+            minutes = float(row['n_changeover_minutes'] or 0)
+            if not isfinite(minutes) or minutes <= 0:
+                continue
+            for field in ('c_tool_instance_id','c_instance_code','c_tool_id','c_tool_code'):
+                key = row[field]
+                if key in lookup:
+                    lookup[key] = max(lookup[key], ceil(minutes))
+        cache.update(lookup)
+    return max((cache[key] for key in tool_keys), default=0)
+
+
+def resolve_transition_minutes(db, previous, current, resource_code=None, force=False, *, tool_changeovers=None):
     """统一解析设备级切换矩阵，并在矩阵缺失时使用工艺默认规则。
 
     所有排程入口都必须通过该函数，确保矩阵优先级、组合工装语义和
     默认转换规则保持一致；调用方只负责把结果绑定到具体设备选择变量。
     """
+    # Process preparation and tooling setup start together and share one reservation.
+    cc = as_constraints(current.get('constraints') or current.get('_constraints'))
+    pc = as_constraints(previous.get('constraints') or previous.get('_constraints'))
+    device_setups = current.get('resource_setup_minutes') or current.get('resourceSetupMinutes') or {}
+    try:
+        device_prep = max(0, ceil(float(device_setups.get(str(resource_code)) or 0)))
+    except (ValueError, TypeError, OverflowError):
+        device_prep = 0
+    reprepare = bool(current.get('reprepare_tooling') and tooling_keys(current))
+    prep = ceil(float(cc.get('processPrepMinutes', device_prep) or 0))
+    use_device_prep = reprepare and 'processPrepMinutes' not in cc and device_prep > 0
+    if 'processPrepMinutes' in cc or use_device_prep:
+        current = {**current, 'constraints': {**cc, 'setupMinutes': 0}}
+    if 'processPrepMinutes' in pc or 'processPrepMinutes' in cc or use_device_prep:
+        previous = {**previous, 'constraints': {**pc, 'setupMinutes': 0}}
+    gap, source = _changeover_minutes(db, previous, current, resource_code, force, tool_changeovers)
+    return max(prep, gap), source
+
+
+def _changeover_minutes(db, previous, current, resource_code, force, tool_changeovers):
     # A generic matrix/default must not charge unchanged product, process and
     # selected tooling again merely because this is another production order.
     same_product = previous.get('product_id', previous.get('c_product_id')) == current.get('product_id', current.get('c_product_id'))
     def process_key(row):
         return row.get('process_code') or row.get('c_process_code') or row.get('process_name') or row.get('c_process_name')
-    if not force and same_product and process_key(previous) == process_key(current) and tooling_keys(previous) == tooling_keys(current):
+    before_tools, after_tools = tooling_keys(previous), tooling_keys(current)
+    reprepare = bool(current.get('reprepare_tooling') and after_tools)
+    if not force and not reprepare and same_product and process_key(previous) == process_key(current) and before_tools == after_tools:
         return 0, None
+    installed_tools = after_tools if reprepare else after_tools - before_tools
     debug, debug_id = debug_time_minutes(db, previous, current, resource_code)
-    if debug is not None:
+    if debug is not None and not installed_tools:
         return debug, debug_id
     matrix, matrix_id = matrix_transition_minutes(db, previous, current, resource_code)
     if matrix is not None:
-        return matrix, matrix_id
-    return transition_minutes(previous, current, force=force), None
+        preparation, source = (debug, debug_id) if debug is not None and debug >= matrix else (matrix, matrix_id)
+        if not reprepare:
+            return preparation, source
+    else:
+        preparation = debug if debug is not None else transition_minutes(previous, current, force=force)
+        source = debug_id
+    tool_default = default_tool_changeover_minutes(db, installed_tools, {} if tool_changeovers is None else tool_changeovers)
+    return (preparation, source) if preparation >= tool_default else (tool_default, None)
 
 def validate_operation_duration(duration):
     if duration is None or float(duration) <= 0:
@@ -404,7 +551,9 @@ class ConstraintService:
         self.started = started
         self.horizon = int(horizon)
         self._calendar_cache = {}
+        self._workshop_calendar_rows = {}
         self._shift_templates = None
+        self._tool_changeovers = {}
 
     def resources(self, require_workshop=True):
         where = "and c_workshop_code is not null" if require_workshop else ""
@@ -422,10 +571,17 @@ class ConstraintService:
             constraints.get('resourceIds') or constraints.get('resource_ids') or
             constraints.get('resourceCodes') or constraints.get('resourceCandidates') or
             operation.get('resource_candidates') or operation.get('resourceCandidates') or [])}
+        excluded = set(constraints.get('excludedResources') or ())
+        takt_resources = set(constraints.get('taktResources') or ())
+        if constraints.get('resourceListRequired') and not explicit:
+            return []
         outsource_required = bool(constraints.get('outsourceRequired'))
         result = []
         for resource in resources if resources is not None else self.resources():
             if resource.get('b_enabled') is False or resource.get('c_resource_status', 'available') != 'available':
+                continue
+            keys = (resource.get('c_resource_id'), resource.get('c_resource_code'))
+            if excluded.intersection(keys) or (takt_resources and not takt_resources.intersection(keys)):
                 continue
             if explicit and str(resource.get('c_resource_id')) not in explicit and str(resource.get('c_resource_code')) not in explicit:
                 continue
@@ -439,7 +595,11 @@ class ConstraintService:
     def calendar_blocks(self, resource):
         """返回整个排程视窗的日历禁用区间，缺失日历按全天不可用。"""
         tz_name = resource.get('c_timezone') or 'Asia/Shanghai'
-        cache_key = (resource.get('c_workshop_code'), tz_name)
+        # Device-specific overtime changes the working windows per resource;
+        # cache by resource as well as workshop so one device's extra hours do
+        # not leak into another device on the same shop floor.
+        cache_key = (resource.get('c_resource_id') or resource.get('c_resource_code'),
+                     resource.get('c_workshop_code'), tz_name, self.horizon)
         if cache_key in self._calendar_cache:
             return list(self._calendar_cache[cache_key])
         try:
@@ -449,45 +609,95 @@ class ConstraintService:
         local_now = self.started.astimezone(local_tz)
         day_cursor = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc) if self.started.tzinfo else local_now.replace(hour=0, minute=0, second=0, microsecond=0)
         blocks = []
-        for day_offset in range((self.horizon // 1440) + 2):
-            day = local_now.date() + timedelta(days=day_offset)
+        if self._shift_templates is None:
+            self._shift_templates = [dict(row) for row in self.db.execute(text(
+                "select c_shift_id,c_scope,j_shifts,j_device_overtime,d_effective_date "
+                "from t_res_shift_template where b_active=true"
+            )).mappings().all()]
+        shop = str(resource.get('c_workshop_code') or '')
+        resource_keys = {
+            str(value) for value in (
+                resource.get('c_resource_id'), resource.get('c_resource_code')
+            ) if value not in (None, '')
+        }
+        templates = sorted(
+            (row for row in self._shift_templates if row.get('j_shifts')),
+            key=lambda row: (
+                str(row.get('d_effective_date') or ''),
+                str(row.get('c_shift_id') or ''),
+            ),
+            reverse=True,
+        )
+
+        first_day = local_now.date() - timedelta(days=1)
+        last_day = local_now.date() + timedelta(days=self.horizon // 1440 + 1)
+        range_key = (shop, first_day, last_day)
+        if range_key not in self._workshop_calendar_rows:
+            self._workshop_calendar_rows[range_key] = self.db.execute(text("""
+                select d_calendar_date,j_work_periods,b_working_day from t_res_calendar_work_calendar
+                where c_workshop_code=:shop and b_working_day=true
+                and d_calendar_date between :first_day and :last_day order by d_calendar_date
+            """), {'shop': shop, 'first_day': first_day, 'last_day': last_day}).mappings().all()
+        previous_overtime = []
+        next_overtime_day = None
+        covered = 0
+        # Days without a working calendar are fully closed. Represent gaps in a
+        # single interval, even when an external lead time spans several years.
+        for calendar in self._workshop_calendar_rows[range_key]:
+            day = calendar['d_calendar_date']
+            day_offset = (day - local_now.date()).days
             base = int(((day_cursor + timedelta(days=day_offset)) - self.started).total_seconds() / 60)
             day_end = min(self.horizon, base + 1440)
-            if day_end <= 0 or base >= self.horizon:
-                continue
-            calendar = self.db.execute(text("""select j_work_periods,b_working_day
-                from t_res_calendar_work_calendar
-                where c_workshop_code=:shop and d_calendar_date=:date limit 1"""),
-                {'shop': resource.get('c_workshop_code'), 'date': day}).mappings().first()
-            if calendar:
-                periods = calendar.get('j_work_periods') or []
-                placeholder = (len(periods) == 1 and periods[0].get('start') == '00:00'
-                               and periods[0].get('end') == '23:59')
-                if calendar.get('b_working_day') and placeholder:
-                    if self._shift_templates is None:
-                        self._shift_templates = [dict(row) for row in self.db.execute(text(
-                            "select c_shift_id,c_scope,j_shifts,d_effective_date from t_res_shift_template where b_active=true"
-                        )).mappings().all()]
-                    shop = resource.get('c_workshop_code')
-                    templates = [row for row in self._shift_templates
-                                 if row['c_scope'] in (shop, '全厂') and row.get('j_shifts')
-                                 and (not row.get('d_effective_date') or row['d_effective_date'] <= day)]
-                    templates.sort(key=lambda row: (row['c_scope'] == shop,
-                                   str(row.get('d_effective_date') or ''), str(row['c_shift_id'])), reverse=True)
-                    # Match the frontend's template-backed placeholder; do not
-                    # silently turn an unknown shift into 24-hour capacity.
-                    calendar = {**dict(calendar), 'j_work_periods': templates[0]['j_shifts'] if templates else []}
-            blocks.extend(calendar_block_intervals(calendar, base, day_end))
+            if base >= self.horizon:
+                break
+            if base > covered:
+                blocks.append((covered, base))
+            if day != next_overtime_day:
+                previous_overtime = []
+            overtime = []
+            effective = {}
+            for template in templates:
+                effective_date = template.get('d_effective_date')
+                if effective_date is None or effective_date <= day:
+                    effective.setdefault(template.get('c_scope'), template)
+            periods = calendar.get('j_work_periods') or []
+            placeholder = (len(periods) == 1 and periods[0].get('start') == '00:00'
+                           and periods[0].get('end') == '23:59')
+            if placeholder:
+                standard = effective.get(shop) or effective.get('全厂')
+                calendar = {**calendar, 'j_work_periods': standard['j_shifts'] if standard else []}
+            # Each overtime row has its own workshop. The template scope selects
+            # standard shifts, and may differ from the row's workshop.
+            for template in effective.values():
+                for row in (template.get('j_device_overtime') or []):
+                    if not isinstance(row, dict):
+                        continue
+                    if str(row.get('workshop') or row.get('workshopCode') or '') != shop:
+                        continue
+                    ids = row.get('resourceIds') or row.get('resources') or row.get('deviceIds') or []
+                    if isinstance(ids, str):
+                        ids = [ids]
+                    if not resource_keys.intersection({str(value) for value in ids}):
+                        continue
+                    try:
+                        start = _clock_minute(row.get('start') or '')
+                        end = _clock_minute(row.get('end') or '')
+                    except (AttributeError, ValueError):
+                        continue
+                    if end != start:
+                        overtime.append((start, end + 1440 if end < start else end))
+            if day_end > 0:
+                blocks.extend(calendar_block_intervals(calendar, base, day_end, previous_overtime + overtime))
+            previous_overtime = [(0, end - 1440) for _, end in overtime if end > 1440]
+            next_overtime_day = day + timedelta(days=1)
+            covered = max(covered, day_end)
+        if covered < self.horizon:
+            blocks.append((covered, self.horizon))
         # Duplicate calendar rows and cross-day clipping can produce adjacent
         # or overlapping blocked intervals.  A CP-SAT NoOverlap collection
         # cannot contain two overlapping fixed intervals, so normalize them
         # before binding the resource calendar.
-        merged = []
-        for begin, finish in sorted((int(a), int(b)) for a, b in blocks if b > a):
-            if merged and begin <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], finish))
-            else:
-                merged.append((begin, finish))
+        merged = merge_intervals(blocks)
         self._calendar_cache[cache_key] = tuple(merged)
         return merged
 
@@ -498,7 +708,8 @@ class ConstraintService:
         return tooling_unavailable_intervals(self.db, tool_instance_id, self.started, self.horizon)
 
     def transition(self, previous, current, resource_code=None, force=False):
-        return resolve_transition_minutes(self.db, previous, current, resource_code, force=force)
+        return resolve_transition_minutes(self.db, previous, current, resource_code, force=force,
+                                          tool_changeovers=self._tool_changeovers)
 
     @staticmethod
     def bind_no_overlap(model, interval_groups):

@@ -48,6 +48,7 @@ document.addEventListener('keydown', function(e){
     let activeDeviceFilterPop = null;
     let currentDrawerMode = null;
     let currentEditCodes = [];
+    let currentProcessBindingEdit = null;
     let processCatalog = [];
     let processCodeByName = new Map();
     let allProcessOptions = [...new Set(bzCapability.flatMap(d => String(d.process || '').split(/\s*[\/、,，]+\s*/).filter(Boolean)))];
@@ -58,7 +59,7 @@ document.addEventListener('keydown', function(e){
     ];
     const $ = (selector) => document.querySelector(selector);
     const $$ = (selector) => Array.from(document.querySelectorAll(selector));
-    const backendActive = () => !!(window.BZApi && window.localStorage?.getItem('bz.accessToken'));
+    const backendActive = () => !!(window.BZApi && (window.localStorage?.getItem('bz.accessToken') || window.sessionStorage?.getItem('bz.accessToken')));
     const apiStatus = status => status === '关机' ? 'offline' : status === '维修' ? 'maintenance' : 'available';
     const resourcePayload = item => ({
       resourceId: item.code,
@@ -70,9 +71,19 @@ document.addEventListener('keydown', function(e){
         process: item.processes || [],
         processCodes: (item.processes || []).map(name=>processCodeByName.get(name)||name),
         processPriorities: item.processPriorities || {},
+        processBindings: (item.processBindings || []).map(binding=>({
+          bindingId: binding.bindingId,
+          processId: binding.processId,
+          processCode: binding.processCode || processCodeByName.get(binding.processName) || binding.processName,
+          standardTakt: binding.standardTakt,
+          taktUnit: binding.taktUnit || 'piece/hour',
+          prepMinutes: binding.prepMinutes ?? 0,
+          bindingData: binding.bindingData || binding.j_binding_data || {}
+        })),
         range: item.range || '',
         capacity: item.capacity || '',
         changeover: item.changeover || 0,
+        dimensionRange: item.dimensionRange || {},
         workArea: item.workArea || '',
         concurrentAllowed: item.concurrentAllowed !== false,
         compatibleDevices: item.compatibleDevices || []
@@ -101,10 +112,13 @@ document.addEventListener('keydown', function(e){
           const knownByCode=new Map(processCatalog.map(p=>[String(p.c_process_code||''),String(p.c_process_name||p.c_process_code||'')]));
           const knownNames=new Set(processCatalog.map(p=>String(p.c_process_name||'')).filter(Boolean));
           const rawCapabilityProcesses=Array.isArray(cap.processCodes)?cap.processCodes:(Array.isArray(cap.process)?cap.process:String(cap.process||'').split(/\s*[\/、,，]+\s*/).filter(Boolean));
-          const capabilityProcesses=rawCapabilityProcesses.map(value=>knownByCode.get(String(value))||String(value)).filter(value=>knownNames.has(value));
-          const processes=bindings.length?bindings.map(x=>x.processName||x.processCode):capabilityProcesses;
+          const resolvedCapabilityProcesses=rawCapabilityProcesses.map(value=>knownByCode.get(String(value))||String(value)).filter(Boolean);
+          // 已保存的本地能力即使暂时还没有出现在同步工序目录中，也必须
+          // 原样展示，不能因为目录校验把它静默过滤成“无能力”。
+          const capabilityProcesses=resolvedCapabilityProcesses.filter(value=>knownNames.has(value));
+          const processes=bindings.length?bindings.map(x=>x.processName||x.processCode):(capabilityProcesses.length?capabilityProcesses:resolvedCapabilityProcesses);
           const processPriorities={...(cap.processPriorities||{})};bindings.forEach(x=>{processPriorities[x.processName||x.processCode]=Number(x.priority)||0});
-          return {code:row.c_resource_code||row.c_resource_id,name:row.c_resource_name,status:row.c_resource_status==='offline'?'关机':row.c_resource_status==='maintenance'?'维修':'开机',line:row.c_workshop_code||'',processes,processPriorities,processBindings:bindings,workshopBindingStatus:row.workshopBindingStatus,workArea:cap.workArea||'',concurrentAllowed:cap.concurrentAllowed!==false,compatibleDevices:cap.compatibleDevices||[],shop:row.c_workshop_code||'',range:cap.range||'',capacity:cap.capacity||'',changeover:cap.changeover||0,load:cap.load||0,sourceSystem:cap.simulated?'APS模拟资源':(row.sourceSystem||'APS本地配置'),sourceUpdateTime:row.sourceUpdateTime||row.d_source_update_time||null};
+          return {code:row.c_resource_code||row.c_resource_id,name:row.c_resource_name,status:row.c_resource_status==='offline'?'关机':row.c_resource_status==='maintenance'?'维修':'开机',line:row.c_workshop_code||'',processes,processPriorities,processBindings:bindings.map(binding=>({...binding,bindingData:binding.bindingData||binding.j_binding_data||{}})),workshopBindingStatus:row.workshopBindingStatus,workArea:cap.workArea||'',concurrentAllowed:cap.concurrentAllowed!==false,compatibleDevices:cap.compatibleDevices||[],shop:row.c_workshop_code||'',range:cap.range||'',capacity:cap.capacity||'',changeover:cap.changeover||0,dimensionRange:cap.dimensionRange||cap.sizeRange||{},load:cap.load||0,sourceSystem:cap.simulated?'APS模拟资源':(row.sourceSystem||'APS本地配置'),sourceUpdateTime:row.sourceUpdateTime||row.d_source_update_time||null};
         });
         if(rows.length){
           devices.splice(0,devices.length,...rows);
@@ -125,6 +139,65 @@ document.addEventListener('keydown', function(e){
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+    }
+
+    const dimensionAxes = [['length', '长', 'L'], ['width', '宽', 'W'], ['height', '高', 'H']];
+    const dimensionInputId = (axis, bound) => `dimension${axis[0].toUpperCase()}${axis.slice(1)}${bound}`;
+
+    function dimensionBound(range, axis, bound) {
+      return Number(range[`${axis}${bound}`] ?? range[`${axis}_${bound.toLowerCase()}`] ?? 0);
+    }
+
+    function dimensionRangeEditorHtml(item = {}) {
+      const range = item.dimensionRange || item.sizeRange || {};
+      const inputRow = (bound, label) => `
+        <span class="dimension-range-row-label">${label}</span>
+        ${dimensionAxes.map(([axis, name]) => `<input class="drawer-input" id="${dimensionInputId(axis, bound)}"
+          type="number" min="0" step="0.01" aria-label="${name}${label}（mm）" value="${dimensionBound(range, axis, bound)}" placeholder="0">`).join('')}`;
+      return `<div class="drawer-field full dimension-range-field">
+        <div class="dimension-range-heading"><div><div class="drawer-label">可生产尺寸范围</div>
+          <div class="dimension-range-subtitle">边界填 0 或留空，表示该边界不限。</div></div><span class="dimension-range-unit">mm</span></div>
+        <div class="dimension-range-grid"><span class="dimension-range-caption"></span>
+          ${dimensionAxes.map(([, name, symbol]) => `<span class="dimension-range-axis">${name}<small>${symbol}</small></span>`).join('')}
+          ${inputRow('Min', '最小值')}
+          ${inputRow('Max', '最大值')}
+        </div>
+        <div class="drawer-field-tip">排程逐项比较长、宽、高。订单某项尺寸为 0 或缺失时，跳过该项。</div>
+      </div>`;
+    }
+
+    function readDimensionRange() {
+      const range = {};
+      for (const [axis, label] of dimensionAxes) {
+        const minInput = $(`#${dimensionInputId(axis, 'Min')}`);
+        const maxInput = $(`#${dimensionInputId(axis, 'Max')}`);
+        const minimum = Number(minInput.value), maximum = Number(maxInput.value);
+        if (minInput.validity.badInput || maxInput.validity.badInput ||
+            [minimum, maximum].some(bound => !Number.isFinite(bound) || bound < 0)) {
+          return {valid: false, message: `${label}的尺寸边界必须是非负数字`};
+        }
+        if (maximum > 0 && minimum > maximum) {
+          return {valid: false, message: `${label}的最小值不能大于最大值`};
+        }
+        if (minimum > 0) range[`${axis}Min`] = minimum;
+        if (maximum > 0) range[`${axis}Max`] = maximum;
+      }
+      if (Object.keys(range).length) range.unit = 'mm';
+      return {valid: true, value: range};
+    }
+
+    function dimensionRangeSummaryHtml(range = {}) {
+      const parts = [];
+      for (const [axis, label] of dimensionAxes) {
+        const minimum = dimensionBound(range, axis, 'Min');
+        const maximum = dimensionBound(range, axis, 'Max');
+        if (minimum > 0 && maximum > 0) parts.push(`${label} ${minimum}–${maximum}`);
+        else if (minimum > 0) parts.push(`${label} ≥${minimum}`);
+        else if (maximum > 0) parts.push(`${label} ≤${maximum}`);
+      }
+      return parts.length
+        ? `<div class="device-size-summary" title="${parts.join('，')} mm">${parts.map(part => `<span>${part}</span>`).join('')}</div>`
+        : '<span class="device-size-unrestricted">不限尺寸</span>';
     }
 
     function statusClass(status) {
@@ -863,7 +936,7 @@ document.addEventListener('keydown', function(e){
       const pageRows = filtered.slice(start, start + pageSize);
       const tbody = $('#deviceTbody');
       if (!pageRows.length) {
-        tbody.innerHTML = '<tr class="empty-row"><td colspan="7">暂无设备，可点击“新增”手动录入</td></tr>';
+        tbody.innerHTML = '<tr class="empty-row"><td colspan="8">暂无设备，可点击“新增”手动录入</td></tr>';
       } else {
         tbody.innerHTML = pageRows.map((item, idx) => `
           <tr data-code="${escapeHtml(item.code)}">
@@ -873,13 +946,14 @@ document.addEventListener('keydown', function(e){
             <td>${escapeHtml(item.name)}</td>
             <td>
               <div class="status-toggle-group" data-code="${escapeHtml(item.code)}">
-                <button type="button" class="status-btn online ${item.status === '开机' ? 'active' : ''}" data-status="开机">开机</button>
-                <button type="button" class="status-btn offline ${item.status === '关机' ? 'active' : ''}" data-status="关机">关机</button>
-                <button type="button" class="status-btn repair ${item.status === '维修' ? 'active' : ''}" data-status="维修">维修</button>
+              <button type="button" class="status-btn online ${item.status === '开机' ? 'active' : ''}" data-status="开机" ${item.__statusSaving ? 'disabled' : ''}>开机</button>
+              <button type="button" class="status-btn offline ${item.status === '关机' ? 'active' : ''}" data-status="关机" ${item.__statusSaving ? 'disabled' : ''}>关机</button>
+              <button type="button" class="status-btn repair ${item.status === '维修' ? 'active' : ''}" data-status="维修" ${item.__statusSaving ? 'disabled' : ''}>维修</button>
               </div>
             </td>
             <td>${item.workshopBindingStatus==='active'?escapeHtml(item.line):`<span title="原记录：${escapeHtml(item.line||'未配置')}">待配置</span>`}</td>
-            <td><div class="proc-tags">${item.processes.map(p => {const level=Number(item.processPriorities?.[p])||0;return `<span class="proc-tag ${level?'preferred':''}">${level?`P${level} · `:''}${escapeHtml(p)}</span>`}).join('')}</div></td>
+            <td>${dimensionRangeSummaryHtml(item.dimensionRange)}</td>
+            <td><div class="proc-tags">${item.processes.map(p => {const level=Number(item.processPriorities?.[p])||0;return `<button type="button" class="proc-tag process-binding-link ${level?'preferred':''}" data-device-code="${escapeHtml(item.code)}" data-process-name="${escapeHtml(p)}" title="编辑${escapeHtml(p)}的标准节拍和工序准备时间">${level?`P${level} · `:''}${escapeHtml(p)}</button>`}).join('')}</div></td>
           </tr>
         `).join('');
       }
@@ -934,17 +1008,32 @@ document.addEventListener('keydown', function(e){
         });
       });
       $$('.status-toggle-group .status-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
           const group = btn.closest('.status-toggle-group');
           const item = devices.find(d => d.code === group.dataset.code);
           if (!item) return;
           const nextStatus = btn.dataset.status;
           if (item.status === nextStatus) return;
+          if (item.__statusSaving) return;
+          const previousStatus = item.status;
+          item.__statusSaving = true;
           item.status = nextStatus;
-          showToast(`设备 ${item.code} 状态已更新为：${item.status}`, 'success');
+          renderTable();
+          try {
+            await persistResource(item);
+            showToast(`设备 ${item.code} 状态已保存为：${item.status}`, 'success');
+          } catch (error) {
+            item.status = previousStatus;
+            showToast(error.message || '设备状态保存失败', 'warn');
+          }
+          delete item.__statusSaving;
           renderTable();
         });
       });
+      $$('.process-binding-link').forEach(btn => btn.addEventListener('click', () => {
+        const item=devices.find(device=>device.code===btn.dataset.deviceCode);
+        if(item) openProcessBindingDrawer(item,btn.dataset.processName);
+      }));
       $('#deviceTbody').querySelectorAll('tr[data-code]').forEach(row => {
         row.addEventListener('dblclick', event => {
           if (event.target.closest('button,input,select,textarea,a,label,[role="button"]')) return;
@@ -1019,7 +1108,7 @@ document.addEventListener('keydown', function(e){
     function processCheckboxHtml(selected = [], mode = 'single', priorities = {}) {
       const selectedSet = new Set(selected || []);
       const catalog=Array.isArray(window.BZProcessCatalog)&&window.BZProcessCatalog.length?window.BZProcessCatalog:allProcessOptions.map((name,index)=>({name,code:`OP-${String(index+1).padStart(3,'0')}`}));
-      return `<div class="process-picker" id="drawerProcesses" data-mode="${mode}"><div class="process-picker-toolbar"><div class="process-picker-search"><span>⌕</span><input class="process-picker-search-input" placeholder="搜索工序名称或工序编码"></div><button type="button" class="process-select-visible">全选筛选结果</button><button type="button" class="process-clear-all">清空</button><em class="process-selected-count">已选0项</em></div><div class="process-picker-grid">${catalog.map((entry,index)=>{const proc=entry.name||entry.c_process_name,code=entry.code||entry.c_process_code||processCodeByName.get(proc)||`OP-${String(index+1).padStart(3,'0')}`,checked=selectedSet.has(proc),priority=checked?(Number(priorities?.[proc])||0):0;return `<div class="drawer-check-item process-picker-item" data-search="${escapeHtml(`${proc} ${code}`.toLowerCase())}"><label><input type="checkbox" value="${escapeHtml(proc)}" ${checked?'checked':''}><span><b>${escapeHtml(proc)}</b><small>${escapeHtml(code)}</small></span></label><select class="process-priority-select level-${priority}" data-proc="${escapeHtml(proc)}" ${checked?'':'disabled'} title="设备工序优先级"><option value="1" ${priority===1?'selected':''}>1级</option><option value="2" ${priority===2?'selected':''}>2级</option><option value="3" ${priority===3?'selected':''}>3级</option><option value="0" ${priority===0?'selected':''}>普通</option></select></div>`}).join('')}</div><div class="process-picker-empty">没有匹配的工序</div></div>`;
+      return `<div class="process-picker" id="drawerProcesses" data-mode="${mode}"><div class="process-picker-toolbar"><div class="process-picker-search"><span>⌕</span><input class="process-picker-search-input" placeholder="搜索工序名称或工序编码"></div><button type="button" class="process-select-visible">全选筛选结果</button><button type="button" class="process-clear-all">清空</button><em class="process-selected-count">已选0项</em></div><div class="process-picker-grid">${catalog.map((entry,index)=>{const proc=entry.name||entry.c_process_name,code=entry.code||entry.c_process_code||processCodeByName.get(proc)||`OP-${String(index+1).padStart(3,'0')}`,checked=selectedSet.has(proc),priority=checked?(Number(priorities?.[proc])||0):0;return `<div class="drawer-check-item process-picker-item" data-search="${escapeHtml(`${proc} ${code}`.toLowerCase())}"><label><input type="checkbox" value="${escapeHtml(proc)}" ${checked?'checked':''}><span class="process-binding-picker-link" role="button" tabindex="0" data-process-name="${escapeHtml(proc)}" data-process-code="${escapeHtml(code)}" data-process-selected="${checked?'true':'false'}" data-full-text="${escapeHtml(`${proc} · 工序编码 ${code}`)}" title="点击配置该设备工艺的标准节拍和准备时间"><b>${escapeHtml(proc)}</b><small>${escapeHtml(code)}</small></span></label><select class="process-priority-select level-${priority}" data-proc="${escapeHtml(proc)}" ${checked?'':'disabled'} title="设备工序优先级"><option value="1" ${priority===1?'selected':''}>1级</option><option value="2" ${priority===2?'selected':''}>2级</option><option value="3" ${priority===3?'selected':''}>3级</option><option value="0" ${priority===0?'selected':''}>普通</option></select></div>`}).join('')}</div><div class="process-picker-empty">没有匹配的工序</div></div>`;
     }
 
     function bindProcessPickerActions(){
@@ -1077,11 +1166,42 @@ document.addEventListener('keydown', function(e){
         <div class="drawer-field full">
           <div class="drawer-label">可做工序</div>
           ${processCheckboxHtml(item.processes, 'single', item.processPriorities||{})}
-        </div>`;
+        </div>
+        ${dimensionRangeEditorHtml(item)}`;
       bindDrawerStatusButtons();
       bindCompatibilityEditor(item.code,item.compatibleDevices||[]);
       bindProcessPickerActions();
+      $$('.process-binding-picker-link').forEach(link=>{
+        const open=event=>{
+          event.preventDefault();event.stopPropagation();
+          const checkbox=link.closest('.process-picker-item')?.querySelector('input[type="checkbox"]');
+          if(!checkbox?.checked){showToast('请先勾选该工序，再配置设备节拍和准备时间','warn');return}
+          openProcessBindingDrawer(item,link.dataset.processName,link.dataset.processCode);
+        };
+        link.addEventListener('click',open);
+        link.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){open(event)}});
+      });
       openDrawerPanel('修改设备', true);
+    }
+
+    function openProcessBindingDrawer(item, processName, processCodeOverride='') {
+      const binding=(item.processBindings||[]).find(x=>String(x.processName||'')===String(processName)||String(x.processCode||'')===String(processCodeOverride||processCodeByName.get(processName)||''));
+      const processCode=binding?.processCode||processCodeOverride||processCodeByName.get(processName)||processName;
+      currentDrawerMode='process-binding';
+      currentEditCodes=[item.code];
+      currentProcessBindingEdit={bindingId:binding?.bindingId||'',processCode,processName};
+      $('#deviceDrawer').classList.add('full-width');
+      $('#drawerContent').className='drawer-form-card';
+      $('#drawerContent').innerHTML=`
+        <div class="drawer-field"><div class="drawer-label">设备</div><input class="drawer-input drawer-readonly" value="${escapeHtml(item.name)} · ${escapeHtml(item.code)}" readonly></div>
+        <div class="drawer-field"><div class="drawer-label">绑定工序</div><input class="drawer-input drawer-readonly" value="${escapeHtml(processName)} · ${escapeHtml(processCode)}" readonly></div>
+        <div class="drawer-field"><div class="drawer-label">标准节拍</div><input class="drawer-input" id="bindingStandardTakt" type="number" min="0" step="0.01" value="${binding?.standardTakt ?? ''}" placeholder="请输入设备在该工序的标准节拍"></div>
+        <div class="drawer-field"><div class="drawer-label">节拍单位</div><select class="drawer-select" id="bindingTaktUnit"><option value="piece/hour" ${(binding?.taktUnit||'piece/hour')==='piece/hour'?'selected':''}>件/小时</option><option value="minute" ${(binding?.taktUnit||'')==='minute'?'selected':''}>分钟/件</option><option value="hour" ${(binding?.taktUnit||'')==='hour'?'selected':''}>小时/件</option></select></div>
+        <div class="drawer-field"><div class="drawer-label">工序准备时间（分钟）</div><input class="drawer-input" id="bindingPrepMinutes" type="number" min="0" step="0.01" value="${Number(binding?.prepMinutes||0)}" placeholder="请输入分钟数"></div>
+        ${dimensionRangeEditorHtml(item)}
+        <div class="drawer-field full"><div class="drawer-field-tip">设备级参数用于排程时计算该设备的生产时间和准备占用；产品排产工艺中的“批量节拍”不再参与算法。</div></div>`;
+      openDrawerPanel('编辑设备工艺参数',true);
+      setTimeout(()=>$('#bindingStandardTakt')?.focus(),0);
     }
 
     function getNextDeviceCode() {
@@ -1117,7 +1237,8 @@ document.addEventListener('keydown', function(e){
         <div class="drawer-field full">
           <div class="drawer-label">可做工序</div>
           ${processCheckboxHtml([], 'add', [])}
-        </div>`;
+        </div>
+        ${dimensionRangeEditorHtml()}`;
       bindDrawerStatusButtons();
       bindCompatibilityEditor('',[]);
       bindProcessPickerActions();
@@ -1238,6 +1359,27 @@ document.addEventListener('keydown', function(e){
 
     async function saveDrawerEdit() {
       if(currentDrawerMode==='area-master'){if(await saveAreaMaster()){closeDrawer();renderTable()}return}
+      if(currentDrawerMode==='process-binding'){
+        const item=devices.find(device=>device.code===currentEditCodes[0]);
+        if(!item||!currentProcessBindingEdit)return;
+        const taktValue=$('#bindingStandardTakt')?.value.trim();
+        const prepValue=Number($('#bindingPrepMinutes')?.value||0);
+        const dimensionResult=readDimensionRange();
+        if(taktValue!==''&&(!Number.isFinite(Number(taktValue))||Number(taktValue)<0)){showToast('标准节拍必须是非负数字','warn');return}
+        if(!Number.isFinite(prepValue)||prepValue<0){showToast('工序准备时间必须是非负数字','warn');return}
+        if(!dimensionResult.valid){showToast(dimensionResult.message,'warn');return}
+        const payload={processCode:currentProcessBindingEdit.processCode,standardTakt:taktValue===''?null:Number(taktValue),taktUnit:$('#bindingTaktUnit')?.value||'piece/hour',prepMinutes:prepValue,dimensionRange:dimensionResult.value};
+        try{
+          const path=currentProcessBindingEdit.bindingId?`/aps/resources/process-bindings/${encodeURIComponent(currentProcessBindingEdit.bindingId)}`:`/aps/resources/${encodeURIComponent(item.code)}/process-bindings`;
+          const result=await window.BZApi.request(path,{method:currentProcessBindingEdit.bindingId?'PUT':'POST',body:JSON.stringify(payload)});
+          item.dimensionRange=dimensionResult.value;
+          const binding=(item.processBindings||[]).find(x=>x.bindingId===currentProcessBindingEdit.bindingId||x.processCode===currentProcessBindingEdit.processCode);
+          if(binding)Object.assign(binding,{standardTakt:result.standardTakt??payload.standardTakt,taktUnit:result.taktUnit||payload.taktUnit,prepMinutes:result.prepMinutes??payload.prepMinutes});
+          await hydrateBackendDevices(true);
+          showToast('设备工艺参数已保存','success');closeDrawer();
+        }catch(error){showToast(error.message||'设备工艺参数保存失败','warn')}
+        return;
+      }
       if (currentDrawerMode === 'add') {
         const code = ($('#drawerCode')?.value || '').trim();
         const name = ($('#drawerName')?.value || '').trim();
@@ -1245,11 +1387,13 @@ document.addEventListener('keydown', function(e){
         const lineSelect = $('#drawerLine');
         const checkedProcesses = $$('#drawerProcesses input:checked').map(input => input.value);
         const processPriorities=checkedProcesses.length>1?Object.fromEntries($$('#drawerProcesses .process-priority-select').filter(select=>checkedProcesses.includes(select.dataset.proc)&&Number(select.value)>0).map(select=>[select.dataset.proc,Number(select.value)])):{};
+        const dimensionResult=readDimensionRange();
         if (!code) { showToast('设备编码不能为空', 'warn'); return; }
         if (devices.some(item => item.code === code)) { showToast('设备编码已存在，请重新填写', 'warn'); return; }
         if (!name) { showToast('设备名称不能为空', 'warn'); return; }
         if (!lineSelect?.value) { showToast('请选择所属车间','warn'); return; }
         if (!checkedProcesses.length) { showToast('至少选择一道可做工序', 'warn'); return; }
+        if(!dimensionResult.valid){showToast(dimensionResult.message,'warn');return;}
         const workArea=($('#drawerWorkArea')?.value||'').trim(),concurrentAllowed=$('#drawerConcurrentAllowed')?.value!=='false';
         const compatibleCodes=$$('.compatible-device-check:checked').map(input=>input.value);
         const nextDevice={
@@ -1261,6 +1405,7 @@ document.addEventListener('keydown', function(e){
           processPriorities,
           workArea,
           concurrentAllowed,
+          dimensionRange:dimensionResult.value,
           compatibleDevices: []
         };
         nextDevice.compatibleDevices=[...new Set(compatibleCodes)].filter(other=>devices.some(item=>item.code===other));
@@ -1284,9 +1429,11 @@ document.addEventListener('keydown', function(e){
         const checkedProcesses = $$('#drawerProcesses input:checked').map(input => input.value);
         const processPriorities=checkedProcesses.length>1?Object.fromEntries($$('#drawerProcesses .process-priority-select').filter(select=>checkedProcesses.includes(select.dataset.proc)&&Number(select.value)>0).map(select=>[select.dataset.proc,Number(select.value)])):{};
         const name = nameInput ? nameInput.value.trim() : '';
+        const dimensionResult=readDimensionRange();
         if (!name) { showToast('设备名称不能为空', 'warn'); return; }
         if (!lineSelect?.value) { showToast('请选择所属车间','warn'); return; }
         if (!checkedProcesses.length) { showToast('至少选择一道可做工序', 'warn'); return; }
+        if(!dimensionResult.valid){showToast(dimensionResult.message,'warn');return;}
         const nextItem = {...item,
           name,
           status:activeStatus ? activeStatus.dataset.status : item.status,
@@ -1294,7 +1441,8 @@ document.addEventListener('keydown', function(e){
           processes:checkedProcesses,
           processPriorities,
           workArea:($('#drawerWorkArea')?.value || '').trim(),
-          concurrentAllowed:$('#drawerConcurrentAllowed')?.value !== 'false'
+          concurrentAllowed:$('#drawerConcurrentAllowed')?.value !== 'false',
+          dimensionRange:dimensionResult.value
         };
         const compatibleCodes=$$('.compatible-device-check:checked').map(input=>input.value);
         nextItem.compatibleDevices=[...new Set(compatibleCodes)];
@@ -1351,8 +1499,9 @@ document.addEventListener('keydown', function(e){
         <div class="detail-item"><div class="detail-label">所属车间</div><div class="detail-value">${escapeHtml(item.line)}</div></div>
         <div class="detail-item"><div class="detail-label">数据来源</div><div class="detail-value">${escapeHtml(item.sourceSystem || 'APS本地配置')}${item.sourceUpdateTime ? ` · ${escapeHtml(String(item.sourceUpdateTime).replace('T',' ').slice(0,16))}` : ''}</div></div>
         <div class="detail-item"><div class="detail-label">设备类型</div><div class="detail-value">单台设备</div></div>
-        <div class="detail-item detail-procs"><div class="detail-label">可做工序 / 设备工序优先级</div><div class="proc-tags">${item.processes.map(p => {const level=Number(item.processPriorities?.[p])||0;return `<span class="proc-tag ${level?'preferred':''}">${level?`P${level} · `:''}${escapeHtml(p)}</span>`}).join('')}</div></div>
+        <div class="detail-item detail-procs"><div class="detail-label">可做工序 / 设备工序优先级</div><div class="proc-tags">${item.processes.map(p => {const level=Number(item.processPriorities?.[p])||0;return `<button type="button" class="proc-tag process-binding-link ${level?'preferred':''}" data-device-code="${escapeHtml(item.code)}" data-process-name="${escapeHtml(p)}">${level?`P${level} · `:''}${escapeHtml(p)}</button>`}).join('')}</div></div>
       `;
+      $$('.process-binding-link').forEach(btn=>btn.addEventListener('click',()=>openProcessBindingDrawer(item,btn.dataset.processName)));
       openDrawerPanel('设备详情', false);
     }
 
@@ -1427,7 +1576,7 @@ document.addEventListener('keydown', function(e){
     $('#editBtn').title = '选择设备后修改并保存到 APS';
     $('#editBtn').addEventListener('click', openEditDrawer);
     $('#areaManageBtn')?.addEventListener('click', openAreaManager);
-    $('#syncBtn').addEventListener('click', async () => {
+    $('#refreshDeviceBtn').addEventListener('click', async () => {
       try {
         await hydrateBackendDevices(true);
         showToast('设备台账已从后端刷新', 'success');

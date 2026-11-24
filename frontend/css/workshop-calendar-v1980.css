@@ -2,3 +2,49 @@
 .date-rule-periods{display:flex;flex-direction:column;gap:7px}.date-rule-period{min-height:34px;display:flex;align-items:center;gap:12px;padding:6px 10px;border:1px solid #d9ecff;border-radius:5px;background:#f5faff;color:#303133}.date-rule-period b{min-width:72px;color:#409eff}.date-rule-period span{font-weight:600}.date-rule-period small{color:#909399}.date-rule-period-manual{border:0;background:transparent;padding:0;gap:10px}.date-rule-period-manual label{display:flex;align-items:center;gap:6px;color:#606266}.date-rule-period-manual .form-control{width:128px}
 .date-rule-manual-periods{display:flex;flex-direction:column;gap:7px}.date-rule-remove{margin-left:auto;width:24px;height:24px;border:0;border-radius:50%;background:#fef0f0;color:#f56c6c;font-size:18px;line-height:20px;cursor:pointer}.date-rule-remove:hover{background:#f56c6c;color:#fff}.date-rule-add{align-self:flex-start;margin-top:8px;height:30px;padding:0 12px;border:1px dashed #b3d8ff;border-radius:4px;background:#f5faff;color:#409eff;cursor:pointer}.date-rule-add:hover{border-color:#409eff;background:#ecf5ff}.date-rule-add small{margin-left:5px;color:#909399;font-size:11px}
 .date-rule-add:disabled{cursor:not-allowed;opacity:.55;background:#f5f7fa;border-style:solid}
+.shift-scope-block{padding:12px;border:1px solid #e8edf4;border-radius:6px;background:#fbfcfe}.shift-scope-head{display:grid;grid-template-columns:1fr 1fr;gap:13px 16px}.shift-scope-head>div{display:flex;flex-direction:column;gap:6px}.shift-device-overrides-title{display:flex;align-items:baseline;gap:10px;margin-top:16px;padding-top:12px;border-top:1px solid #edf1f5}.shift-device-overrides-title small{color:#909399}.shift-device-overrides-head,.shift-device-override{display:grid;grid-template-columns:minmax(120px,1fr) minmax(180px,1.5fr) 110px 18px 110px 28px;align-items:center;gap:7px}.shift-device-overrides-head{margin-top:9px;padding:0 8px;color:#909399;font-size:11px}.shift-device-overrides-head span:nth-child(3){grid-column:3/6;text-align:center}.shift-device-overrides-head span:nth-child(4){grid-column:6}.shift-device-overrides{display:flex;flex-direction:column;gap:8px;margin-top:5px}.shift-device-override{padding:7px 8px;border:1px solid #e8edf4;border-radius:5px;background:#fff}.shift-device-override select[multiple]{height:72px;padding:4px 7px}.shift-device-override .shift-override-time{width:100%;min-width:0;padding-left:7px;padding-right:5px}.shift-override-dash{text-align:center;color:#909399}.shift-override-remove{margin-left:0}.calendar-modal .shift-device-overrides .form-control:focus{border-color:#409eff}@media(max-width:760px){.shift-scope-head{grid-template-columns:1fr}.shift-device-overrides-head{display:none}.shift-device-override{grid-template-columns:1fr 1fr 1fr 18px}.shift-device-override .shift-override-devices{grid-column:1/-1}.shift-override-dash{display:none}}
+
+/* 设备加班配置保持左右结构：左侧选择车间和设备，右侧选择加班时间。 */
+.shift-device-overrides-head{grid-template-columns:minmax(240px,1.15fr) minmax(190px,1fr) 28px}
+.shift-device-overrides-head span:first-child{grid-column:1;text-align:left}
+.shift-device-overrides-head span:nth-child(2){grid-column:2;text-align:center}
+.shift-device-overrides-head span:nth-child(3){grid-column:3}
+.shift-device-override{grid-template-columns:minmax(240px,1.15fr) minmax(190px,1fr) 28px;align-items:stretch}
+.shift-override-device-side{display:flex;flex-direction:column;gap:7px;min-width:0}
+.shift-override-time-side{display:grid;grid-template-columns:minmax(0,1fr) 18px minmax(0,1fr);align-items:center;gap:7px;min-width:0}
+.check-line .shift-time-input{width:110px}
+.shift-override-time-side .shift-time-input{width:100%;min-width:0}
+.shift-override-dash{display:block}
+.shift-override-remove{align-self:center}
+@media(max-width:760px){
+  .shift-device-overrides-head{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) 24px;gap:7px}
+  .shift-device-override{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) 24px;gap:7px}
+  .shift-override-device-side{grid-column:1}
+  .shift-override-time-side{grid-column:2;grid-template-columns:minmax(0,1fr) 14px minmax(0,1fr);gap:4px}
+  .shift-override-dash{display:block}
+  .shift-override-remove{grid-column:3}
+}
+
+/* 设备加班配置三列布局，设备选择收起为可多选下拉。 */
+.shift-device-overrides-head{display:grid;grid-template-columns:minmax(110px,1fr) minmax(150px,1.25fr) minmax(190px,1.35fr) 28px;align-items:center;gap:7px}
+.shift-device-overrides-head span{grid-column:auto!important;text-align:left!important}
+.shift-device-override{grid-template-columns:minmax(110px,1fr) minmax(150px,1.25fr) minmax(190px,1.35fr) 28px;align-items:center;gap:7px}
+.shift-override-device-picker{position:relative;min-width:0}
+.shift-device-picker-trigger{display:flex;align-items:center;justify-content:space-between;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.shift-device-picker-trigger::after{content:'⌄';margin-left:8px;color:#909399;flex:none}
+.shift-device-picker-trigger.has-selection{color:#303133}
+.shift-device-picker-trigger:disabled{color:#909399;background:#f5f7fa;cursor:not-allowed}
+.shift-device-picker-menu{display:none;position:absolute;left:0;right:0;top:calc(100% + 4px);max-height:180px;overflow:auto;padding:6px;background:#fff;border:1px solid #dcdfe6;border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.14);z-index:20}
+.device-picker-open .shift-device-picker-menu{display:flex;flex-direction:column;gap:2px}
+.shift-device-picker-option{display:flex;align-items:flex-start;gap:7px;padding:6px 5px;color:#606266;font-size:12px;line-height:1.35;cursor:pointer;border-radius:3px}
+.shift-device-picker-option:hover{background:#f5f7fa}
+.shift-device-picker-option input{margin:2px 0 0;flex:none}
+.shift-device-picker-option span{min-width:0;overflow-wrap:anywhere}
+.shift-device-picker-empty{display:block;padding:7px 5px;color:#909399;font-size:12px}
+.shift-override-time-side{grid-template-columns:minmax(0,1fr) 18px minmax(0,1fr);gap:7px}
+@media(max-width:760px){
+  .shift-device-overrides-head{display:grid;grid-template-columns:minmax(90px,1fr) minmax(120px,1.2fr) minmax(160px,1.35fr) 24px;gap:6px}
+  .shift-device-override{grid-template-columns:minmax(90px,1fr) minmax(120px,1.2fr) minmax(160px,1.35fr) 24px;gap:6px}
+  .shift-override-time-side{grid-column:auto;grid-template-columns:minmax(0,1fr) 12px minmax(0,1fr);gap:3px}
+  .shift-override-remove{grid-column:auto}
+}

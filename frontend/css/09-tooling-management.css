@@ -74,3 +74,41 @@ html, body {
 .tool-route-relation{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:9px;padding:11px 12px;border:1px solid #dce6f2;border-radius:7px;background:#f9fbfe}.tool-route-relation>div:first-child{min-width:0}.tool-route-relation b,.tool-route-relation span{display:block}.tool-route-relation b{color:#304158;font-size:12px}.tool-route-relation>div:first-child span{margin-top:4px;color:#718096;font-size:10px}.tool-route-stats{display:flex;align-items:center;gap:9px;white-space:nowrap}.tool-route-stats>button:first-child{border:0;background:transparent;color:#2f7bff;cursor:pointer}.tool-route-stats>span{color:#8a96a6;font-size:10px}.tool-route-stats>em{padding:3px 7px;border-radius:10px;background:#ecfdf5;color:#15803d;font-size:10px;font-style:normal}.production-relation-title{margin-top:18px}.empty-selection.compact{padding:12px}
 .tooling-modal:has(.fixture-relation-head),.tooling-modal:has(.fixture-editor-steps),.tooling-modal:has(.fixture-detail-summary){width:980px;max-height:calc(100vh - 40px);display:flex;flex-direction:column;overflow:hidden}.tooling-modal:has(.fixture-relation-head) .modal-body,.tooling-modal:has(.fixture-editor-steps) .modal-body,.tooling-modal:has(.fixture-detail-summary) .modal-body{max-height:calc(100vh - 148px);overflow:auto}.fixture-relation-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}.fixture-relation-head b,.fixture-relation-head span{display:block}.fixture-relation-head b{font-size:15px;color:#26364c}.fixture-relation-head span{margin-top:4px;color:#7d8998;font-size:11px}.fixture-flow-note{margin-bottom:12px;padding:10px 12px;border-left:3px solid #409eff;background:#f4f8ff;color:#536273;line-height:1.6}.fixture-relation-search{display:flex;align-items:center;gap:12px;margin-bottom:10px}.fixture-relation-search .form-control{max-width:420px}.fixture-relation-search>span{margin-left:auto;color:#8491a2;font-size:11px}.fixture-relation-table th,.fixture-relation-table td{padding:8px;vertical-align:middle}.fixture-relation-table th:first-child{width:46px}.fixture-product-count{border:0;background:transparent;color:#2f7bff;cursor:pointer}.fixture-editor-steps{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:18px;color:#9aa4b2}.fixture-editor-steps span{padding:6px 10px;border-radius:14px;background:#f1f3f6}.fixture-editor-steps span.active{background:#ecf5ff;color:#2f7bff}.fixture-editor-steps i{font-style:normal}.fixture-editor-grid{max-width:720px;margin:0 auto}.fixture-auto-result{display:grid;grid-template-columns:auto auto 1fr;gap:10px;align-items:center;margin:4px auto 16px;max-width:720px;padding:12px;border:1px solid #b3d8ff;border-radius:6px;background:#f5faff}.fixture-auto-result span{color:#66768a}.fixture-auto-result b{color:#2f7bff;font-size:17px}.fixture-auto-result small{color:#8793a4}.fixture-exclusion-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.fixture-exclusion-list label{display:flex;gap:9px;align-items:center;padding:9px 10px;border:1px solid #e1e7ef;border-radius:5px}.fixture-exclusion-list b,.fixture-exclusion-list small{display:block}.fixture-exclusion-list small{margin-top:3px;color:#909399}.fixture-detail-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-bottom:12px}.fixture-detail-summary>div{padding:10px;border:1px solid #e1e7ef;border-radius:6px;background:#f8fafc}.fixture-detail-summary span,.fixture-detail-summary b{display:block}.fixture-detail-summary span{color:#8793a4;font-size:10px}.fixture-detail-summary b{margin-top:4px;color:#34445a;font-size:11px}.fixture-product-table tr.excluded td{background:#f5f7fa;color:#a0a7b1;text-decoration:none}
 .drawer-tab[hidden]{display:none!important}
+
+#toolingModalMask.open{z-index:215}
+#toolBindingMessage{color:#bd3c33;font-size:12px}
+#toolingModal:has(.tool-binding-picker){display:flex;flex-direction:column;max-height:calc(100dvh - 24px)}
+#toolingModal:has(.tool-binding-picker) :is(.modal-head,.modal-foot){flex-shrink:0}
+#toolingModal:has(.tool-binding-picker) .modal-body{min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.tool-binding-picker{min-width:0;padding:0;border:0;margin:0}
+.tool-binding-options{position:relative;max-height:min(12.5rem,32vh);margin-top:6px;overflow-y:auto;overscroll-behavior:contain;border:1px solid #dcdfe6;border-radius:4px}
+.tool-binding-option{display:flex;align-items:baseline;gap:9px;padding:7px 10px;line-height:1.45;cursor:pointer}
+.tool-binding-option[hidden]{display:none}
+.tool-binding-option input{flex:none;margin:0;accent-color:#337ecc}
+.tool-binding-option span{min-width:0;overflow-wrap:anywhere}
+.tool-binding-option:hover{background:#f5f8fc}
+.tool-binding-option:has(input:checked){color:#205e9b;background:#edf5ff}
+#toolBindingEmpty{margin:0;padding:10px;color:#606b79}
+
+.tooling-outage-impact { margin-top: 6px; color: #92520c; font-size: 12px; }
+.tooling-outage-impact summary { cursor: pointer; }
+.tooling-outage-impact ul { max-height: 9rem; overflow-y: auto; padding-left: 1.4rem; margin: 4px 0 0; line-height: 1.7; }
+
+.tool-occupancy-wrap{max-width:100%;overflow-x:auto}
+.tool-occupancy-table{table-layout:fixed;min-width:655px}
+.tool-occupancy-table th:nth-child(1){width:18%}
+.tool-occupancy-table th:nth-child(2){width:19%}
+.tool-occupancy-table th:nth-child(3){width:10%}
+.tool-occupancy-table th:nth-child(4){width:11%}
+.tool-occupancy-table th:nth-child(5){width:23%}
+.tool-occupancy-table th:nth-child(6){width:10%}
+.tool-occupancy-table th:nth-child(7){width:9%}
+.tool-occupancy-table td:nth-child(-n+4){overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.tool-occupancy-table td:nth-child(5){font-variant-numeric:tabular-nums}
+
+.tooling-history{list-style:none;margin:0;overflow-wrap:anywhere}
+.tooling-history .log-content{margin:4px 0 0;line-height:1.55;font-size:13px}
+.tooling-history .log-time{line-height:18px}
+.tooling-history .log-item:last-child{padding-bottom:8px}
+.tooling-history-status{color:#909399;font-size:12px}
+.tooling-history-status:not(:empty){padding:6px 0 8px 34px}

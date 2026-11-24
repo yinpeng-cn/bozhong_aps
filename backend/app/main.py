@@ -15,6 +15,7 @@ from app.api.adjustments import router as adjustments_router
 from app.api.tooling import router as tooling_router
 from app.api.integration_sync import router as integration_sync_router
 from app.api.outsource import router as outsource_router
+from app.api.access_control import router as access_control_router
 from app.config.settings import get_settings
 
 settings = get_settings()
@@ -43,6 +44,7 @@ app.include_router(adjustments_router, prefix=settings.api_prefix)
 app.include_router(tooling_router, prefix=settings.api_prefix)
 app.include_router(integration_sync_router, prefix=settings.api_prefix)
 app.include_router(outsource_router, prefix=settings.api_prefix)
+app.include_router(access_control_router, prefix=settings.api_prefix)
 
 # 本地开发仅提供 frontend/ 静态资源，容器部署由 Nginx 提供页面。
 frontend_dir = Path(__file__).resolve().parents[2] / "frontend"

@@ -5,6 +5,19 @@
 (function(){
   function active(){return !!window.localStorage.getItem('bz.accessToken') && !!window.BZApi}
   function toast(message){window.toast?.(message)}
+  function busy(button, busy, label='同步中…'){
+    if(!button)return;
+    if(busy){
+      if(!button.dataset.bzBusyText)button.dataset.bzBusyText=button.textContent||'';
+      button.disabled=true;
+      button.setAttribute('aria-busy','true');
+      button.textContent=label;
+    }else{
+      button.disabled=false;
+      button.removeAttribute('aria-busy');
+      if(button.dataset.bzBusyText!=null){button.textContent=button.dataset.bzBusyText;delete button.dataset.bzBusyText}
+    }
+  }
   async function orders(){return window.BZApi.allOrders ? window.BZApi.allOrders() : window.BZApi.request('/aps/orders?page=1&page_size=100')}
   // 列表刷新复用分页入口，业务操作的全量读取不灌回计划池。登录由 hydration 统一处理。
   async function hydrate(){if(window.BZPoolLoader)return window.BZPoolLoader.reset();const result=await orders();window.BZPrototypeState?.hydrateOrders?.(result.items);return result}
@@ -21,18 +34,6 @@
       }catch(error){toast(error.message||'订单锁定操作失败')}
       return;
     }
-    const adoptButton=event.target.closest?.('.record-adopt');
-    if(adoptButton&&active()){
-      event.preventDefault(); event.stopImmediatePropagation();
-      try{
-        const versions=await window.BZApi.versions();
-        const candidate=versions.items?.find(v=>v.c_schedule_status==='candidate');
-        if(!candidate){toast('暂无可采纳的候选版本');return}
-        await window.BZApi.request(`/aps/schedule-versions/${encodeURIComponent(candidate.c_schedule_version_id)}/adopt`,{method:'POST',body:JSON.stringify({expected_version:Number(candidate.n_expected_version||1)})});
-        toast(`已采纳 ${candidate.c_schedule_version_no}`); window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
-      }catch(error){toast(error.message||'采纳排产版本失败')}
-      return;
-    }
     const task=event.target.closest?.('.bz-backend-task');
     if(task&&active()&&event.detail===2){
       event.preventDefault(); event.stopImmediatePropagation();
@@ -43,15 +44,26 @@
       const end=window.prompt('请输入新的结束时间（ISO 8601，可取消）');
       if(!end)return;
       try{
-        const preview=await window.BZApi.request(`/aps/tasks/${encodeURIComponent(taskId)}/adjust`,{method:'POST',body:JSON.stringify({planStartTime:start,planEndTime:end,expectedVersion,preview:true})});
-        if(!preview.valid){
-          const conflict=preview.conflict||{};
-          const detail=conflict.message||conflict.reason||'后端约束校验未通过';
-          toast(`调整冲突：${detail}`);
-          return;
+        const normalizeTime=value=>{const text=String(value||'').trim();return text.includes('T')?text:(text.replace(' ','T').length===16?`${text.replace(' ','T')}:00+08:00`:text)};
+        const payload={planStartTime:normalizeTime(start),planEndTime:normalizeTime(end),expectedVersion};
+        if(window.BZAccess?.can?.('TASK_ADJUST') || !window.BZAccess){
+          const preview=await window.BZApi.request(`/aps/tasks/${encodeURIComponent(taskId)}/adjust`,{method:'POST',body:JSON.stringify({...payload,preview:true})});
+          if(!preview.valid){
+            const conflict=preview.conflict||{};
+            const detail=conflict.message||conflict.reason||'后端约束校验未通过';
+            toast(`调整冲突：${detail}`);
+            return;
+          }
+          await window.BZApi.adjustTask(taskId,{...payload,preview:false});
+          toast('任务调整已保存并记录审计'); window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
+        } else if(window.BZAccess?.can?.('TASK_ADJUST_REQUEST')) {
+          const reason=window.prompt('请输入人工调整申请原因（必填）','现场计划优化')?.trim();
+          if(!reason)return;
+          await window.BZApi.requestTaskAdjustment(taskId,{...payload,reason});
+          toast('人工调整申请已提交，等待计划管理员审批');
+        } else {
+          toast('当前账号没有人工调整权限');
         }
-        await window.BZApi.request(`/aps/tasks/${encodeURIComponent(taskId)}/adjust`,{method:'POST',body:JSON.stringify({planStartTime:start,planEndTime:end,expectedVersion,preview:false})});
-        toast('任务调整已保存并记录审计'); window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
       }catch(error){toast(error.message||'任务调整失败')}
       return;
     }
@@ -76,44 +88,19 @@
         toast(`评估规则 ${draft.c_rule_version_no} 已发布并记录审计`); return;
       }catch(error){toast(error.message||'评估规则发布失败');return}
     }
-    if(event.target.closest?.('#savePriority')&&active()){
-      event.preventDefault(); event.stopImmediatePropagation();
-      try{
-        const rows=[...document.querySelectorAll('#customers tr')]; let saved=0;
-        for(const row of rows){
-          const code=row.querySelector('td:first-child b')?.textContent?.trim();
-          const grade=row.querySelector('.grade-select')?.value;
-          if(code&&grade){await window.BZApi.request(`/aps/customers/${encodeURIComponent(code)}/grade`,{method:'POST',body:JSON.stringify({grade})});saved++;}
-        }
-        toast(`已保存 ${saved} 条客户等级并记录审计`); return;
-      }catch(error){toast(error.message||'客户等级保存失败');return}
-    }
-    if(event.target.closest?.('#syncBtn')&&active()){
-      event.preventDefault(); event.stopImmediatePropagation();
-      try{
-        const result=await window.BZApi.request('/integration/erp/k3/full-sync',{method:'POST'});
-        toast(result?.transport==='node-red'?'Node-RED 已受理 K3 设备/主数据同步':'K3 主数据同步已受理');
-        setTimeout(()=>window.dispatchEvent(new CustomEvent('bz:backend-refresh')),12000); return;
-      }catch(error){toast(error.message||'设备台账同步失败');return}
-    }
     if(event.target.closest?.('#syncCalendarBtn')&&active()){
       event.preventDefault(); event.stopImmediatePropagation();
       try{
-        const result=await window.BZApi.request('/integration/erp/k3/full-sync',{method:'POST'});
-        toast(result?.transport==='node-red'?'Node-RED 已受理 K3 日历/班次同步':'K3 日历同步已受理');
-        setTimeout(()=>window.dispatchEvent(new CustomEvent('bz:backend-refresh')),12000); return;
+        await window.BZBackendHydration?.syncErp?.();
+        toast('K3 日历/班次同步已完成');
+        window.dispatchEvent(new CustomEvent('bz:backend-refresh')); return;
       }catch(error){toast(error.message||'车间日历同步失败');return}
     }
-    if(event.target.closest?.('#poolSaveEdit')&&active()){
-      event.preventDefault(); event.stopImmediatePropagation();
-      try{
-        const current=await orders();
-        const versions=new Map((current.items||[]).map(row=>[row.c_order_id||row.c_order_no,row.n_expected_version]));
-        const items=[...document.querySelectorAll('#orders tr[data-order]')].map((row,index)=>({orderId:row.dataset.order,sequence:index+1,urgent:row.querySelector('.urgent-edit')?.value==='是',expectedVersion:versions.get(row.dataset.order)}));
-        const result=await window.BZApi.request('/aps/orders/pool-edit',{method:'POST',body:JSON.stringify({items})});
-        toast(`计划池维护已保存：${result.updated||0} 条`); await hydrate(); return;
-      }catch(error){toast(error.message||'计划池维护保存失败');return}
-    }
+    // 计划池保存由 app.js 的编辑控制器统一处理。这里不要再拦截
+    // #poolSaveEdit，否则目标按钮的 onclick 和 document 冒泡监听会各自
+    // 提交一次：第一次保存成功后版本号递增，第二次请求会用当前 DOM
+    // （已退出编辑模式，急单选择器已不存在）把 urgent 写成 false，表现为
+    // “是/否切换后点击保存没有生效”。
     // 排程、评估、滚动和 MES 推送由各自模块负责确认、进度和结果展示；桥接层只处理 ERP 订单同步。
     const target=event.target.closest?.('#sync');
     if(!target||!active()) return;
@@ -123,13 +110,16 @@
         // ERP data synchronization is owned by Node-RED.  The browser only
         // triggers its K3 full-load flow; it never posts a guessed order list
         // directly to an ERP sync endpoint.
-        const accepted=await window.BZApi.request('/integration/erp/k3/full-sync',{method:'POST'});
-        toast(accepted?.transport==='node-red'?'Node-RED 已受理 K3 全量同步':'K3 全量同步已受理');
-        setTimeout(()=>{hydrate().then(()=>window.dispatchEvent(new CustomEvent('bz:backend-refresh'))).catch(()=>{})},12000);
+        busy(target,true,'同步 ERP 中…');
+        toast('正在从金蝶云星空读取最新订单，请稍候…');
+        await window.BZBackendHydration?.syncErp?.();
+        await hydrate();
+        toast('ERP 订单同步完成，生产计划池已刷新');
+        window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
         return;
       }
       if(target.id==='run'){
-        const result=await orders(); const ids=result.items.filter(x=>x.b_locked && !['scheduled','dispatched','completed'].includes(x.c_order_status)).map(x=>x.c_order_id);
+        const result=await orders(); const ids=result.items.filter(x=>x.b_locked && !['scheduled','dispatched','partially_dispatched','running','completed','cancelled'].includes(x.c_order_status)).map(x=>x.c_order_id);
         if(!ids.length){toast('当前没有可排程订单');return}
         const run=await window.BZApi.schedule(ids); toast(`排程完成：${run.taskCount} 个任务，状态 ${run.solverStatus}`); window.dispatchEvent(new CustomEvent('bz:backend-refresh')); return;
       }
@@ -151,5 +141,6 @@
         toast(`滚动候选版本已生成：${run.scheduleVersionNo}`); window.dispatchEvent(new CustomEvent('bz:backend-refresh'))
       }
     }catch(error){toast(error.message||'后端操作失败')}
+    finally{if(target.id==='sync')busy(target,false)}
   },true)
 })();

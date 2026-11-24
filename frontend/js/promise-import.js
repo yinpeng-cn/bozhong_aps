@@ -181,7 +181,7 @@
       if (!Number.isFinite(qty) || qty <= 0) errors.push('计划数量须为正数');
       const due = normalizeDate(row['客户要求交期']);
       if (!due) errors.push('客户要求交期格式错误'); else row['客户要求交期'] = due;
-      if (!parseSpecification(row['规格尺寸'])) errors.push('规格尺寸须填写长、宽、高三个正数');
+      if (!parseSpecification(row['规格尺寸'])) errors.push('规格长度和宽度须大于 0，无高度时可省略或填 0');
       if (!row['工艺路线']) warnings.push('工艺路线为空，导入后由系统匹配或进入待确认');
       row['计划数量'] = qty || 0;
       row._errors = errors;
@@ -355,8 +355,11 @@
     return [evalNo,customer,grade,product,qty,due,make,material,capacity,conclusion,finish,suggested,reason,state,ui.nextCreatedAt?.(),inquiryNo,'询单导入'];
   }
   function parseSpecification(value) {
-    const numbers = String(value || '').replace(/毫米|mm/ig, '').replace(/[x×*]/gi, ' ').trim().split(/[\s,，]+/).map(Number).filter(v => Number.isFinite(v) && v > 0);
-    return numbers.length === 3 ? numbers.join(' × ') : '';
+    const numbers = String(value || '').replace(/毫米|mm/ig, '').trim().split(/[x×*\s,，]+/i).map(Number);
+    const [length, width, height = 0] = numbers;
+    return [2, 3].includes(numbers.length) && numbers.every(Number.isFinite) && length > 0 && width > 0 && height >= 0
+      ? [length, width, height].join(' × ')
+      : '';
   }
   async function commitImport() {
     const onlyValid = $('#importOnlyValid')?.checked !== false;
@@ -375,7 +378,7 @@
       const product = products.find(item => [item.c_product_id,item.c_product_code,item.c_product_name].some(v => String(v || '').trim() === String(row['产品名称'] || '').trim()));
       const specification = parseSpecification(row['规格尺寸']);
       if (!product) { failures.push(`第 ${row._row} 行：产品未在数据库中找到`); skipped++; continue; }
-      if (!specification) { failures.push(`第 ${row._row} 行：规格尺寸必须是三个数字（长、宽、高）`); skipped++; continue; }
+      if (!specification) { failures.push(`第 ${row._row} 行：规格长度和宽度须大于 0，无高度时可省略或填 0`); skipped++; continue; }
       if (!product.c_route_code) { failures.push(`第 ${row._row} 行：产品未维护固定工艺路线`); skipped++; continue; }
       const materialCode = String(row['材质'] || product.c_material_code || '').trim();
       try {

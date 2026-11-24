@@ -7,7 +7,14 @@ from sqlalchemy import text
 def schedule_details(item):
     def stamp(value):
         return value.isoformat() if isinstance(value, datetime) else value
+    constraints = item.get('timing_constraints') or {}
+    timing = {key: constraints[key] for key in ('ratePerHour', 'processPrepMinutes') if key in constraints}
     return {
+        **(item.get('route_snapshot') or {}),
+        **({'routeTiming':timing} if timing else {}),
+        **({'toolingReprepared':True} if item.get('reprepare_tooling') else {}),
+        **({'processingMode': 'outsource', 'outsourceRule': item['outsource_rule']}
+           if item.get('processing_mode') == 'outsource' else {}),
         'resourceId': item['resource_id'], 'workshopCode':item.get('workshop_code'), 'start': stamp(item['start']), 'end': stamp(item['end']),
         'processingMinutes': item['processing_minutes'], 'setupMinutes': item['setup_minutes'],
         'setupStart': stamp(item['setup_start']), 'toolInstanceIds': item['tool_instance_ids'],

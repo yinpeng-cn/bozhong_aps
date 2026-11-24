@@ -6,7 +6,14 @@
   const notify=message=>window.promiseUI?.notify?.(message);
   function source(){return window.BZResultData?.getState?.()||{version:'—',days:[],tasks:[],devices:[]}}
   function fmtDate(value){return value?String(value).replace('T',' ').slice(0,16):'—'}
-  function buildTasks(reset=false){const s=source();if(tasks.length&&!reset)return;tasks=s.tasks.map((t,i)=>({id:t.backendId||t.id,version:s.version,expectedVersion:Number(t.expectedVersion||t.n_expected_version||t.backend?.n_expected_version||1),order:t.order,product:t.product||'—',process:t.process||'—',device:t.device||'—',qty:Number(t.qty)||0,start:fmtDate(t.planStart),end:fmtDate(t.planEnd),priority:i+1,operation:'CREATE',status:['dispatched','completed'].includes(t.status)?'pushed':'pending',valid:true,reason:'',backend:t})).filter(t=>t.id);selected.clear()}
+  function backendDispatchState(task){
+    if(task.c_mes_dispatch_status==='success'||['dispatched','running','completed'].includes(task.c_task_status))return {status:'pushed',valid:true,reason:''};
+    if(task.c_mes_dispatch_status)return {status:'failed',valid:false,reason:'已有下发记录，请到接口补偿队列核对'};
+    if(task.mesBlockReason)return {status:'pending',valid:false,reason:task.mesBlockReason};
+    if(['planned','ready'].includes(task.c_task_status))return {status:'pending',valid:true,reason:''};
+    return {status:'failed',valid:false,reason:'任务当前状态不可下发'};
+  }
+  function buildTasks(reset=false){const s=source();if(tasks.length&&!reset)return;tasks=s.tasks.filter(t=>t.mode!=='委外').map((t,i)=>({id:t.backendId||t.id,version:s.version,expectedVersion:Number(t.expectedVersion||t.n_expected_version||t.backend?.n_expected_version||1),order:t.order,product:t.product||'—',process:t.process||'—',device:t.device||'—',qty:Number(t.qty)||0,start:fmtDate(t.planStart),end:fmtDate(t.planEnd),priority:i+1,operation:'CREATE',status:['dispatched','running','completed'].includes(t.status)?'pushed':'pending',valid:true,reason:'',backend:t})).filter(t=>t.id);selected.clear()}
   async function loadBackend(){
     try {
       const versions=await window.BZApi.versions();
@@ -14,8 +21,8 @@
       if(!formal){tasks=[];records=[];backendVersionId='';return render()}
       backendVersionId=formal.c_schedule_version_id;
       const [taskResult,logResult]=await Promise.all([window.BZApi.request(`/aps/schedule-versions/${encodeURIComponent(backendVersionId)}/tasks`),window.BZApi.integrationLogs()]);
-      const backendTasks=taskResult.items||[];
-      tasks=backendTasks.map((t,i)=>({id:t.c_task_id,version:formal.c_schedule_version_no,expectedVersion:Number(t.n_expected_version||1),order:t.c_order_no||t.c_order_id,product:t.c_product_id||'—',process:t.c_process_name||t.c_order_process_id||'—',device:t.c_resource_id||'—',qty:Number(t.n_plan_quantity)||0,start:fmtDate(t.d_plan_start_time),end:fmtDate(t.d_plan_end_time),priority:i+1,operation:'CREATE',status:['dispatched','completed'].includes(t.c_task_status)?'pushed':'pending',valid:true,reason:'',backend:t}));
+      const backendTasks=(taskResult.items||[]).filter(t=>t.j_schedule_details?.processingMode!=='outsource');
+      tasks=backendTasks.map((t,i)=>({id:t.c_task_id,version:formal.c_schedule_version_no,expectedVersion:Number(t.n_expected_version||1),order:t.c_order_no||t.c_order_id,product:t.c_product_id||'—',process:t.c_process_name||t.c_order_process_id||'—',device:t.c_resource_id||'—',qty:Number(t.n_plan_quantity)||0,start:fmtDate(t.d_plan_start_time),end:fmtDate(t.d_plan_end_time),priority:i+1,operation:'CREATE',...backendDispatchState(t),backend:t}));
       records=(logResult.items||[]).filter(x=>x.c_interface_no==='IF-MES-003').map(x=>{const r=x.j_response_summary||{};return {no:x.c_business_batch_id||x.c_log_id,version:formal.c_schedule_version_no,time:fmtDate(x.d_request_time),user:x.c_operator_id||'—',count:Number(r.total)||Number(r.success)||0,success:Number(r.success)||0,failed:Number(r.failed)||0}});
       selected.clear();render();
     } catch(error){tasks=[];records=[];backendVersionId='';render();notify(error.message||'MES数据加载失败')}
@@ -29,7 +36,19 @@
   function open(){ensure();buildTasks();const current=$('#resultVersionLabel')?.textContent||'';if(current!=='当前采纳版本'){notify('历史版本仅供查看，不能推送 MES');return}$('#mesMask').classList.add('show');$('#mesPushCenter').classList.add('show');render()}
   function close(){$('#mesMask')?.classList.remove('show');$('#mesPushCenter')?.classList.remove('show');$('#mesConfirm')?.classList.remove('show')}
   function validate(){const list=tasks.filter(t=>selected.has(t.id)&&t.status!=='pushed');if(!list.length){notify('请先选择待推送、失败或变更任务');return}pendingPush=list;const valid=list.filter(t=>t.valid),blocked=list.filter(t=>!t.valid);$('#mesConfirmBody').innerHTML=`<div class="mes-confirm-summary"><div><span>已选择</span><b>${list.length}</b></div><div><span>通过校验</span><b>${valid.length}</b></div><div><span>新增 CREATE</span><b>${valid.filter(t=>t.operation==='CREATE').length}</b></div><div><span>校验阻断</span><b>${blocked.length}</b></div></div><div class="mes-check-list"><div><span>当前正式采用版本</span><b class="ok">${esc(source().version)} · 通过</b></div><div><span>订单、工序、设备、数量和时间窗</span><b class="ok">必填字段完整</b></div><div><span>生产订单号与设备编码映射</span><b class="ok">通过</b></div>${blocked.map(t=>`<div><span>${t.order} / ${t.process}</span><b class="bad">${esc(t.reason)}</b></div>`).join('')}</div><div class="mes-idempotent">网络重试和重复点击不会在 MES 重复建单。系统使用“APS任务ID＋排程版本”作为幂等唯一键；已推送且计划未变化的任务不允许再次 CREATE。</div>`;$('#mesConfirm').classList.add('show');$('#mesConfirmPush').disabled=!valid.length}
-  async function commit(){const valid=pendingPush.filter(t=>t.valid);if(!valid.length)return;try{const result=await window.BZApi.mesPush({scheduleVersionId:backendVersionId,batchId:`PUSH-${Date.now()}`,taskIds:valid.map(t=>t.id)});await window.BZBackendHydration?.refresh?.();await loadBackend();selected.clear();pendingPush=[];$('#mesConfirm').classList.remove('show');tab='pushed';render();notify(`MES已接收 ${result.success||0} 条设备工序任务`)}catch(error){notify(error.message||'MES推送失败')}}
+  let pushing=false;
+  async function commit(){
+    if(pushing)return;
+    const valid=pendingPush.filter(t=>t.valid);if(!valid.length)return;
+    pushing=true;$('#mesConfirmPush').disabled=true;
+    try{
+      const result=await window.BZApi.mesPush({scheduleVersionId:backendVersionId,batchId:`PUSH-${Date.now()}`,taskIds:valid.map(t=>t.id)});
+      await window.BZBackendHydration?.refresh?.();await loadBackend();selected.clear();pendingPush=[];
+      $('#mesConfirm').classList.remove('show');tab=result.failed?'failed':'pushed';render();
+      notify(`MES已确认 ${result.success||0} 条，未确认或拒绝 ${result.failed||0} 条${result.compensationRequired?'，请到接口补偿队列核对':''}`);
+    }catch(error){notify(error.message||'MES推送失败')}
+    finally{pushing=false;$('#mesConfirmPush').disabled=false}
+  }
   function bindSurface(){$('#mesClose').onclick=close;$('#mesMask').onclick=close;$$('#mesTabs button').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;selected.clear();render()});$('#mesSearch').oninput=render;$('#mesDevice').onchange=render;$('#mesOperation').onchange=render;$('#mesReset').onclick=()=>{$('#mesSearch').value='';$('#mesDevice').value='';$('#mesOperation').value='';render()};$('#mesSelectAll').onchange=e=>{filtered().filter(t=>t.status!=='pushed').forEach(t=>e.target.checked?selected.add(t.id):selected.delete(t.id));render()};$('#mesRetry').onclick=()=>{selected=new Set(tasks.filter(t=>t.status==='failed').map(t=>t.id));tab='failed';render()};$('#mesValidate').onclick=validate;$('#mesConfirmCancel').onclick=()=>$('#mesConfirm').classList.remove('show');$('#mesConfirmPush').onclick=commit;const devs=[...new Set(tasks.map(t=>t.device))];$('#mesDevice').innerHTML='<option value="">全部设备</option>'+devs.map(d=>`<option>${d}</option>`).join('')}
   function updateEntry(){const current=$('#resultVersionLabel')?.textContent||'',allowed=current==='当前采纳版本';$('#pushMesBtn').disabled=!allowed;$('#pushMesBtn').title=allowed?'将当前正式采用版本推送至MES':'历史版本不能推送MES'}
   function statusForTask(task){buildTasks();const hit=tasks.find(t=>t.order===task?.order&&t.process===task?.process&&t.device===task?.device)||tasks.find(t=>t.order===task?.order&&t.process===task?.process);return hit?.status||'pending'}

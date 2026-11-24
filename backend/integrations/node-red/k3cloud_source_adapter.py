@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -23,6 +25,33 @@ import requests
 
 class K3Error(RuntimeError):
     pass
+
+
+class K3SyncDeadlineExceeded(K3Error):
+    """The bounded full snapshot budget was exhausted."""
+
+
+_FULL_SYNC_LOCK = threading.Lock()
+
+
+def _report_sync_failure(batch_id: str | None, message: str) -> None:
+    """Best-effort immediate failure callback; the source must stay fail-closed."""
+    batch = str(batch_id or '').strip()
+    base = os.getenv('APS_BASE_URL', '').strip().rstrip('/')
+    token = os.getenv('APS_TOKEN', '').strip()
+    if not batch or not base or not token:
+        return
+    try:
+        requests.post(
+            f'{base}/api/v1/integration/erp/k3/full-sync/{quote(batch, safe="")}/failure',
+            headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+            json={'message': str(message)[:500]},
+            timeout=(1.0, 3.0),
+        )
+    except requests.RequestException:
+        # The original source error is already returned to Node-RED; a
+        # callback failure must never hide it or keep the adapter alive.
+        return
 
 
 def _source_request_authorized(authorization: str | None, expected: str | None = None) -> bool:
@@ -70,18 +99,58 @@ class K3Client:
         self.user = os.getenv("K3_USERNAME", "").strip()
         self.password = os.getenv("K3_PASSWORD", "")
         self.lcid = int(os.getenv("K3_LCID", "2052"))
-        self.timeout = float(os.getenv("K3_TIMEOUT_SECONDS", "60"))
+        # K3Cloud can accept a TCP connection and then stall during login or
+        # a large query. Keep connect and read timeouts separate so a dead
+        # source fails quickly while a legitimate response has enough time.
+        self.connect_timeout = float(os.getenv("K3_CONNECT_TIMEOUT_SECONDS", "10"))
+        self.timeout = float(os.getenv("K3_TIMEOUT_SECONDS", "120"))
+        self.retries = max(0, int(os.getenv("K3_REQUEST_RETRIES", "2")))
+        self.retry_backoff = max(0.0, float(os.getenv("K3_RETRY_BACKOFF_SECONDS", "1.5")))
+        self.deadline = time.monotonic() + max(
+            30.0, float(os.getenv("K3_FULL_SYNC_DEADLINE_SECONDS", "450"))
+        )
         self.session = requests.Session()
         self.sid = ""
         self.source_updated_at = datetime.now(timezone.utc).isoformat()
 
+    def _remaining(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise K3SyncDeadlineExceeded("K3 全量同步超过总时限，已停止继续读取")
+        return remaining
+
     def _post(self, path: str, payload: dict, headers: dict | None = None) -> Any:
-        response = self.session.post(self.base + path, json=payload, headers=headers or {"Content-Type": "text/json"}, timeout=self.timeout)
-        response.raise_for_status()
-        try:
-            return response.json()
-        except ValueError as exc:
-            raise K3Error(f"K3 返回非 JSON: HTTP {response.status_code}") from exc
+        request_headers = headers or {"Content-Type": "text/json"}
+        attempts = self.retries + 1
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            remaining = self._remaining()
+            try:
+                response = self.session.post(
+                    self.base + path,
+                    json=payload,
+                    headers=request_headers,
+                    timeout=(min(self.connect_timeout, remaining), min(self.timeout, remaining)),
+                )
+                # Retry transient gateway/server failures. Client errors
+                # (bad credentials, form or filter) are deterministic and
+                # should be reported immediately.
+                response.raise_for_status()
+                try:
+                    return response.json()
+                except ValueError as exc:
+                    raise K3Error(f"K3 返回非 JSON: HTTP {response.status_code}") from exc
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                last_error = exc
+            except requests.HTTPError as exc:
+                last_error = exc
+                status = exc.response.status_code if exc.response is not None else 0
+                if status < 500 and status != 429:
+                    raise
+            if attempt < attempts - 1:
+                time.sleep(min(self.retry_backoff * (attempt + 1), self._remaining()))
+        detail = str(last_error)[:240] if last_error else "未知网络错误"
+        raise K3Error(f"K3Cloud 请求失败（已重试 {self.retries} 次）：{detail}") from last_error
 
     def login(self) -> None:
         missing = [name for name, value in (
@@ -301,12 +370,39 @@ def _merge_resource(resources: dict[str, dict], item: dict, product_code: str, p
         product_ids.append(product_code)
 
 
+def _normalize_processes(processes: list[dict], route_key: object) -> list[dict]:
+    """Make route operation sequence numbers unique for APS persistence.
+
+    K3 routes may contain parallel or duplicated displayed sequence numbers.
+    APS uses ``(routeId, sequenceNo)`` as a unique key, so retain source order
+    and advance only the later colliding rows.  Source operation code/name
+    remain unchanged for MES matching.
+    """
+    used: set[int] = set()
+    next_sequence = 1
+    for process in processes:
+        try:
+            sequence = int(process.get("sequenceNo") or next_sequence)
+        except (TypeError, ValueError):
+            sequence = next_sequence
+        sequence = max(sequence, 1)
+        while sequence in used:
+            sequence += 1
+        used.add(sequence)
+        next_sequence = max(next_sequence, sequence + 1)
+        process["sequenceNo"] = sequence
+        process["processId"] = f"{route_key}-{process.get('processCode') or 'P'}-{sequence}"
+    return processes
+
+
 def _optional_query(client: K3Client, form_id: str, fields: str, limit: int) -> list:
     """Query an optional K3 table without making absent modules fatal."""
     if not form_id:
         return []
     try:
         return client.query(form_id, fields, limit=limit)
+    except K3SyncDeadlineExceeded:
+        raise
     except Exception:
         return []
 
@@ -346,6 +442,8 @@ def _sales_demand_customers(client: K3Client, order_rows: list, limit: int) -> d
                 filters=[{"Left": "(", "FieldName": "FBillNo", "Compare": "67", "Value": ref, "Right": ")", "Logic": "0"}],
                 limit=1,
             )
+        except K3SyncDeadlineExceeded:
+            raise
         except Exception:
             continue
         if exact and isinstance(exact[0], list) and len(exact[0]) >= 4 and exact[0][2]:
@@ -416,6 +514,11 @@ def build_payload() -> dict:
     material_rows: dict[str, dict] = {}
     customers: dict[str, dict] = {}
     orders: list[dict] = []
+    # K3 can return several requirement lines with the same production-order
+    # header and material (for example, one line per sales demand).  The APS
+    # contract needs a unique row key, while MES matching continues to use the
+    # human-facing order number, material and process fields below.
+    order_id_occurrences: dict[str, int] = {}
     unmapped_customer_orders: list[str] = []
     excluded_status_counts: dict[str, int] = {}
     excluded_bill_type_count = 0
@@ -474,12 +577,21 @@ def build_payload() -> dict:
             "customerGrade": "C",
             "sourceUpdateTime": now,
         })
+        base_order_id = f"{fid}-{product_code}"
+        occurrence = order_id_occurrences.get(base_order_id, 0)
+        order_id_occurrences[base_order_id] = occurrence + 1
+        order_id = base_order_id if occurrence == 0 else f"{base_order_id}-{occurrence + 1}"
+        line_base = sales_demand_no or "LINE"
+        order_line_no = f"{line_base}-{product_code}"
+        if occurrence:
+            order_line_no = f"{order_line_no}-{occurrence + 1}"
         orders.append({
             # Keep the source identifiers themselves as the APS key.  FID is
             # included only to distinguish multiple product lines sharing one
             # production-order number; no transport prefix is added.
-            "orderId": f"{fid}-{product_code}",
+            "orderId": order_id,
             "orderNo": str(order_no),
+            "orderLineNo": order_line_no,
             "businessStatus": business_status,
             "businessStatusName": K3_MO_BUSINESS_STATUSES.get(business_status, business_status),
             "documentStatus": str(status or ''),
@@ -510,6 +622,7 @@ def build_payload() -> dict:
     )
     route_rows = _optional_query(client, route_form, route_fields, int(os.getenv("K3_MAX_ROUTE_ROWS", str(max_rows * 3))))
     route_by_product: dict[str, list] = {}
+    bom_sync_errors: list[dict[str, str]] = []
     for row in route_rows:
         if not isinstance(row, list) or len(row) < 5:
             continue
@@ -518,18 +631,34 @@ def build_payload() -> dict:
             route_by_product.setdefault(material_code, []).append(row)
 
     for product_code, product in products.items():
-        bom_rows = client.query("ENG_BOM", "FID,FNumber,FName,FMaterialId.FNumber,FMaterialId.FName,FDocumentStatus", [{"Left": "(", "FieldName": "FMaterialId.FNumber", "Compare": "67", "Value": product_code, "Right": ")", "Logic": "0"}], limit=1)
+        # A malformed or unavailable BOM for one product must not invalidate
+        # the complete ERP snapshot.  K3 installations occasionally return a
+        # parser error for particular material numbers; retain the product so
+        # APS can show the missing-data gate and let the other orders sync.
+        bom_rows = []
+        try:
+            bom_rows = client.query("ENG_BOM", "FID,FNumber,FName,FMaterialId.FNumber,FMaterialId.FName,FDocumentStatus", [{"Left": "(", "FieldName": "FMaterialId.FNumber", "Compare": "67", "Value": product_code, "Right": ")", "Logic": "0"}], limit=1)
+        except K3SyncDeadlineExceeded:
+            raise
+        except Exception as exc:
+            bom_sync_errors.append({'productCode': product_code, 'stage': 'query', 'error': str(exc)[:240]})
         if bom_rows:
-            bom_id, bom_no = bom_rows[0][0], bom_rows[0][1]
-            bom = client.view("ENG_BOM", {"Id": str(bom_id)})
-            source_time = _iso(bom.get("ModifyDate"), now)
-            product["sourceUpdateTime"] = source_time
-            product["bomVersion"] = str(bom_no)
-            items = [_bom_item(row) for row in (bom.get("TreeEntity") or []) if isinstance(row, dict) and (row.get("MATERIALIDCHILD") or row.get("MATERIALIDCHILD_Id"))]
-            product["bom"] = {"items": items}
-            for item in items:
-                material_rows[item["materialCode"]] = {"materialId": item["materialId"], "materialCode": item["materialCode"], "materialName": item["materialName"], "availableQuantity": item["availableQuantity"], "unit": item["unit"], "sourceUpdateTime": source_time}
-        else:
+            try:
+                bom_id, bom_no = bom_rows[0][0], bom_rows[0][1]
+                bom = client.view("ENG_BOM", {"Id": str(bom_id)})
+                source_time = _iso(bom.get("ModifyDate"), now)
+                product["sourceUpdateTime"] = source_time
+                product["bomVersion"] = str(bom_no)
+                items = [_bom_item(row) for row in (bom.get("TreeEntity") or []) if isinstance(row, dict) and (row.get("MATERIALIDCHILD") or row.get("MATERIALIDCHILD_Id"))]
+                product["bom"] = {"items": items}
+                for item in items:
+                    material_rows[item["materialCode"]] = {"materialId": item["materialId"], "materialCode": item["materialCode"], "materialName": item["materialName"], "availableQuantity": item["availableQuantity"], "unit": item["unit"], "sourceUpdateTime": source_time}
+            except K3SyncDeadlineExceeded:
+                raise
+            except Exception as exc:
+                bom_sync_errors.append({'productCode': product_code, 'stage': 'view', 'error': str(exc)[:240]})
+                bom_rows = []
+        if not bom_rows:
             # Keep the product in the synchronized snapshot even when K3 has
             # no BOM for it; the route/quality gate will block scheduling.
             bom = {}
@@ -546,6 +675,8 @@ def build_payload() -> dict:
                     route_view = client.view(route_form, {"Id": str(route_row[0])})
                     candidate_processes, candidate_resources = _route_processes(route_view)
                     if candidate_processes:
+                        route_key = f"{route_view.get('Id') or route_row[0]}-{product_code}"
+                        candidate_processes = _normalize_processes(candidate_processes, route_key)
                         processes = candidate_processes
                         route_views[product_code] = route_view
                         for resource in candidate_resources:
@@ -554,6 +685,8 @@ def build_payload() -> dict:
                                     _merge_resource(resource_rows, resource, product_code, process.get("processCode", ""))
                         route_source = "K3_ENG_Route"
                         break
+                except K3SyncDeadlineExceeded:
+                    raise
                 except Exception:
                     continue
         if not processes:
@@ -566,12 +699,22 @@ def build_payload() -> dict:
                     # number into a fake operation code.
                     continue
                 processes.append({"processId": f"{bom_id}-{code}", "processCode": code, "processName": _first(operation.get("Name")) or code, "sequenceNo": int(process.get("Seq") or len(processes) + 1), "required": True, "standardDuration": 0, "durationUnit": "minute", "constraints": {"durationSource": "K3_STANDARD_TIME_MISSING", "sourceOperationId": operation.get("Id")}})
+            processes = _normalize_processes(processes, f"{bom_id}-{product_code}")
             route_source = "K3_ENG_BOM.T_ENG_BOMgxmx" if processes else ""
         if processes or bom_rows:
             route_row = (route_by_product.get(product_code) or [None])[0]
-            route_code = str((route_row[1] if route_row and len(route_row) > 1 else None) or bom_no)
+            source_route_id = str((route_views.get(product_code) or {}).get("Id") or (route_row[0] if route_row else bom_id))
+            source_route_code = str((route_row[1] if route_row and len(route_row) > 1 else None) or bom_no)
+            # K3 route/BOM numbers are reusable across products, while APS
+            # enforces uniqueness on (routeCode, routeVersion).  Scope the
+            # stored code to both the source route and product just as the
+            # route id above (a displayed BOM number can also be reused).
+            route_code = f"{source_route_code}-{source_route_id}-{product_code}"
             source_time = _iso((route_views.get(product_code) or {}).get("ModifyDate"), product.get("sourceUpdateTime") or now)
-            route_id = str((route_views.get(product_code) or {}).get("Id") or (route_row[0] if route_row else bom_id))
+            # A single K3 route master can be referenced by several products;
+            # APS route rows are product-scoped, so include the product in the
+            # stable key to avoid merging their operation sets.
+            route_id = f"{source_route_id}-{product_code}"
             routes.append({"routeId": route_id, "routeCode": route_code, "routeVersion": "1", "productId": product_code, "sourceUpdateTime": source_time, "name": str((route_views.get(product_code) or {}).get("Name") or route_code), "category": "K3Cloud", "products": [product_code], "orders": [str(x["orderNo"]) for x in orders if x["productId"] == product_code], "structure": [x["processName"] for x in processes], "processes": processes, "source": route_source, **_bom_route_metadata(bom)})
     inventory = []
     try:
@@ -579,6 +722,8 @@ def build_payload() -> dict:
         for row in inv_rows:
             if isinstance(row, list) and len(row) >= 6:
                 material_rows.setdefault(str(row[0]), {"materialId": str(row[0]), "materialCode": str(row[0]), "materialName": row[1] or str(row[0]), "availableQuantity": float(row[5] or 0), "unit": row[4] or "件", "sourceUpdateTime": now})
+    except K3SyncDeadlineExceeded:
+        raise
     except K3Error:
         pass
     # Readiness lines use BOM quantities and live stock rows when available.
@@ -626,6 +771,8 @@ def build_payload() -> dict:
             continue
         try:
             detail = client.view(shift_form, {"Id": str(row[0])})
+        except K3SyncDeadlineExceeded:
+            raise
         except Exception:
             continue
         slices = []
@@ -666,7 +813,7 @@ def build_payload() -> dict:
     # orders in this batch and expose the skipped source documents in the
     # diagnostics so Node-RED/APS can report the data-quality gap.
     process_count = sum(len(route.get("processes") or []) for route in routes)
-    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
+    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -677,6 +824,15 @@ class Handler(BaseHTTPRequestHandler):
         if not _source_request_authorized(self.headers.get("Authorization")):
             self.send_error(401, "Node-RED source token required")
             return
+        if not _FULL_SYNC_LOCK.acquire(blocking=False):
+            _report_sync_failure(self.headers.get('X-APS-Sync-Batch'), 'K3 全量同步正在运行，请稍后重试')
+            body = json.dumps({"error": "K3 全量同步正在运行，请稍后重试"}, ensure_ascii=False).encode()
+            self.send_response(409)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         try:
             payload = build_payload()
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -686,12 +842,15 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except Exception as exc:  # do not expose credentials or response bodies
+            _report_sync_failure(self.headers.get('X-APS-Sync-Batch'), str(exc))
             body = json.dumps({"error": str(exc)}).encode()
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        finally:
+            _FULL_SYNC_LOCK.release()
 
     def log_message(self, fmt: str, *args: Any) -> None:
         print("[k3-adapter] " + fmt % args)

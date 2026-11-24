@@ -15,43 +15,196 @@
   const searchInput = $('toolingSearchInput');
   const clearSearch = $('toolingClearSearch');
   let toastTimer = 0;
-  const backendActive=()=>!!(window.BZApi&&window.localStorage?.getItem('bz.accessToken'));
+  const backendActive=()=>!!(window.BZApi&&(window.localStorage.getItem('bz.accessToken')||window.sessionStorage.getItem('bz.accessToken')));
 
   // 主列表的关联工序与详情中的绑定关系共用同一份数据，避免出现列表与详情不一致。
-  let fixtureRelations = [];
+  let toolingLoadSeq=0;
+  let outageReadSeq=0;
+  let occupancyReadSeq=0;
+  let bindingEditor=null;
   let workshopOptions=['印刷车间','机械车间','制袋车间','包装车间'];
   const workshopSelect=(id,value='')=>`<select class="form-control" id="${id}"><option value="">请选择所属车间</option>${[...new Set([...workshopOptions,'全厂共享',value].filter(Boolean))].map(w=>`<option ${w===value?'selected':''}>${escapeHtml(w)}</option>`).join('')}</select>`;
   const sharedScope=(id,values=[])=>`<div id="${id}" class="form-tip">共享工装适用车间：${workshopOptions.map(w=>`<label><input type="checkbox" value="${w}" ${values.includes(w)?'checked':''}>${w}</label>`).join('')}</div>`;
   let processCatalog = [];
-  const fixtureRelationsSeed = tools.flatMap((tool,index)=>(tool.processes||[]).filter(process=>process&&process!=='未绑定标准工序').map((process,offset)=>({id:(index+1)*100+offset+1,toolId:tool.id,process,status:'生效'})));
   tools.forEach(tool=>{tool.unavailablePeriods=tool.unavailablePeriods||[];});
   async function loadJointPlans(){ try { const r=await window.BZApi?.request('/aps/tooling/joint-plans'); customJointPlans.splice(0,customJointPlans.length,...(r?.items||[])); } catch(e){ showToast(e.message||'联产方案加载失败'); } }
   async function loadProcesses(){ try { const r=await window.BZApi?.request('/aps/processes'); processCatalog=r?.items||[]; if(r?.workshops?.length)workshopOptions=r.workshops; } catch(e){ processCatalog=[]; showToast(e.message||'工序主数据加载失败'); } }
-  async function loadTooling(){ try { await Promise.all([loadJointPlans(),loadProcesses()]); const result=await window.BZApi?.request('/aps/tooling');
+  async function loadTooling(){ const seq=++toolingLoadSeq; try { await Promise.all([loadJointPlans(),loadProcesses()]); const result=await window.BZApi?.request('/aps/tooling?include_planned_counts=true');
     const base=result?.items||[];
-    const detailRows=await Promise.all(base.map(async t=>{const [instances,bindings,unavailable,occupancy,changes]=await Promise.all([
-      window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/instances`),window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/bindings`),window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/unavailability`),window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/occupancy`),window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/changes`)]);return {t,instances:instances?.items||[],bindings:bindings?.items||[],unavailable:unavailable?.items||[],occupancy:occupancy?.items||[],changes:changes?.items||[]};}));
-    tools=detailRows.map(({t,instances,bindings,unavailable,occupancy,changes})=>{const extra=t.j_extra_data&&typeof t.j_extra_data==='object'?t.j_extra_data:{};const statuses=s=>instances.filter(i=>String(i.c_tool_status||'').toLowerCase()===s).length;return {id:t.c_tool_id,code:t.c_tool_code,name:t.c_tool_name,type:t.c_tool_type||'通用工装',spec:t.c_specification||'',workshop:t.c_workshop_code||'',location:t.c_location||'',mode:extra.mode||'数量型',total:Number(t.n_total_quantity)||instances.length,available:instances.length?statuses('available'):Number(t.n_available_quantity)||0,planned:occupancy.length,actual:instances.filter(i=>['occupied','actual','实际占用'].includes(String(i.c_tool_status))).length,repair:instances.filter(i=>['repair','unavailable','不可用','维修'].includes(String(i.c_tool_status))).length,calibration:instances.filter(i=>['calibration','待校准'].includes(String(i.c_tool_status))).length,processes:bindings.map(b=>b.c_process_code||b.c_process_name).filter(Boolean),bindings,instances,occupancy,changes,changeover:Number(t.n_changeover_minutes)||0,status:({available:'正常',maintenance:'维修',unavailable:'不可用',frozen:'冻结'}[String(t.c_tool_status||'').toLowerCase()]||t.c_tool_status||'正常'),allowedWorkshops:extra.allowedWorkshops||[],source:extra.simulated?'APS模拟资源':'APS本地配置',sync:'本地已保存',calibrationRequired:instances.some(i=>i.d_calibration_due_time),deviceScope:extra.deviceScope||'',products:Array.isArray(extra.products)?extra.products:[],unavailablePeriods:unavailable.map(u=>({id:u.c_unavailable_id,start:String(u.d_start_time||'').replace('T',' ').slice(0,16),end:String(u.d_end_time||'').replace('T',' ').slice(0,16),reason:u.c_reason||'',instanceId:u.c_tool_instance_id})),note:extra.note||''};});
-    categories=[...new Set(tools.map(t=>t.type).filter(Boolean))];fixtureRelations=tools.flatMap(tool=>(tool.bindings||[]).map(b=>({id:b.c_binding_id,toolId:tool.id,process:b.c_process_code||b.c_process_name,status:b.c_status==='active'?'生效':b.c_status})));syncToolProcessFields();syncCategoryOptions();render();
-  } catch(error){tools=[];fixtureRelations=[];categories=[];render();showToast(error.message||'工装数据加载失败');} }
+    const detailRows=await Promise.all(base.map(async t=>{const [instances,bindings,unavailable]=await Promise.all([
+      window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/instances`),window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/bindings`),window.BZApi.request(`/aps/tooling/${encodeURIComponent(t.c_tool_id)}/unavailability?include_impacts=false`)]);return {t,instances:instances?.items||[],bindings:bindings?.items||[],unavailable:unavailable?.items||[]};}));
+    if(seq!==toolingLoadSeq)return;
+    tools=detailRows.map(({t,instances,bindings,unavailable})=>{const extra=t.j_extra_data&&typeof t.j_extra_data==='object'?t.j_extra_data:{};const statuses=s=>instances.filter(i=>String(i.c_tool_status||'').toLowerCase()===s).length;return {id:t.c_tool_id,code:t.c_tool_code,name:t.c_tool_name,type:t.c_tool_type||'通用工装',spec:t.c_specification||'',workshop:t.c_workshop_code||'',location:t.c_location||'',mode:extra.mode||'数量型',total:Number(t.n_total_quantity)||instances.length,available:instances.length?statuses('available'):Number(t.n_available_quantity)||0,planned:Number(t.planned_count||0),actual:instances.filter(i=>['occupied','actual','实际占用'].includes(String(i.c_tool_status))).length,repair:instances.filter(i=>['repair','unavailable','不可用','维修'].includes(String(i.c_tool_status))).length,calibration:instances.filter(i=>['calibration','待校准'].includes(String(i.c_tool_status))).length,processes:bindings.map(b=>b.c_process_code||b.c_process_name).filter(Boolean),bindings,instances,priority:extra.priority||'主用',changeover:Number(t.n_changeover_minutes)||0,participatesInAps:extra.participatesInAps!==false,status:({available:'正常',maintenance:'维修',unavailable:'不可用',frozen:'冻结'}[String(t.c_tool_status||'').toLowerCase()]||t.c_tool_status||'正常'),allowedWorkshops:extra.allowedWorkshops||[],source:extra.simulated?'APS模拟资源':'APS本地配置',sync:'本地已保存',calibrationRequired:instances.some(i=>i.d_calibration_due_time),deviceScope:extra.deviceScope||'',products:Array.isArray(extra.products)?extra.products:[],unavailablePeriods:unavailable.map(outagePeriod),note:extra.note||''};});
+    categories=[...new Set(tools.map(t=>t.type).filter(Boolean))];
+    if(state.currentTool)state.currentTool=tools.find(tool=>tool.id===state.currentTool.id)||null;
+    syncCategoryOptions();render();
+    if(state.currentTool&&['applicability','availability','occupancy','logs'].includes(state.currentTab))renderDrawerBody();
+    if(state.currentTool&&state.currentTab==='availability')refreshOutages(state.currentTool);
+  } catch(error){if(seq!==toolingLoadSeq)return;tools=[];categories=[];render();showToast(error.message||'工装数据加载失败');} }
+
 
   async function persistToolState(tool, overrides={}){
-    if(!backendActive()) return;
-    const next={...tool,...overrides};
-    await window.BZApi.request(`/aps/tooling/${encodeURIComponent(next.id)}`,{method:'PUT',body:JSON.stringify({
-      workshop:next.workshop,status:next.status,available:Number(next.available||0),total:Number(next.total||0),changeover:Number(next.changeover||0),processes:fixtureRelations.filter(r=>String(r.toolId)===String(next.id)).map(r=>r.process),
-      extra:{allowedWorkshops:next.allowedWorkshops||[],products:next.products||[],unavailablePeriods:next.unavailablePeriods||[],deviceScope:next.deviceScope||'',note:next.note||''}
-    })});
+    const {products,...payload}=overrides;
+    if(products)payload.extra={products};
+    await window.BZApi.request(`/aps/tooling/${encodeURIComponent(tool.id)}`,{method:'PUT',body:JSON.stringify(payload)});
   }
 
-  function syncToolProcessFields(){
-    tools.forEach(tool=>{
-      tool.processes=fixtureRelations.filter(relation=>relation.toolId===tool.id).map(relation=>relation.process);
-    });
+  function processLabel(code,name){
+    return name&&code!==name?`${code} · ${name}`:code;
   }
-  syncToolProcessFields();
   function escapeHtml(value){
     return String(value == null ? '' : value).replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+  }
+
+  function localMinute(value){
+    const date=new Date(value);
+    const pad=n=>String(n).padStart(2,'0');
+    return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function outagePeriod(row){
+    return {id:row.c_unavailable_id,start:row.d_start_time,end:row.d_end_time,
+      instanceId:row.c_tool_instance_id,reason:row.c_reason,affectedTasks:row.affectedTasks};
+  }
+
+  async function refreshOutages(tool){
+    const seq=++outageReadSeq;
+    try{
+      const data=await window.BZApi.request(`/aps/tooling/${encodeURIComponent(tool.id)}/unavailability`);
+      if(seq!==outageReadSeq||state.currentTool!==tool)return;
+      tool.unavailablePeriods=data.items.map(outagePeriod);
+      if(state.currentTab==='availability')renderDrawerBody();
+      render();
+    }catch(error){if(seq===outageReadSeq)showToast(error.message||'工装停用时段刷新失败');}
+  }
+
+  const toolingClock=new Intl.DateTimeFormat('sv-SE',{
+    timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
+  });
+
+  function showChanges(tool,body){
+    body.innerHTML = `<div class="section-title">变更记录</div>
+      <ol class="log-list tooling-history" aria-label="变更记录"></ol>
+      <div class="tooling-history-status" role="status"></div>`;
+    const list=body.querySelector('.tooling-history'),footer=body.querySelector('.tooling-history-status');
+    let cursor=null;
+    function button(label){
+      const btn=document.createElement('button');
+      btn.type='button';btn.className='table-action';btn.textContent=label;
+      btn.onclick=readPage;footer.replaceChildren(btn);
+    }
+    async function readPage(){
+      footer.textContent='正在读取变更记录…';
+      const query=new URLSearchParams({limit:'50',include_snapshots:'false'});
+      if(cursor)query.set('cursor',cursor);
+      try{
+        const page=await window.BZApi.request(`/aps/tooling/${encodeURIComponent(tool.id)}/changes?${query}`);
+        if(!list.isConnected||state.currentTool!==tool)return;
+        const entries=page.items.map(item=>`<li class="log-item">
+          <div class="log-time"><time datetime="${escapeHtml(item.d_create_time)}">${escapeHtml(toolingClock.format(new Date(item.d_create_time)))}</time> · ${escapeHtml(item.actor)}</div>
+          <p class="log-content">${escapeHtml(item.summary)}</p></li>`).join('');
+        list.insertAdjacentHTML('beforeend',entries);
+        cursor=page.nextCursor;
+        if(cursor)button('加载更早记录');
+        else footer.textContent=list.childElementCount?'':'暂无工装变更记录';
+      }catch(error){
+        if(!list.isConnected||state.currentTool!==tool)return;
+        button('重试');
+        footer.prepend(document.createTextNode((error.message||'变更记录读取失败')+' '));
+      }
+    }
+    readPage();
+  }
+
+  function occupancyPeriod(start,end){
+    const from=toolingClock.format(new Date(start)),to=toolingClock.format(new Date(end));
+    const sameDay=from.slice(0,10)===to.slice(0,10),sameYear=from.slice(0,4)===to.slice(0,4);
+    return {full:`${from} — ${to}（北京时间，含准备）`,
+      text:`${sameYear?from.slice(5):from}—${sameDay?to.slice(11):sameYear?to.slice(5):to}`};
+  }
+
+  function occupancyRows(items){
+    const tasks=new Map();
+    for(const item of items){
+      let task=tasks.get(item.c_task_id);
+      if(!task){task={item,instances:new Set()};tasks.set(item.c_task_id,task)}
+      task.instances.add(item.c_tool_instance_id);
+    }
+    return [...tasks.values()].map(({item,instances})=>{
+      const period=occupancyPeriod(item.d_occupied_start_time,item.d_plan_end_time);
+      const version=item.c_schedule_version_no||item.c_schedule_version_id;
+      const order=item.c_order_no||item.c_order_id;
+      const label=item.order_display_line?`${order}-${String(item.order_display_line).padStart(2,'0')}`:order;
+      const candidate=item.c_schedule_status==='candidate';
+      const status=candidate?'已预排':({running:'占用中',in_progress:'占用中',paused:'已暂停',dispatched:'已下发'}[item.c_task_status]||'已锁定');
+      const cells=[version,label,item.c_process_name||item.c_process_code||'—',item.c_resource_code||item.c_resource_id||'设备待分配'];
+      return `<tr>${cells.map(value=>`<td title="${escapeHtml(value)}">${escapeHtml(value)}</td>`).join('')}
+        <td title="${escapeHtml(period.full)}">${escapeHtml(period.text)}</td><td>${instances.size} 件</td>
+        <td><span class="mini-tag ${candidate?'':'green'}" title="${candidate?'候选排产版本':'正式排产版本'}">${status}</span></td></tr>`;
+    }).join('');
+  }
+
+  async function showOccupancy(tool,body){
+    const seq=++occupancyReadSeq;
+    body.innerHTML=`<div class="section-title">未来排产占用</div>
+      <div class="tool-occupancy-wrap"><table class="mini-table tool-occupancy-table"><thead><tr>
+      <th>排产版本</th><th>工单/子批次</th><th>工序</th><th>设备</th><th title="北京时间，含工装准备时间">占用时间</th><th title="该任务分配的本工装实例数">占用数量</th><th>状态</th>
+      </tr></thead><tbody><tr><td colspan="7" class="empty-selection">正在读取排产占用…</td></tr></tbody></table></div>`;
+    const rows=body.querySelector('tbody');
+    try{
+      const data=await window.BZApi.request(`/aps/tooling/${encodeURIComponent(tool.id)}/occupancy?include_preplans=true`);
+      if(seq!==occupancyReadSeq||!rows.isConnected||state.currentTool!==tool)return;
+      rows.innerHTML=occupancyRows(data.items)||'<tr><td colspan="7" class="empty-selection">该工装暂无未来排产占用记录</td></tr>';
+    }catch(error){
+      if(seq!==occupancyReadSeq||!rows.isConnected||state.currentTool!==tool)return;
+      rows.innerHTML=`<tr><td colspan="7" class="empty-selection">${escapeHtml(error.message||'排产占用加载失败')} <button type="button" class="action-link" data-drawer-action="retry-occupancy">重试</button></td></tr>`;
+    }
+  }
+
+  function availableForAps(tool){
+    if(!tool.participatesInAps||!['正常','紧张','ready','就绪','可用'].includes(tool.status))return 0;
+    const now=Date.now();
+    const active=tool.unavailablePeriods.filter(p=>Date.parse(p.start)<=now&&now<Date.parse(p.end));
+    return tool.instances.filter(i=>['available','ready','正常','就绪','可用'].includes(i.c_tool_status)
+      &&(!i.d_calibration_due_time||Date.parse(i.d_calibration_due_time)>now)
+      &&!active.some(p=>!p.instanceId||p.instanceId===i.c_tool_instance_id)).length;
+  }
+
+  function affectedTaskList(tasks){
+    if(!tasks)return '';
+    if(!tasks.length)return '<div class="time-sub">此时段没有受影响的排产任务</div>';
+    const rows=tasks.map(t=>`<li>${escapeHtml(t.orderNo||t.taskId)} · ${escapeHtml(t.processName||'工序未登记')} · ${t.versionStatus==='formal'?'正式':'预排'} ${escapeHtml(t.versionNo)} · ${escapeHtml(t.taskId)}${t.possible?'（实例待核实）':''}</li>`).join('');
+    return `<details class="tooling-outage-impact"><summary>受影响任务 ${tasks.length} 项</summary><ul>${rows}</ul></details>`;
+  }
+
+  function openOutageEditor(tool){
+    const choices=tool.instances.map(i=>`<option value="${escapeHtml(i.c_tool_instance_id)}">${escapeHtml(i.c_instance_code)}</option>`).join('');
+    openModal('设置 APS 本地不可用时段','add-unavailable',`<div class="form-grid">
+      <div class="form-row full"><label class="form-label" for="unavailableInstance">停用范围</label><select class="form-control" id="unavailableInstance"><option value="">此工装的全部实例</option>${choices}</select></div>
+      <div class="form-row"><label class="form-label" for="unavailableStart">停用开始时间</label><input class="form-control" id="unavailableStart" type="datetime-local" value="${localMinute(Date.now())}"></div>
+      <div class="form-row"><label class="form-label" for="unavailableEnd">恢复可用时间</label><input class="form-control" id="unavailableEnd" type="datetime-local"></div>
+      <div class="form-row full"><label class="form-label" for="unavailableReason">原因</label><select class="form-control" id="unavailableReason"><option>工装故障</option><option>临时冻结</option><option>计划外借</option><option>其他排产限制</option></select></div>
+      </div><div class="form-tip" id="unavailableImpact" aria-live="polite">选择恢复可用时间后可查看受影响任务。</div>`);
+    const impact=$('unavailableImpact');
+    let revision=0;
+    async function preview(){
+      const token=++revision;
+      const payload=outageInput();
+      if(!payload){impact.textContent='结束时间须晚于开始时间。';return;}
+      impact.textContent='正在检查已排任务…';
+      try{
+        const data=await window.BZApi.request(`/aps/tooling/${encodeURIComponent(tool.id)}/unavailability/preview`,{method:'POST',body:JSON.stringify(payload)});
+        if(token===revision)impact.innerHTML=affectedTaskList(data.affectedTasks);
+      }catch(error){if(token===revision)impact.textContent=error.message||'受影响任务查询失败';}
+    }
+    ['unavailableStart','unavailableEnd','unavailableInstance'].forEach(id=>$(id).addEventListener('change',preview));
+  }
+
+  function outageInput(){
+    const start=new Date($('unavailableStart').value),end=new Date($('unavailableEnd').value);
+    if(!(end>start))return null;
+    return {startTime:start.toISOString(),endTime:end.toISOString(),
+      instanceId:$('unavailableInstance').value||null,reason:$('unavailableReason').value};
   }
 
   function showToast(message){
@@ -90,7 +243,7 @@
     const rows = data.slice(start,start+state.pageSize);
     tbody.innerHTML = rows.map((tool,index) => {
       const selected = state.selected.has(tool.id);
-      const boundProcesses = fixtureRelations.filter(relation=>relation.toolId===tool.id).map(relation=>relation.process);
+      const boundProcesses = tool.processes;
       const extraProcess = boundProcesses.length > 1 ? `<div class="process-more">另 ${boundProcesses.length-1} 项</div>` : '';
       return `<tr data-id="${tool.id}" class="${selected?'selected':''}">
         <td class="col-check"><input class="table-check row-check" type="checkbox" data-id="${tool.id}" ${selected?'checked':''}></td>
@@ -98,8 +251,8 @@
         <td><div class="tool-code">${escapeHtml(tool.code)}</div><div class="tool-name">${escapeHtml(tool.name)}</div></td>
         <td><div>${escapeHtml(tool.type)}</div><div class="subtle">${escapeHtml(tool.spec)}</div></td>
         <td><span class="mode-pill ${tool.mode==='单件型'?'single':''}">${escapeHtml(tool.mode)}</span></td>
-        <td><div class="count-pair"><span class="count-main">${tool.total}</span><span class="count-sep">/</span><span class="count-available">${tool.available}可用</span></div><div class="subtle">${escapeHtml(tool.workshop)}</div></td>
-        <td><div class="count-pair"><span>${tool.planned}计划</span><span class="count-sep">/</span><span>${tool.actual}实际</span></div><div class="subtle">未来占用不计入库存合计</div></td>
+        <td><div class="count-pair"><span class="count-main">${tool.total}</span><span class="count-sep">/</span><span class="count-available">${availableForAps(tool)}可排</span></div><div class="subtle">${escapeHtml(tool.workshop)}</div></td>
+        <td><div class="count-pair"><span title="正式版本中的计划占用">${tool.planned}计划</span><span class="count-sep">/</span><span>${tool.actual}实际</span></div><div class="subtle">未来占用不计入库存合计</div></td>
         <td><div class="count-pair"><span class="${tool.repair?'count-alert':''}">${tool.repair}维修</span><span class="count-sep">/</span><span class="${tool.calibration?'count-alert':''}">${tool.calibration}待校准</span></div><div class="subtle">${escapeHtml(tool.location)}</div></td>
         <td><div class="process-list"><div class="process-main">${escapeHtml(boundProcesses[0]||'未绑定')}</div>${extraProcess}</div></td>
         <td>${tool.changeover?tool.changeover+' 分钟':'不计时（需到位）'}</td>
@@ -164,6 +317,8 @@
   }
 
   function closeDrawer(){
+    state.currentTool=null;
+    ++occupancyReadSeq;
     $('toolingDrawer').classList.remove('open');
     $('toolingDrawerMask').classList.remove('open');
     $('toolingDrawer').setAttribute('aria-hidden','true');
@@ -188,24 +343,23 @@
         ${detail('管理方式',t.mode,true)}${detail('是否需要校准',t.calibrationRequired?'是':'否',true)}
         ${detail('主数据来源',t.source,true)}${detail('最后同步时间',t.sync,true)}
       </div>${sharedScope('toolSharedEdit',t.allowedWorkshops||[])}${moldFields}<div class="section-title aps-section-title">APS排产设置</div><div class="detail-grid">
-        ${detail('默认工装切换时间（分钟）',`<input class="detail-input" type="number" min="0" value="${t.changeover}">`)}
-        ${detail('是否参与APS排产',`<select class="detail-select"><option>是</option><option>否</option></select>`)}
-        ${t.type==='模具'?detail('默认使用优先级','<select class="detail-select"><option>主用</option><option>次选</option><option>备用</option></select>'):''}
+        ${detail('默认工装切换时间（分钟）',`<input class="detail-input" id="toolChangeoverEdit" type="number" min="0" step="any" value="${t.changeover}">`)}
+        ${detail('是否参与APS排产',`<select class="detail-select" id="toolApsParticipationEdit"><option value="true" ${t.participatesInAps?'selected':''}>是</option><option value="false" ${t.participatesInAps?'':'selected'}>否</option></select>`)}
+        ${t.type==='模具'?detail('默认使用优先级',`<select class="detail-select" id="toolPriorityEdit">${['主用','次选','备用'].map(value=>`<option ${value===t.priority?'selected':''}>${value}</option>`).join('')}</select>`):''}
       </div><div class="readonly-note">工装主档、工序绑定、切换时间、使用优先级和不可用时段均由 APS 本地维护并保存到数据库。</div>`;
       return;
     }
     if(state.currentTab==='quantity'){
       const metrics = [['总数量',t.total,''],['可用数量',t.available,'good'],['实际占用',t.actual,''],['不可用数量',t.repair,t.repair?'danger':''],['待校准',t.calibration,t.calibration?'warn':'']];
-      const instances = (t.instances||[]).map(i=>{const raw=String(i.c_tool_status||'available').toLowerCase();const status={available:'可用',occupied:'实际占用',actual:'实际占用',repair:'维修',unavailable:'不可用',calibration:'待校准'}[raw]||i.c_tool_status;return `<tr><td>${escapeHtml(i.c_instance_code)}</td><td><span class="instance-status ${raw}">${escapeHtml(status)}</span></td><td>${escapeHtml(i.c_workshop_code||t.location||'—')}</td><td>${escapeHtml(i.c_resource_code||'—')}</td><td>${escapeHtml(i.current_task_id||'—')}</td>${t.type==='模具'?`<td>${t.effectiveCavities??'-'} / ${t.designCavities??'-'}</td>`:''}<td>${escapeHtml(i.d_update_time||t.sync)}</td></tr>`}).join('')||'<tr><td colspan="7" class="empty-selection">暂无工装实例，请新增实例后查看实体状态</td></tr>';
+      const instances = (t.instances||[]).map(i=>{const raw=String(i.c_tool_status||'available').toLowerCase();const status={available:'可用',occupied:'实际占用',actual:'实际占用',repair:'维修',unavailable:'不可用',calibration:'待校准'}[raw]||i.c_tool_status;return `<tr><td>${escapeHtml(i.c_instance_code)}</td><td><span class="instance-status ${raw}">${escapeHtml(status)}</span></td><td>${escapeHtml(i.c_workshop_code||t.location||'—')}</td><td>${escapeHtml(i.current_resource||i.c_resource_code||'—')}</td><td>${escapeHtml(i.current_task_id||'—')}</td>${t.type==='模具'?`<td>${t.effectiveCavities??'-'} / ${t.designCavities??'-'}</td>`:''}<td>${escapeHtml(i.d_update_time||t.sync)}</td></tr>`}).join('')||'<tr><td colspan="7" class="empty-selection">暂无工装实例，请新增实例后查看实体状态</td></tr>';
       body.innerHTML = `<div class="section-title">数量与实体</div><div class="metric-grid">${metrics.map(m=>`<div class="metric-box"><div class="metric-label">${m[0]}</div><div class="metric-value ${m[2]}">${m[1]}</div></div>`).join('')}</div>
       <div class="drawer-note info"><b>数量校验：</b>总数量 = 可用 + 实际占用 + 不可用 + 待校准。计划占用表示未来时间窗，不重复计入实体状态合计。</div>
       ${t.mode==='单件型'?`<div class="section-title" style="margin-top:16px">工装实例</div><table class="mini-table"><thead><tr><th>实例编号</th><th>状态</th><th>当前区域</th><th>当前设备</th><th>当前任务</th>${t.type==='模具'?'<th>有效/设计腔数</th>':''}<th>更新时间</th></tr></thead><tbody>${instances}</tbody></table>`:`<div class="section-title" style="margin-top:16px">数量台账</div><table class="mini-table"><thead><tr><th>状态</th><th>数量</th><th>来源</th><th>更新时间</th></tr></thead><tbody><tr><td>可用</td><td>${t.available}</td><td>${t.source}</td><td>${t.sync}</td></tr><tr><td>计划占用</td><td>${t.planned}</td><td>APS排程任务</td><td>后端实时</td></tr><tr><td>实际占用</td><td>${t.actual}</td><td>工装实例台账</td><td>后端实时</td></tr><tr><td>不可用</td><td>${t.repair}</td><td>工装实例台账</td><td>后端实时</td></tr><tr><td>待校准</td><td>${t.calibration}</td><td>工装实例台账</td><td>后端实时</td></tr></tbody></table>`}`;
       return;
     }
     if(state.currentTab==='applicability'){
-      const processRelations=fixtureRelations.filter(r=>r.toolId===t.id);
-      const processCards=processRelations.map(r=>`<div class="tool-route-relation"><div><b>${escapeHtml(r.process||'未绑定工序')}</b><span>工装可用于该工序</span></div><div class="tool-route-stats"><em>${escapeHtml(r.status||'生效')}</em><button class="table-action" type="button" data-edit-process-binding="${r.id}">修改</button></div></div>`).join('');
-      body.innerHTML = `<div class="section-title">工装工序绑定 <button class="section-action" type="button" data-drawer-action="add-binding">+ 新增工序绑定</button></div>${processCards||'<div class="empty-selection compact">尚未绑定工序，请新增工序绑定。</div>'}<div class="drawer-note info"><b>绑定规则：</b>博众 APS 只维护“工装 → 工序”的适用关系；工装不绑定联产方案，也不在此维护产品产出关系。</div><div class="drawer-note"><b>排产使用：</b>排程时仅将绑定工序作为工装候选过滤条件，产品、设备和工艺顺序仍以对应基础数据为准。</div>`;
+      const processCards=t.bindings.map(row=>`<div class="tool-route-relation"><b>${escapeHtml(processLabel(row.c_process_code,row.c_process_name))}</b><div class="tool-route-stats"><em>生效</em><button class="table-action" type="button" data-edit-process-binding="${escapeHtml(row.c_binding_id)}">修改</button></div></div>`).join('');
+      body.innerHTML = `<div class="section-title">工装工序绑定 <button class="section-action" type="button" data-drawer-action="add-binding">+ 新增工序绑定</button></div>${processCards||'<div class="empty-selection compact">尚未绑定工序，请新增工序绑定。</div>'}<div class="drawer-note info"><b>绑定规则：</b>博众 APS 只维护“工装 → 工序”的适用关系；工装不绑定联产方案，也不在此维护产品产出关系。</div><div class="drawer-note"><b>排产使用：</b>工艺未指定工装时，排程从该工序已绑定的可用工装实例中选择。</div>`;
       return;
     }
     if(state.currentTab==='outputs'){
@@ -217,20 +371,21 @@
     }
     if(state.currentTab==='availability'){
       const periods=t.unavailablePeriods||[];
-      const localPeriods=periods.map((period,index)=>`<div class="time-item warn local-unavailable"><div class="time-main">${escapeHtml(period.start)}—${escapeHtml(period.end)} · APS临时不可用 <button class="time-action" data-remove-unavailable="${index}" type="button">删除</button></div><div class="time-sub">来源：APS本地 · 原因：${escapeHtml(period.reason)}</div></div>`).join('');
-      body.innerHTML = `<div class="section-title">不可用性时间段 <button class="section-action" type="button" data-drawer-action="add-unavailable">+ 设置不可用时段</button></div>
-      <div class="time-list"><div class="time-item"><div class="time-main">当前可用数量 ${t.available}</div><div class="time-sub">实时状态 · 来源 ${t.source} · ${t.sync}</div></div>${''}${localPeriods||'<div class="empty-selection compact">暂无 APS 本地不可用时段</div>'}</div>
-      <div class="drawer-note info">设置未来不可用时间前，系统会检查已预排和已正式排产任务；存在影响时只标记冲突并纳入下一次滚动重排或人工调整，不会静默删除计划。</div>`;
+      const localPeriods=periods.map(period=>{
+        const instance=t.instances.find(i=>i.c_tool_instance_id===period.instanceId);
+        const scope=period.instanceId?(instance?.c_instance_code||period.instanceId):'全部实例';
+        return `<div class="time-item warn local-unavailable"><div class="time-main">${localMinute(period.start).replace('T',' ')} — ${localMinute(period.end).replace('T',' ')} <button class="time-action" data-remove-unavailable="${escapeHtml(period.id)}" type="button">删除</button></div><div class="time-sub">${escapeHtml(scope)} · ${escapeHtml(period.reason||'临时不可用')}</div>${affectedTaskList(period.affectedTasks)}</div>`;
+      }).join('');
+      body.innerHTML = `<div class="section-title">不可用时段 <button class="section-action" type="button" data-drawer-action="add-unavailable">+ 设置不可用时段</button></div>
+      <div class="time-list"><div class="time-item"><div class="time-main">当前可排工装 ${availableForAps(t)} 件</div></div>${localPeriods||'<div class="empty-selection compact">暂无 APS 本地不可用时段</div>'}</div>
+      <div class="drawer-note info">准备和生产都必须避开停用时段。已有任务受到影响时，请滚动重排或人工调整。已下发的任务请与现场协调。</div>`;
       return;
     }
     if(state.currentTab==='occupancy'){
-      const outputText=t.type==='模具'?(t.products||[]).map(p=>`${p.name} ${p.output*100}`).join('；'):`${Math.max(1,t.planned)} ${t.mode==='数量型'?'件':'套'}`;
-      const occupancyRows=(t.occupancy||[]).map(x=>`<tr><td>${escapeHtml(x.c_schedule_version_id||'—')}</td><td>${escapeHtml(x.c_order_id||'—')}</td><td>${escapeHtml(x.c_order_process_id||'—')}</td><td>${escapeHtml(x.c_resource_id||'—')}</td><td>${escapeHtml(x.d_plan_start_time||'—')} — ${escapeHtml(x.d_plan_end_time||'—')}</td><td>${Number(x.n_plan_quantity||0).toLocaleString()}</td><td>${escapeHtml(x.c_task_status||'—')}</td></tr>`).join('')||'<tr><td colspan="7" class="empty-selection">当前没有后端排产占用记录</td></tr>';
-      body.innerHTML = `<div class="section-title">未来排产占用</div><table class="mini-table"><thead><tr><th>排产版本</th><th>工单/子批次</th><th>工序</th><th>设备</th><th>占用时间</th><th>${t.type==='模具'?'产出数量':'占用数量'}</th><th>状态</th></tr></thead><tbody>${occupancyRows}</tbody></table><div class="drawer-note">${t.type==='模具'?'联产模具的一次占用对应一个排产任务，多项产品作为同一任务的产出明细展示；不会重复占用模具、设备或换模时间。':'本页面从工装视角查看未来占用；任务级完整结果仍由排产结果页面负责。'}</div>`;
+      showOccupancy(t,body);
       return;
     }
-    const logs=(t.changes||[]).map(x=>`<div class="log-item"><div><b>${escapeHtml(x.c_action_code||'工装变更')}</b><span>${escapeHtml(x.c_operator_id||'—')}</span></div><p>${escapeHtml(JSON.stringify(x.j_after_data||{}))}</p><small>${escapeHtml(x.d_create_time||'—')}</small></div>`).join('')||'<div class="empty-selection compact">暂无工装变更记录</div>';
-    body.innerHTML = `<div class="section-title">变更记录</div><div class="log-list">${logs}</div>`;
+    if(state.currentTab==='logs')showChanges(t,body);
   }
 
   function detail(label,value,readonly,full){
@@ -238,6 +393,10 @@
   }
 
   function openModal(title,action,html){
+    bindingEditor=null;
+    const confirm=$('toolingModalConfirm'),cancel=$('toolingModalCancel');
+    confirm.onclick=null;confirm.disabled=false;confirm.textContent='确认';
+    cancel.onclick=null;cancel.hidden=false;cancel.textContent='取消';
     state.modalAction = action;
     $('toolingModalTitle').textContent = title;
     $('toolingModalBody').innerHTML = html;
@@ -247,6 +406,7 @@
   }
 
   function closeModal(){
+    bindingEditor=null;
     $('toolingModal').classList.remove('open');
     $('toolingModalMask').classList.remove('open');
     $('toolingModal').setAttribute('aria-hidden','true');
@@ -256,16 +416,26 @@
   function requireSelection(){ if(!selectedCount()){ showToast('请先选择至少一条工装数据'); return false; } return true; }
 
   async function handleModalConfirm(){
-    if(['fixture-relations','fixture-relation-editor'].includes(state.modalAction))return;
+    if(state.modalAction==='tool-binding'){await saveToolBinding();return;}
     if(state.modalAction==='add-unavailable'){
-      const start=$('unavailableStart')?.value||'',end=$('unavailableEnd')?.value||'',reason=$('unavailableReason')?.value||'';
-      if(!start||!end){showToast('请填写开始时间和结束时间');return;}
-      if(new Date(end)<=new Date(start)){showToast('结束时间必须晚于开始时间');return;}
-      const format=v=>v.replace('T',' ');
-      const periods=[...(state.currentTool.unavailablePeriods||[]),{start:format(start),end:format(end),reason}];
-      try{await window.BZApi.request(`/aps/tooling/${encodeURIComponent(state.currentTool.id)}/unavailability`,{method:'POST',body:JSON.stringify({startTime:start,endTime:end,reason})});}catch(error){showToast(error.message||'不可用时段保存失败');return;}
-      state.currentTool.unavailablePeriods=periods;
-      closeModal();renderDrawerBody();showToast('不可用时段已保存');return;
+      const payload=outageInput(),toolId=state.currentTool.id,editor=$('unavailableImpact'),confirm=$('toolingModalConfirm');
+      if(!payload){showToast('请填写有效的开始和结束时间，结束时间须晚于开始时间');return;}
+      if(confirm.disabled)return;
+      confirm.disabled=true;
+      try{
+        const result=await window.BZApi.request(`/aps/tooling/${encodeURIComponent(toolId)}/unavailability`,{method:'POST',body:JSON.stringify(payload)});
+        if(state.currentTool?.id===toolId)++outageReadSeq;
+        const tool=tools.find(t=>t.id===toolId);
+        if(tool){
+          const period=outagePeriod(result.item);
+          tool.unavailablePeriods=tool.unavailablePeriods.filter(p=>p.id!==period.id).concat(period).sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+        }
+        if(editor.isConnected)closeModal();
+        if(state.currentTool?.id===toolId)renderDrawerBody();
+        render();showToast('工装不可用时段已生效');
+      }catch(error){showToast(error.message||'不可用时段保存失败');}
+      finally{if(editor.isConnected)confirm.disabled=false;}
+      return;
     }
     if(state.modalAction==='joint-wizard') return;
     if(state.modalAction==='create-joint-plan'){
@@ -283,7 +453,7 @@
       const primary=document.querySelector('input[name="jointPrimary"]:checked')?.value||selected[0].code;
       const combinationTools=(mold.combinationToolIds||[mold.id]).map(id=>tools.find(t=>t.id===id)).filter(Boolean);
       const plan={code:`JCP-${String(Math.max(0,...customJointPlans.map(p=>Number((p.code.match(/(\d+)$/)||[])[1]||0)))+1).padStart(3,'0')}`,name,mold:mold.type==='模具'?`${mold.code} ${mold.name}`:'',tooling:combinationTools.map((t,i)=>({code:t.code,name:t.name,type:t.type,role:i===0?'主工装':'配套工装',qty:1,required:true,occupancy:'全程占用'})),toolingSummary:combinationTools.length===1?`${mold.code} ${mold.name}`:`${combinationTools.length}件组合工装`,type:mold.combinationToolIds?'多工装组合':jointTypeLabel(mold.moldType),process:mold.processes[0],device:$('newJointDevice')?.value||mold.deviceScope,cycle:cycle.toFixed(2),changeover:combinationTools.reduce((n,t)=>n+Number(t.changeover||0),0),rule:$('newJointRule')?.value||'排产时人工确认',status:$('newJointStatus')?.value||'启用',outputs:selected.map(p=>[`${p.code} ${p.name}`,p.role,String(p.output),p.code===primary?'是':'否'])};
-      try { if(backendActive()) await window.BZApi.request('/aps/tooling/joint-plans',{method:'POST',body:JSON.stringify(plan)}); }
+      try { await window.BZApi.request('/aps/tooling/joint-plans',{method:'POST',body:JSON.stringify(plan)}); }
       catch(error){showToast(error.message||'联产方案保存失败');return;}
       customJointPlans.push(plan);
       closeModal();showToast(`联产方案 ${name} 已保存`);return;
@@ -368,27 +538,53 @@
     const id=String(row?.dataset.id||'');
     if(id){const tool=tools.find(t=>t.id===id);if(tool)openDrawer(tool);}
   });
-  $('toolingDrawerTabs').addEventListener('click',e=>{const btn=e.target.closest('.drawer-tab');if(!btn)return;state.currentTab=btn.dataset.tab;document.querySelectorAll('#toolingDrawerTabs .drawer-tab').forEach(x=>x.classList.toggle('active',x===btn));renderDrawerBody();});
+  $('toolingDrawerTabs').addEventListener('click',e=>{const btn=e.target.closest('.drawer-tab');if(!btn)return;state.currentTab=btn.dataset.tab;document.querySelectorAll('#toolingDrawerTabs .drawer-tab').forEach(x=>x.classList.toggle('active',x===btn));renderDrawerBody();if(state.currentTab==='availability'&&state.currentTool)refreshOutages(state.currentTool);});
   $('toolingDrawerBody').addEventListener('click',e=>{
-    const editRelationId=Number(e.target.closest('[data-edit-process-binding]')?.dataset.editProcessBinding);
-    if(editRelationId){openFixtureProductRelations(state.currentTool?.id,editRelationId,'edit');return;}
-    const action=e.target.closest('[data-drawer-action]')?.dataset.drawerAction;
-    if(action==='add-binding'){
-      const type=state.currentTool?.type||'工装';
-      if(state.currentTool){openFixtureProductRelations(state.currentTool.id,null,'edit');return;}
+    const edit=e.target.closest('[data-edit-process-binding]');
+    if(edit){
+      const binding=state.currentTool?.bindings.find(row=>row.c_binding_id===edit.dataset.editProcessBinding);
+      if(binding)openToolBinding(state.currentTool,binding);
+      return;
     }
-    if(action==='add-unavailable')openModal('设置APS本地不可用时段','add-unavailable','<div class="form-grid"><div class="form-row"><label class="form-label">开始时间</label><input class="form-control" id="unavailableStart" type="datetime-local"></div><div class="form-row"><label class="form-label">结束时间</label><input class="form-control" id="unavailableEnd" type="datetime-local"></div><div class="form-row full"><label class="form-label">原因</label><select class="form-control" id="unavailableReason"><option>临时冻结</option><option>计划外借</option><option>其他排产限制</option></select></div></div><div class="form-tip">仅维护 APS 本地不可用限制；维修、保养和校准由外部系统维护。保存前检查受影响任务。</div>');
-    const removeUnavailable=e.target.closest('[data-remove-unavailable]');
-    if(removeUnavailable){const index=Number(removeUnavailable.dataset.removeUnavailable),tool=state.currentTool;if(!tool)return;const period=(tool.unavailablePeriods||[])[index];if(!period)return;window.BZApi.request(`/aps/tooling/unavailability/${encodeURIComponent(period.id)}`,{method:'DELETE'}).then(()=>{const periods=[...(tool.unavailablePeriods||[])];periods.splice(index,1);tool.unavailablePeriods=periods;renderDrawerBody();showToast('APS本地不可用时段已删除')}).catch(error=>showToast(error.message||'不可用时段删除失败'));}
+    const action=e.target.closest('[data-drawer-action]')?.dataset.drawerAction;
+    if(action==='retry-occupancy'){renderDrawerBody();return;}
+    if(action==='add-binding'&&state.currentTool){openToolBinding(state.currentTool);return;}
+    if(action==='add-unavailable'&&state.currentTool){openOutageEditor(state.currentTool);return;}
+    const remove=e.target.closest('[data-remove-unavailable]');
+    if(remove&&!remove.disabled){
+      const id=remove.dataset.removeUnavailable,toolId=state.currentTool.id;
+      remove.disabled=true;
+      window.BZApi.request(`/aps/tooling/unavailability/${encodeURIComponent(id)}`,{method:'DELETE'}).then(()=>{
+        if(state.currentTool?.id===toolId)++outageReadSeq;
+        const tool=tools.find(t=>t.id===toolId);
+        if(tool)tool.unavailablePeriods=tool.unavailablePeriods.filter(p=>p.id!==id);
+        if(state.currentTool?.id===toolId)renderDrawerBody();
+        render();showToast('工装不可用时段已删除');
+      }).catch(error=>{remove.disabled=false;showToast(error.message||'不可用时段删除失败');});
+    }
   });
   ['toolingDrawerClose','toolingDrawerCancel','toolingDrawerMask'].forEach(id=>$(id).addEventListener('click',closeDrawer));
   $('toolingDrawerSave').addEventListener('click',async()=>{
     const tool=state.currentTool;if(!tool)return;
-    const changeover=Number(document.querySelector('#toolingDrawerBody .detail-input')?.value||tool.changeover||0);
-    const processes=fixtureRelations.filter(r=>String(r.toolId)===String(tool.id)).map(r=>r.process);
+    const changeoverInput=$('toolChangeoverEdit'),participation=$('toolApsParticipationEdit');
+    if(!changeoverInput||!participation)return;
+    const changeover=Number(changeoverInput.value||0);
+    if(!changeoverInput.validity.valid||!Number.isFinite(changeover)||changeover<0){showToast('工装切换时间必须为非负分钟数');return;}
+    const workshop=$('toolWorkshopEdit')?.value||tool.workshop;
+    const allowedWorkshops=[...document.querySelectorAll('#toolSharedEdit input:checked')].map(input=>input.value);
+    const previousShared=tool.allowedWorkshops||[];
+    const payload={changeover,extra:{participatesInAps:participation.value==='true'}};
+    const priority=$('toolPriorityEdit')?.value;
+    if(priority&&priority!==tool.priority)payload.extra.priority=priority;
+    if(workshop!==tool.workshop)payload.workshop=workshop;
+    if($('toolSharedEdit')&&(allowedWorkshops.length!==previousShared.length||allowedWorkshops.some(value=>!previousShared.includes(value)))){
+      payload.extra.allowedWorkshops=allowedWorkshops;
+    }
     try{
-      await window.BZApi.request(`/aps/tooling/${encodeURIComponent(tool.id)}`,{method:'PUT',body:JSON.stringify({changeover,processes,workshop:$('toolWorkshopEdit')?.value||tool.workshop,extra:{allowedWorkshops:$('toolSharedEdit')?Array.from(document.querySelectorAll('#toolSharedEdit input:checked')).map(x=>x.value):(tool.allowedWorkshops||[]),products:tool.products||[],unavailablePeriods:tool.unavailablePeriods||[],deviceScope:tool.deviceScope||'',note:tool.note||''}})});
-      await loadTooling();state.currentTool=tools.find(t=>String(t.id)===String(tool.id))||null;renderDrawerBody();showToast('APS工装设置已保存到后端');
+      await window.BZApi.request(`/aps/tooling/${encodeURIComponent(tool.id)}`,{method:'PUT',body:JSON.stringify(payload)});
+      await loadTooling();
+      if(state.currentTool?.id===tool.id&&state.currentTab==='basic')renderDrawerBody();
+      showToast('APS工装设置已保存到后端');
     }catch(error){showToast(error.message||'APS工装设置保存失败')}
   });
   ['toolingModalClose','toolingModalMask'].forEach(id=>$(id).addEventListener('click',closeModal));
@@ -527,7 +723,7 @@
       const nextNumber=Math.max(0,...customJointPlans.map(p=>Number((p.code.match(/(\d+)$/)||[])[1]||0)))+1;
       const planProducts=products.map((p,i)=>({code:p.code,name:p.name,role:p.role||`联产产品${i+1}`,output:Number(wizard.outputs[p.code]||1),orders:(existingProducts.get(p.code)?.orders||[]).map(o=>({...o}))}));
       const plan={code:`JCP-${String(nextNumber).padStart(3,'0')}`,name,mold:selected.length===1&&selected[0].type==='模具'?`${selected[0].code} ${selected[0].name}`:'',tooling:selected.map((t,i)=>({code:t.code,name:t.name,type:t.type,role:i===0?'主工装':'配套工装',qty:1,required:true,occupancy:'全程占用'})),toolingSummary:selected.length===1?`${selected[0].code} ${selected[0].name}`:`${selected.length}件组合工装（${selected.map(t=>t.type).join('＋')}）`,type:selected.length===1?'单工装多品':'多工装组合',process,device,cycle:cycle.toFixed(2),changeover:selected.reduce((n,t)=>n+Number(t.changeover||0),0),rule:$('newJointRule')?.value||wizard.rule,status:$('newJointStatus')?.value||wizard.status,complete:true,matchReady:planProducts.every(p=>p.orders.length>0),products:planProducts,outputs:planProducts.map((p,i)=>[`${p.code} ${p.name}`,p.role,String(p.output),i===0?'是':'否']),output:planProducts.map(p=>`${p.name}×${p.output}`).join('＋')+'/循环'};
-      try { if(backendActive()) await window.BZApi.request('/aps/tooling/joint-plans',{method:'POST',body:JSON.stringify(plan)}); }
+      try { await window.BZApi.request('/aps/tooling/joint-plans',{method:'POST',body:JSON.stringify(plan)}); }
       catch(error){showToast(error.message||'联产方案保存失败');return;}
       customJointPlans.push(plan);
       closeModal();showToast(`已生成新联产方案 ${plan.code}`);
@@ -574,50 +770,68 @@
     renderPlan(0);
   }
 
-  function openFixtureProductRelations(directToolId,directRelationId,directMode){
-    const directTool=tools.find(t=>String(t.id)===String(directToolId));
-    const renderEditor=(id,preferredToolId)=>{
-      const relation=fixtureRelations.find(x=>x.id===id);
-      const selectedToolId=relation?.toolId||preferredToolId||directToolId||tools[0]?.id;
-      const selectedTool=tools.find(t=>String(t.id)===String(selectedToolId))||tools[0];
-      const processes=Array.from(new Set([...processCatalog.map(item=>item.c_process_code||item.c_process_name), ...(selectedTool?.processes||[]), ...tools.flatMap(t=>t.processes||[]).filter(x=>x&&x!=='未绑定标准工序')])).filter(Boolean);
-      const selectedProcess=relation?.process||selectedTool?.processes?.[0]||processes[0]||'';
-      state.modalAction='fixture-relation-editor';
-      $('toolingModalTitle').textContent=id?'修改工装工序绑定':'新增工装工序绑定';
-      $('toolingModalBody').innerHTML=`<div class="fixture-editor-steps"><span class="active">1 选择工装</span><i>→</i><span class="active">2 绑定工序</span></div><div class="form-grid fixture-editor-grid"><div class="form-row full"><label class="form-label">工装资源</label><select class="form-control" id="fixtureRelationTool">${tools.map(t=>`<option value="${t.id}" ${String(t.id)===String(selectedToolId)?'selected':''}>${escapeHtml(t.type)} · ${escapeHtml(t.code)} · ${escapeHtml(t.name)}</option>`).join('')}</select></div><div class="form-row full"><label class="form-label">适用工序</label><select class="form-control" id="fixtureRelationOp">${processes.map(op=>{const master=processCatalog.find(item=>(item.c_process_code||item.c_process_name)===op);return `<option value="${escapeHtml(op)}" ${op===selectedProcess?'selected':''}>${escapeHtml(master?`${master.c_process_code} · ${master.c_process_name}`:op)}</option>`}).join('')}</select><div class="form-tip">工序选项来自 APS 数据库 active 工艺路线；金蝶同步有绑定时会自动带入，没有时可在此保存客户维护关系。</div></div></div><div class="fixture-auto-result"><span>绑定后排产用途</span><b>作为该工序的候选工装</b><small>排程时按工序匹配工装，并校验状态、数量与不可用时段。</small></div>`;
-      $('toolingModalCancel').hidden=false;$('toolingModalCancel').textContent='取消';$('toolingModalConfirm').textContent='保存绑定';
-      $('fixtureRelationTool').onchange=()=>renderEditor(id,$('fixtureRelationTool').value);
-      $('toolingModalCancel').onclick=()=>{if(directToolId)closeModal();else renderList();};
-      $('toolingModalConfirm').onclick=async()=>{
-        const toolId=$('fixtureRelationTool').value,process=$('fixtureRelationOp').value;
-        const duplicate=fixtureRelations.some(x=>x.id!==id&&x.toolId===toolId&&x.process===process);
-        if(duplicate){showToast('该工装已绑定此工序');return;}
-        const nextRelations=fixtureRelations.filter(item=>item.id!==id);
-        const nextRelation={id:id||Date.now(),toolId,process,status:'生效'};
-        nextRelations.push(nextRelation);
-        try{
-          const tool=tools.find(t=>String(t.id)===String(toolId));
-          if(backendActive()) { if(id) await window.BZApi.request(`/aps/tooling/bindings/${encodeURIComponent(id)}`,{method:'DELETE'}); await window.BZApi.request(`/aps/tooling/${encodeURIComponent(toolId)}/bindings`,{method:'POST',body:JSON.stringify({processCode:process,processName:process})}); }
-        }catch(error){showToast(error.message||'工装工序绑定保存失败');return}
-        fixtureRelations=nextRelations;
-        syncToolProcessFields();
-        showToast('工装工序绑定已保存到后端');
-        if(directToolId){closeModal();renderDrawerBody();}else renderList();
-      };
+  function openToolBinding(tool,binding=null){
+    const bound=new Set(tool.bindings.filter(row=>row!==binding).map(row=>row.c_process_code));
+    const choices=new Map(processCatalog.map(row=>[row.c_process_code,row.c_process_name]));
+    if(binding&&!choices.has(binding.c_process_code))choices.set(binding.c_process_code,binding.c_process_name);
+    const options=[...choices].filter(([code])=>code&&!bound.has(code)).map(([code,name])=>
+      `<label class="tool-binding-option"><input type="radio" name="toolBindingProcess" value="${escapeHtml(code)}" ${code===binding?.c_process_code?'checked':''}><span>${escapeHtml(processLabel(code,name))}</span></label>`);
+    openModal(binding?'修改工序绑定':'新增工序绑定','tool-binding',`
+      <div class="form-grid"><div class="form-row full"><span class="form-label">工装</span><b>${escapeHtml(tool.code)} · ${escapeHtml(tool.name)}</b></div>
+      <fieldset class="form-row full tool-binding-picker" id="fixtureRelationOp"><legend class="form-label">适用工序</legend>
+      <input type="search" class="form-control" id="toolBindingSearch" aria-label="搜索适用工序" placeholder="搜索工序编码或名称" autocomplete="off">
+      <div class="tool-binding-options">${options.join('')}<p id="toolBindingEmpty" role="status" hidden></p></div>
+      <div id="toolBindingMessage" role="status"></div></fieldset></div>`);
+    bindingEditor={toolId:tool.id,binding};
+    const picker=$('fixtureRelationOp'),search=$('toolBindingSearch'),confirm=$('toolingModalConfirm');
+    const list=picker.querySelector('.tool-binding-options'),rows=[...list.querySelectorAll('label')];
+    const empty=$('toolBindingEmpty');
+    confirm.textContent='保存绑定';
+    const sync=()=>{
+      const selected=list.querySelector('input:checked');
+      confirm.disabled=!selected||selected.closest('label').hidden||selected.value===binding?.c_process_code;
     };
-    const renderList=()=>{
-      const rows=(directToolId?fixtureRelations.filter(r=>r.toolId===directToolId):fixtureRelations).map((relation,index)=>{const tool=tools.find(t=>t.id===relation.toolId);return `<tr><td>${index+1}</td><td><b>${escapeHtml(tool?.code||'-')}</b><div class="subtle">${escapeHtml(tool?.name||'工装不存在')}</div></td><td><span class="mini-tag">${escapeHtml(tool?.type||'-')}</span></td><td>${escapeHtml(relation.process||'未绑定')}</td><td><span class="mini-tag green">${escapeHtml(relation.status||'生效')}</span></td><td><button class="table-action fixture-edit-relation" data-relation-edit="${relation.id}">修改</button></td></tr>`}).join('');
-      state.modalAction='fixture-relations';
-      $('toolingModalTitle').textContent=directToolId?'维护工装工序绑定':'工装工序绑定';
-      $('toolingModalBody').innerHTML=`<div class="fixture-relation-head"><div><b>工装与工序绑定</b><span>绑定后，APS仅在对应工序的候选工装中使用该工装。</span></div><button class="drawer-btn primary" id="newFixtureRelationBtn" type="button">+ 新增工序绑定</button></div><div class="fixture-flow-note"><b>维护逻辑：</b>选择工装 → 选择工序 → 保存绑定。博众没有联产方案，产品关系与产出规则不在本页维护。</div><div class="fixture-relation-search"><input class="form-control" id="fixtureRelationSearch" placeholder="搜索工装编码、名称、类型或工序"><span>共 ${(directToolId?fixtureRelations.filter(r=>r.toolId===directToolId):fixtureRelations).length} 条绑定</span></div><div class="fixture-relation-table-wrap"><table class="mini-table fixture-relation-table"><thead><tr><th>序号</th><th>工装编码/名称</th><th>类型</th><th>适用工序</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan="6" class="empty-selection">暂无工序绑定</td></tr>'}</tbody></table></div>`;
-      $('toolingModalConfirm').textContent='关闭';$('toolingModalCancel').hidden=true;
-      $('newFixtureRelationBtn').onclick=()=>renderEditor(null,directToolId);
-      $('fixtureRelationSearch').oninput=e=>{const q=e.target.value.trim().toLowerCase();document.querySelectorAll('.fixture-relation-table tbody tr').forEach(tr=>tr.hidden=q&&!tr.textContent.toLowerCase().includes(q));};
-      document.querySelectorAll('[data-relation-edit]').forEach(btn=>btn.onclick=()=>renderEditor(Number(btn.dataset.relationEdit),directToolId));
-      $('toolingModalConfirm').onclick=()=>{if(directToolId){closeModal();renderDrawerBody();}else closeModal();};
+    const filter=()=>{
+      const query=search.value.trim().toLowerCase();
+      for(const row of rows)row.hidden=!row.textContent.toLowerCase().includes(query);
+      empty.hidden=rows.some(row=>!row.hidden);
+      empty.textContent=rows.length?'没有匹配的工序':'暂无可选工序';
+      const checked=list.querySelector('input:checked')?.closest('label');
+      list.scrollTop=checked&&!checked.hidden?checked.offsetTop-(list.clientHeight-checked.offsetHeight)/2:0;
+      sync();
     };
-    if(directMode==='edit' || directMode===undefined)renderEditor(directRelationId,directToolId);
-    else renderList();
+    search.disabled=!rows.length;
+    search.oninput=filter;list.onchange=sync;filter();search.focus({preventScroll:true});
+  }
+
+  async function saveToolBinding(){
+    const editor=bindingEditor,picker=$('fixtureRelationOp'),confirm=$('toolingModalConfirm');
+    const selected=picker?.querySelector('input:checked');
+    if(!editor||confirm.disabled||!selected||selected.closest('label').hidden)return;
+    const {toolId,binding}=editor,processCode=selected.value;
+    const base=`/aps/tooling/${encodeURIComponent(toolId)}/bindings`;
+    const url=binding?`${base}/${encodeURIComponent(binding.c_binding_id)}`:base;
+    const payload=binding?{processCode,previousProcessCode:binding.c_process_code}:{processCode};
+    confirm.disabled=true;picker.disabled=true;
+    try{
+      const result=await window.BZApi.request(url,{method:binding?'PUT':'POST',body:JSON.stringify(payload)});
+      ++toolingLoadSeq;
+      const tool=tools.find(item=>item.id===toolId);
+      if(tool){
+        tool.bindings=result.items;
+        tool.processes=result.items.map(row=>row.c_process_code);
+        render();
+        if(state.currentTool?.id===toolId && state.currentTab==='applicability'){state.currentTool=tool;renderDrawerBody();}
+      }
+      if(bindingEditor===editor)closeModal();
+      showToast('工序绑定已保存');
+      window.BZProcessModel?.refresh();
+    }catch(error){
+      if(bindingEditor===editor){
+        $('toolBindingMessage').textContent=error.message||'工序绑定保存失败';
+        picker.disabled=false;confirm.disabled=false;
+      }
+    }
   }
 
   $('syncToolingBtn').addEventListener('click',async()=>{try{await loadTooling();tools.forEach(t=>t.sync='刚刚刷新');render();showToast('工装数据已从 APS 数据库刷新');}catch(error){showToast(error.message||'工装刷新失败');}});
@@ -664,5 +878,5 @@
   render();
   window.addEventListener('bz:login-success',loadTooling);
   window.addEventListener('bz:backend-refresh',loadTooling);
-  if(window.localStorage.getItem('bz.accessToken')) loadTooling();
+  if(backendActive()) loadTooling();
 })();

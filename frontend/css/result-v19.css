@@ -75,6 +75,75 @@
 @media(max-width:1180px){.device-task-summary{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:900px){.device-task-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.device-task-day-head{align-items:flex-start;flex-direction:column;gap:6px}.device-task-day-metrics{justify-content:flex-start}}
 
+/* MES 报工明细：固定弹窗和列表可视范围，明细较多时只在表格内上下滚动。 */
+.v19-dialog.mes-reports-dialog{
+  width:min(820px,calc(100vw - 32px));
+  max-height:calc(100vh - 32px);
+}
+.v19-dialog.mes-reports-dialog .v19-dialog-body{
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  overflow:hidden;
+  padding:14px 18px;
+}
+.mes-reports-tablebox{
+  flex:0 1 auto;
+  min-height:120px;
+  max-height:min(52vh,520px);
+  overflow-y:auto;
+  overflow-x:auto;
+  border:1px solid var(--line);
+  border-radius:6px;
+  background:#fff;
+  scrollbar-gutter:stable;
+}
+.mes-reports-tablebox .actual-table{
+  width:100%;
+  min-width:680px;
+  border-collapse:separate;
+  border-spacing:0;
+}
+.mes-reports-tablebox .actual-table thead th{
+  position:sticky;
+  top:0;
+  z-index:2;
+  height:38px;
+  background:#f5f8fc;
+  box-shadow:0 1px 0 var(--line);
+  white-space:nowrap;
+}
+.mes-reports-tablebox .actual-table tbody td{
+  height:46px;
+  white-space:nowrap;
+  vertical-align:middle;
+}
+.mes-reports-tablebox .actual-table td b,
+.mes-reports-tablebox .actual-table td small{
+  display:block;
+  max-width:190px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.mes-reports-tablebox .actual-table td small{
+  margin-top:3px;
+  color:#8190a5;
+  font-size:10px;
+}
+.v19-dialog.mes-reports-dialog .tools{
+  flex:0 0 auto;
+  align-items:center;
+  justify-content:flex-end;
+  gap:10px;
+  margin:0;
+}
+@media(max-height:700px){
+  .v19-dialog.mes-reports-dialog{max-height:calc(100vh - 16px)}
+  .v19-dialog.mes-reports-dialog .v19-dialog-body{padding:10px 14px}
+  .mes-reports-tablebox{max-height:46vh}
+}
+
 
 /* V1.9.9: extend production-result timeline to Aug 31 and remove horizontal scrolling from equipment task drawer */
 .v20-load-board{min-width:2735px}
@@ -775,6 +844,15 @@
 .result-list-device-search{width:250px;flex:0 0 250px;z-index:30}
 .result-list-device-search .result-device-suggest{right:0;left:auto;width:290px}
 .result-list-table-wrap{overflow:auto;max-height:650px;background:#fff}
+.result-list-shell,.result-list-table-wrap{min-width:0;max-width:100%}
+.result-list-table-wrap{
+  width:100%;
+  overflow-x:auto;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  scrollbar-gutter:stable both-edges;
+}
+.result-list-table{width:100%;min-width:1420px;max-width:none}
 .result-list-table{width:100%;min-width:1420px;border-collapse:separate;border-spacing:0;table-layout:fixed;color:#41536b;font-size:11px}
 .result-list-table thead th{
   position:sticky;top:0;z-index:5;height:38px;padding:0 10px;border-bottom:1px solid #dfe6ee;
@@ -784,17 +862,64 @@
 .result-list-table tbody tr:hover td{background:#f8fbff}
 .result-list-table tbody tr.risk-row td:first-child{box-shadow:inset 3px 0 0 #f58003}
 .result-list-table tbody tr.started-row td:first-child{box-shadow:inset 3px 0 0 #4e9874}
-.result-list-table td>b,.result-list-table td>span.result-list-product{display:block;color:#243d5e;font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result-list-table td>b{display:block;color:#243d5e;font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result-list-table .result-list-materials{color:#243d5e;font-weight:600;line-height:1.5;white-space:normal;overflow-wrap:anywhere}
 .result-list-table td>small{display:block;margin-top:3px;color:#8d99aa;font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .result-list-table .dispatch-no{color:#2d6fb9;font-size:10px}
 .result-list-table .num{text-align:right;white-space:nowrap;color:#41536b}
 .result-list-table .time-cell{font-variant-numeric:tabular-nums;white-space:nowrap;color:#53657c;font-size:10px}
+.result-list-table .time-cell>small{color:#7f8da1;font-size:9px;line-height:1.35}
 .result-list-state{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:4px;background:#eef4fb;color:#47719f;font-size:9px;font-weight:700;white-space:nowrap}
 .result-list-state.risk{background:#fff1df;color:#f58003}
 .result-list-state.started{background:#e9f6f0;color:#37785c}
 .result-list-detail{height:25px;padding:0 8px;border:1px solid #cddbea;border-radius:4px;background:#fff;color:#2c70c9;font-size:10px;cursor:pointer;white-space:nowrap}
 .result-list-detail:hover{border-color:#8eb5e0;background:#f2f7fd}
 .result-list-empty{padding:34px;color:#96a1b1;text-align:center}
+
+/* V1.9.282：排产结果页上下滚动归属内容区，避免外层页面被宽高内容撑开。 */
+#result{
+  min-height:0;
+  overflow:hidden;
+}
+#result .body.result-v19{
+  display:flex;
+  flex:1 1 auto;
+  min-width:0;
+  min-height:0;
+  overflow:hidden;
+}
+#result .load-board{
+  height:auto;
+  flex:1 1 auto;
+  min-width:0;
+  min-height:0;
+}
+#result .load-gantt{
+  min-width:0;
+  min-height:0;
+  overflow-x:auto;
+  overflow-y:auto;
+}
+#result .load-gantt>.v20-workshop-shift-strip{
+  flex:none;
+}
+#result .load-gantt:has(.result-list-shell){
+  display:flex;
+  flex-direction:column;
+}
+#result .result-list-shell{
+  display:flex;
+  flex:1 1 auto;
+  flex-direction:column;
+  min-height:0;
+}
+#result .result-list-table-wrap{
+  flex:1 1 auto;
+  min-height:0;
+  max-height:none;
+  overflow-x:auto;
+  overflow-y:auto;
+}
 
 
 /* V1.9.101: equipment maintenance / planned maintenance / upkeep on result Gantt */
