@@ -9,25 +9,26 @@
   const scheduleBusinessDate=new Date().toISOString().slice(0,10);
   const baseVersionName=()=>`V${scheduleBusinessDate.replace(/-/g,'').slice(2)}`;
   let records=[];
-  let backendRecordsRequestSeq=0;
+  let backendRecordsRequest=null,backendRecordsError='',backendRecordsSession=null;
+  let backendRecordsLoadedAt=0;
+  const recordFreshMs=15000,recordTimeoutMs=5000;
   let selectedRecordBase='',recordBaseKeyword='',recordBaseExpanded=false;
   let engineOpPage=1,engineOpPageSize=20,engineOpKeyword='';
   let detailRecord=null,detailTab='overview',detailView='gantt',runTimer=null,engineRunning=false;
   let pendingRouteFix=null;
   let loadedBaseline=null;
   let backendCurrentLockedOrders=null;
+  let lockedOrdersLoading=false,lockedOrdersError=false;
   let lockedOrdersHydrationSeq=0;
   let engineEditMode=false,engineEditSnapshot=null,engineDraftOrder=[],engineDraftUrgent={},engineDragId='';
-  const engineExcludedStorageKey='bz.engineExcludedOrders';
-  function readEngineExcludedOrders(){try{const value=JSON.parse(window.sessionStorage.getItem(engineExcludedStorageKey)||'[]');return new Set(Array.isArray(value)?value.map(String):[])}catch{return new Set()}}
-  function persistEngineExcludedOrders(){try{window.sessionStorage.setItem(engineExcludedStorageKey,JSON.stringify([...engineExcludedOrders]))}catch{}}
-  function clearEngineExcludedOrders(){engineExcludedOrders.clear();persistEngineExcludedOrders()}
+  function clearEngineExcludedOrders(){engineExcludedOrders.clear()}
   // c_order_no is shared by multiple production lines. Use the backend line
   // id for state changes so removing one line never removes its siblings.
-  const engineExcludedOrders=readEngineExcludedOrders();
+  const engineExcludedOrders=new Set();
   const engineOrderKey=order=>String(order?.orderId||order?.order||'');
   const engineOperationLogs=[];
   let backendRecordsLoaded=false;
+  let latestRunVersionId='';
 
   function engineAuditNow(){const d=new Date(),z=n=>String(n).padStart(2,'0');return`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`}
   function engineAuditBatch(prefix='SYS'){const stamp=engineAuditNow().replace(/[- :]/g,'').slice(2,12);return`${prefix}-${stamp}-${String(engineOperationLogs.length+1).padStart(3,'0')}`}
@@ -112,13 +113,14 @@
   }
   function recordHasExecutableTasks(record){
     const version=record?.backendVersion||{};
-    return record?.tasksLoaded!==false
-      && !version.b_legacy_snapshot_missing
+    return !version.b_legacy_snapshot_missing
       && Number(version.n_invalid_duration_count||0)<=0
       && Number(record?.taskCount??version.n_task_count??record?.tasks?.length??0)>0;
   }
+  function scheduleMaterialReady(status){return ['READY','齐套','已齐套'].includes(String(status||'').trim())}
   function materialEligible(order){
     if(order?.materialComplete===true||order?.materialExceptionAuthorized===true)return true;
+    if(order?.materialComplete===false)return false;
     const live=window.BZPoolState?.getMaterialDecision?.(order?.order);
     if(live)return !!(live.complete||live.authorized);
     return String(order?.material||'').includes('已齐套');
@@ -126,8 +128,7 @@
   function candidateLockedOrders(){
     if(loadedBaseline?.orders?.length)return loadedBaseline.orders.map(order=>({...order}));
     if(Array.isArray(backendCurrentLockedOrders))return backendCurrentLockedOrders.map(order=>({...order}));
-    const poolRows=window.BZPoolState?.getPendingLockedOrders?.();
-    return Array.isArray(poolRows)?poolRows.map(order=>({...order})):[];
+    return [];
   }
   function lockedMaterialBlockedOrders(){return candidateLockedOrders().filter(order=>!materialEligible(order)&&!engineExcludedOrders.has(engineOrderKey(order)));}
   function visibleLockedOrders(){return candidateLockedOrders().filter(order=>!engineExcludedOrders.has(engineOrderKey(order)));}
@@ -277,7 +278,7 @@
   function setEngineEditUi(){
     const edit=$('#engineEdit'),save=$('#engineSaveEdit'),cancel=$('#engineCancelEdit'),runBtn=$('#run');
     edit?.classList.toggle('hide',engineEditMode);save?.classList.toggle('hide',!engineEditMode);cancel?.classList.toggle('hide',!engineEditMode);
-    if(runBtn){const hasLocked=!!visibleLockedOrders().length;const canRun=!!lockedOrders().length;runBtn.disabled=engineRunning||engineEditMode||!hasLocked;runBtn.title=hasLocked&&!canRun?'存在缺料订单，完成齐套或授权放行后才能排产':'';}
+    if(runBtn){const hasLocked=!!visibleLockedOrders().length;const canRun=!!lockedOrders().length;const reviewOnly=loadedBaseline&&loadedBaseline.type!=='initial';runBtn.disabled=engineRunning||engineEditMode||lockedOrdersLoading||lockedOrdersError||!hasLocked||!!reviewOnly;runBtn.title=reviewOnly?'该版本用于复核。重新排产请加载对应的初始版本':hasLocked&&!canRun?'存在缺料订单，完成齐套或授权放行后才能排产':'';}
     engine?.classList.toggle('engine-editing',engineEditMode);
   }
   function beginEngineEdit(){
@@ -365,23 +366,32 @@
   function closeEngineOperationLog(){$('#engineOpMask').classList.remove('show');$('#engineOpDrawer').classList.remove('show')}
   function refresh(){
     const rows=orderedLockedOrders();
-    if(records.length===1&&!records[0].orders.length)records[0].orders=rows.slice(0,2).map(order=>({...order}));
+    if(records.length===1&&!records[0].backendVersionId&&!records[0].orders.length)records[0].orders=rows.slice(0,2).map(order=>({...order}));
     const summary=$('#engineOrderSummary'),count=$('#engineOrderCount'),returnBtn=$('#engineReturnCurrent');
+    const pending=candidateLockedOrders().length,removed=pending-rows.length;
     const blockedMaterial=lockedMaterialBlockedOrders().length;
-    if(summary)summary.textContent=engineEditMode?'':loadedBaseline?`已加载 ${loadedBaseline.sourceVersion} · 订单与顺序按该版本快照恢复${blockedMaterial?` · ${blockedMaterial} 条缺料订单被拦截`:''}`:`当前 ${rows.length} 条已锁订单进入本次排程列表${blockedMaterial?` · ${blockedMaterial} 条缺料订单暂不可排产`:''}`;
-    if(count)count.textContent=loadedBaseline?`已加载 ${rows.length}`:`已锁 ${rows.length} · 可排产 ${lockedOrders().length}`;
+    const restoreBtn=$('#engineRestoreExcluded');
+    if(restoreBtn){
+      restoreBtn.classList.toggle('hide',!removed&&!lockedOrdersError);
+      restoreBtn.textContent=lockedOrdersError?'重试加载订单':`恢复已移出 ${removed} 单`;
+      restoreBtn.disabled=engineRunning||engineEditMode||lockedOrdersLoading;
+    }
+    const countText=lockedOrdersLoading?'正在同步已锁订单…':lockedOrdersError?'已锁订单加载失败':
+      backendCurrentLockedOrders===null?'待排产 — · 可排产 —':`待排产 ${pending} · 可排产 ${lockedOrders().length}`;
+    if(summary)summary.textContent=engineEditMode||(!loadedBaseline&&(lockedOrdersLoading||lockedOrdersError))?'':loadedBaseline?`已加载 ${loadedBaseline.sourceVersion} · 订单与顺序按该版本快照恢复${blockedMaterial?` · ${blockedMaterial} 条缺料订单被拦截`:''}`:`当前 ${rows.length} 条订单等待排产${blockedMaterial?` · ${blockedMaterial} 条缺料订单暂不可排产`:''}`;
+    if(count)count.textContent=loadedBaseline?`已加载 ${rows.length}`:countText;
     if(returnBtn)returnBtn.classList.toggle('hide',!loadedBaseline);
-    $('#engineOrderBody').innerHTML=rows.length?rows.map((o,i)=>{const key=engineOrderKey(o),urgent=engineEditMode?(engineDraftUrgent[o.order]||'否'):(o.urgent||'否'),blocked=!materialEligible(o),displayOrder=engineDisplayOrder(o),displaySales=engineDisplaySales(o),seqCell=engineEditMode&&!blocked?`<span class="engine-seq-edit"><i class="engine-drag-handle" title="按住拖动调整生产顺序">⋮⋮</i><em>${i+1}</em></span>`:`${i+1}`,urgentCell=engineEditMode&&!blocked?`<select class="engine-urgent-edit ${urgent==='是'?'is-urgent':''}" data-order="${esc(o.order)}"><option value="否" ${urgent==='是'?'':'selected'}>否</option><option value="是" ${urgent==='是'?'selected':''}>是</option></select>`:`<span class="urgent-chip ${urgent==='是'?'yes':'no'}">${urgent}</span>`,materialCell=`<span class="engine-material-status ${blocked?'shortage':'ready'}">${blocked?'缺料 · 暂不可排':'已齐套 / 可排产'}</span>`,predict=o.predicted?`<span class="engine-predict ${o.predicted.slice(0,10)>o.dueFull?'late':'ontime'}">${esc(o.predicted.slice(5))}</span>`:'';return `<tr data-order="${esc(key)}" class="${blocked?'engine-material-blocked':''} ${engineEditMode&&!blocked?'engine-drag-row':''}" ${engineEditMode&&!blocked?'draggable="true"':''}><td>${seqCell}</td><td tabindex="0"><b>${esc(displayOrder)}</b></td><td>${esc(displaySales)}</td><td>${esc(o.customer)}</td><td><span class="grade-chip ${esc(o.grade.toLowerCase())}">${esc(o.grade)}</span></td><td>${esc(o.product)}</td><td>${esc(o.spec)}</td><td>${esc(o.qty)}</td><td><b>${esc(o.due)}</b></td><td>${urgentCell}</td><td>${materialCell}</td><td>${predict}</td><td><button class="op engine-remove" data-order="${esc(key)}" ${engineEditMode?'disabled':''}>移出</button></td></tr>`}).join(''):`<tr><td colspan="13" class="engine-empty">暂无已锁订单</td></tr>`;
+    $('#engineOrderBody').innerHTML=rows.length?rows.map((o,i)=>{const key=engineOrderKey(o),urgent=engineEditMode?(engineDraftUrgent[o.order]||'否'):(o.urgent||'否'),blocked=!materialEligible(o),displaySales=engineDisplaySales(o),seqCell=engineEditMode&&!blocked?`<span class="engine-seq-edit"><i class="engine-drag-handle" title="按住拖动调整生产顺序">⋮⋮</i><em>${i+1}</em></span>`:`${i+1}`,urgentCell=engineEditMode&&!blocked?`<select class="engine-urgent-edit ${urgent==='是'?'is-urgent':''}" data-order="${esc(o.order)}"><option value="否" ${urgent==='是'?'':'selected'}>否</option><option value="是" ${urgent==='是'?'selected':''}>是</option></select>`:`<span class="urgent-chip ${urgent==='是'?'yes':'no'}">${urgent}</span>`,materialCell=`<span class="engine-material-status ${blocked?'shortage':'ready'}">${blocked?'缺料 · 暂不可排':'已齐套 / 可排产'}</span>`,predict=o.predicted?`<span class="engine-predict ${o.dueFull&&o.predicted.slice(0,10)>o.dueFull?'late':'ontime'}" title="${esc(o.predicted)}">${esc(o.predicted.slice(5))}</span>`:'<span class="engine-predict empty">—</span>';return `<tr data-order="${esc(key)}" class="${blocked?'engine-material-blocked':''} ${engineEditMode&&!blocked?'engine-drag-row':''}" ${engineEditMode&&!blocked?'draggable="true"':''}><td>${seqCell}</td><td tabindex="0"><b>${esc(o.order||'—')}</b></td><td>${esc(displaySales)}</td><td>${esc(o.customer)}</td><td><span class="grade-chip ${esc(o.grade.toLowerCase())}">${esc(o.grade)}</span></td><td>${esc(o.product)}</td><td>${esc(o.spec)}</td><td>${esc(o.qty)}</td><td><b>${esc(o.due)}</b></td><td>${urgentCell}</td><td>${materialCell}</td><td>${predict}</td><td><button class="op engine-remove" data-order="${esc(key)}" ${engineEditMode?'disabled':''}>移出</button></td></tr>`}).join(''):`<tr><td colspan="13" class="engine-empty">${lockedOrdersLoading?'正在读取待排产订单…':lockedOrdersError?'待排产订单读取失败':'暂无待排产订单'}</td></tr>`;
     $$('.engine-urgent-edit').forEach(sel=>sel.onchange=()=>{engineDraftUrgent[sel.dataset.order]=sel.value;sel.classList.toggle('is-urgent',sel.value==='是')});
     if(engineEditMode){$$('#engineOrderBody .engine-drag-row').forEach(row=>{row.ondragstart=e=>{engineDragId=row.dataset.order;row.classList.add('dragging');if(e.dataTransfer){e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',engineDragId)}};row.ondragend=()=>{row.classList.remove('dragging');$$('#engineOrderBody .drag-over').forEach(x=>x.classList.remove('drag-over'));engineDragId=''};row.ondragover=e=>{e.preventDefault();if(row.dataset.order!==engineDragId){$$('#engineOrderBody .drag-over').forEach(x=>x.classList.remove('drag-over'));row.classList.add('drag-over')}};row.ondragleave=()=>row.classList.remove('drag-over');row.ondrop=e=>{e.preventDefault();const source=engineDragId||(e.dataTransfer&&e.dataTransfer.getData('text/plain')),target=row.dataset.order;row.classList.remove('drag-over');if(source&&target&&source!==target){moveEngineOrderBefore(source,target);refresh()}}})}
-    $$('.engine-remove').forEach(b=>b.onclick=()=>{if(engineEditMode)return;const id=b.dataset.order;if(engineExcludedOrders.has(id))return;const row=candidateLockedOrders().find(order=>engineOrderKey(order)===id),label=engineDisplayOrder(row)||id;engineExcludedOrders.add(id);persistEngineExcludedOrders();logEngineOrder(label,'移出工单','参与本次排程','已移出本次排程范围',engineAuditBatch('REMOVE'));refresh();window.promiseUI?.notify(`${label} 已从本次排程范围移出，不影响生产计划池锁定状态`)});
+    $$('.engine-remove').forEach(b=>b.onclick=()=>{if(engineEditMode)return;const id=b.dataset.order;if(engineExcludedOrders.has(id))return;const row=candidateLockedOrders().find(order=>engineOrderKey(order)===id),label=engineDisplayOrder(row)||id;engineExcludedOrders.add(id);logEngineOrder(label,'移出工单','参与本次排程','已移出本次排程范围',engineAuditBatch('REMOVE'));refresh();window.promiseUI?.notify(`${label} 已从本次排程范围移出，不影响生产计划池锁定状态`)});
     setEngineEditUi();
   }
   engine.innerHTML=`
     <div class="tools engine-toolbar"><div class="engine-toolbar-primary"><button class="primary" id="run">执行排产引擎</button></div><div class="engine-toolbar-actions"><button class="link" id="engineRecords">▤ 排产记录</button><button class="link" id="engineOperationLog">◴ 操作日志</button><button class="link" id="engineEdit">编辑</button><button class="outline hide" id="engineCancelEdit">取消</button><button class="primary hide" id="engineSaveEdit">保存</button><button class="link" id="engineExport">⇩ 导出列表</button></div></div>
     <div class="engine-v17-body">
       <section class="panel engine-orders-card">
-        <div class="panel-title"><b>本次排程订单</b><span id="engineOrderSummary">当前已锁待排产订单参与本次排程</span><nav><button class="engine-return-current hide" id="engineReturnCurrent">返回当前待排产</button><button class="on" id="engineOrderCount">待排产 0</button></nav></div>
+        <div class="panel-title"><b>本次排程订单</b><span id="engineOrderSummary">当前已锁待排产订单参与本次排程</span><nav><button class="engine-return-current hide" id="engineReturnCurrent">返回当前待排产</button><button type="button" class="engine-return-current hide" id="engineRestoreExcluded">恢复已移出</button><button class="on" id="engineOrderCount">待排产 0</button></nav></div>
         <div class="tablebox"><table data-column-widths="bz.engineOrderColumnWidths.v1"><thead><tr>
           <th id="engineSeqHeader" data-min-width="60">序号</th>
           <th id="engineOrderHeader">生产订单</th>
@@ -401,35 +411,58 @@
     </div>`;
 
   const overlay=document.createElement('div');overlay.innerHTML=`
-    <div class="engine-run-mask" id="engineRunMask"><section class="engine-run-card"><header><i>APS</i><span><b id="engineRunTitle">排产引擎执行中</b><small id="engineRunSub">正在处理全部已锁生产订单，请勿关闭页面</small></span></header><div class="engine-run-progress"><i id="engineRunBar"></i></div><ol id="engineRunSteps"><li><i>1</i><span><b>订单与齐套校验</b><small>等待执行</small></span></li><li><i>2</i><span><b>工艺路线展开</b><small>等待执行</small></span></li><li><i>3</i><span><b>设备与时窗分配</b><small>等待执行</small></span></li><li><i>4</i><span><b>结果校验与版本生成</b><small>等待执行</small></span></li></ol></section></div>
-    <div class="engine-drawer-mask" id="recordMask"></div><aside class="engine-record-drawer" id="recordDrawer"><header><div><h2>排产记录</h2><p>左侧选择初始版本，右侧展示该批次版本；“加载APS排程”用于列表复核，未采纳版本可“加载预排结果”，采纳后可“加载排产结果”；均可进入结果页查看</p></div><button class="engine-close">×</button></header><div class="engine-drawer-body"><div class="record-summary"><span><small>当前初始版本</small><b id="baseVersion">待生成</b></span><span><small>初始版本数量</small><b id="recordGroupCount">0 个</b></span><span><small>采纳额度</small><b id="adoptQuotaSummary">每个初始版本 1 个</b></span></div><div class="record-browser"><aside class="record-base-panel"><div class="record-base-search"><span>⌕</span><input id="recordBaseSearch" placeholder="搜索订单号 / 初始版本 / 日期 / 操作人" autocomplete="off"></div><div class="record-base-list" id="recordBaseList"></div></aside><section class="record-group-panel"><div class="record-selected-head"><div><small>当前查看</small><b id="recordSelectedBase">—</b><span id="recordSelectedMeta">请选择初始版本</span></div><em id="recordSelectedQuota" class="record-quota free">采纳额度 0/1 可用</em></div><div class="record-table"><table><thead><tr><th>序号</th><th>排产版本</th><th>排产简要</th><th>时间</th><th>操作人</th><th>状态</th><th>功能</th></tr></thead><tbody id="recordBody"></tbody></table></div></section></div></div></aside>
+    <div class="engine-run-mask" id="engineRunMask"><section class="engine-run-card"><header><i>APS</i><span><b id="engineRunTitle">排产引擎执行中</b><small id="engineRunSub">正在处理全部已锁生产订单，请勿关闭页面</small></span><button type="button" class="outline" id="engineRunClose" hidden>关闭</button></header><div class="engine-run-progress"><i id="engineRunBar"></i></div><ol id="engineRunSteps"><li><i>1</i><span><b>订单与齐套校验</b><small>等待执行</small></span></li><li><i>2</i><span><b>工艺路线展开</b><small>等待执行</small></span></li><li><i>3</i><span><b>设备与时窗分配</b><small>等待执行</small></span></li><li><i>4</i><span><b>结果校验与版本生成</b><small>等待执行</small></span></li></ol></section></div>
+    <div class="engine-drawer-mask" id="recordMask"></div><aside class="engine-record-drawer" id="recordDrawer"><header><div><h2>排产记录</h2><p>左侧选择初始版本，右侧展示该批次版本；“加载APS排程”用于列表复核，未采纳版本可“加载预排结果”，采纳后可“加载排产结果”；均可进入结果页查看</p></div><button class="engine-close">×</button></header><div class="engine-drawer-body"><div class="record-summary"><span><small>当前初始版本</small><b id="baseVersion">待生成</b></span><span><small>初始版本数量</small><b id="recordGroupCount">0 个</b></span><span><small>采纳额度</small><b id="adoptQuotaSummary">每个初始版本 1 个</b></span></div><div class="record-browser"><aside class="record-base-panel"><div class="record-base-search"><span>⌕</span><input id="recordBaseSearch" placeholder="搜索订单号 / 初始版本 / 日期 / 操作人" autocomplete="off"></div><div class="record-base-list" id="recordBaseList"></div></aside><section class="record-group-panel"><div class="record-selected-head"><div><small>当前查看</small><b id="recordSelectedBase">—</b><span id="recordSelectedMeta">请选择初始版本</span></div><em id="recordSelectedQuota" class="record-quota free">采纳额度 0/1 可用</em></div><div class="record-table"><table><thead><tr><th>序号</th><th>排产版本</th><th>排产简要</th><th>排产操作时间</th><th>预计完成时间</th><th>操作人</th><th>状态</th><th>功能</th></tr></thead><tbody id="recordBody"></tbody></table></div></section></div></div></aside>
     <div class="engine-drawer-mask" id="engineOpMask"></div><aside class="engine-record-drawer engine-op-drawer" id="engineOpDrawer"><header><div><h2>APS 智能排程 · 操作日志</h2><p>记录加载、排产、采纳、导出、移出工单及订单级调整等关键操作</p></div><button class="engine-op-close">×</button></header><div class="engine-drawer-body"><div class="engine-op-toolbar"><label>⌕<input id="engineOpSearch" placeholder="搜索生产订单 / 调整项 / 操作人 / 批次"></label></div><div class="record-table engine-op-table"><table><thead><tr><th>操作时间</th><th>生产订单</th><th>调整内容</th><th>操作人</th><th>操作批次</th></tr></thead><tbody id="engineOpBody"></tbody></table></div><div class="engine-op-pager" id="engineOpPager"></div></div></aside>
     <div class="engine-drawer-mask detail-mask" id="detailMask"></div><aside class="engine-record-drawer detail-drawer" id="detailDrawer"><header><div><h2 id="detailTitle">排产列表记录</h2><p id="detailSub">完工概览与工序明细</p></div><button class="detail-max" title="最大化">□</button><button class="detail-close">×</button></header><div class="detail-tabs"><button class="on" data-tab="overview">完工概览</button><button data-tab="process">工序明细</button><span></span><button class="view-switch on" data-view="gantt">甘特图</button><button class="view-switch" data-view="list">列表</button></div><div class="engine-drawer-body" id="detailBody"></div><footer><button class="outline detail-close">关闭</button><button class="primary" id="detailAdopt">采纳</button><button class="outline" id="detailCompare">对比</button><button class="outline" id="detailLoad">加载APS排程</button></footer></aside>
     <div class="engine-confirm" id="engineConfirm"><section><h3 id="confirmTitle">加载历史排产版本</h3><p id="confirmText">请选择加载方式。</p><div class="engine-load-summary" id="loadSummary"></div><div><button class="outline" id="confirmCancel">取消</button><button class="primary" id="confirmOk">确认加载</button></div></section></div>
-    <div class="engine-route-fix" id="engineRouteFix" aria-hidden="true"><section><header><div><h3>排产前置条件未满足</h3><p id="engineRouteFixSub">请先补齐对应工艺路线的标准工时。</p></div><button type="button" id="engineRouteFixClose" aria-label="关闭">×</button></header><div class="engine-route-fix-body"><div class="engine-route-fix-order" id="engineRouteFixOrder"></div><ul id="engineRouteFixList"></ul><p class="engine-route-fix-note">点击“打开工艺配置”后，系统会进入对应路线并选中第一道缺少标准工时的工序。</p></div><footer><button type="button" class="outline" id="engineRouteFixLater">稍后处理</button><button type="button" class="primary" id="engineRouteFixOpen">打开工艺配置</button></footer></section></div>`;
+    <div class="engine-route-fix" id="engineRouteFix" aria-hidden="true"><section><header><div><h3>排产前置条件未满足</h3><p id="engineRouteFixSub">请检查工序绑定的设备和标准节拍。</p></div><button type="button" id="engineRouteFixClose" aria-label="关闭">×</button></header><div class="engine-route-fix-body"><div class="engine-route-fix-order" id="engineRouteFixOrder"></div><ul id="engineRouteFixList"></ul><p class="engine-route-fix-note">到设备与能力按工序编码配置设备和节拍，保存后可直接重新执行排产。</p></div><footer><button type="button" class="outline" id="engineRouteFixLater">稍后处理</button><button type="button" class="outline" id="engineRouteFixOpen">打开工艺配置</button><button type="button" class="primary" id="engineRouteFixDevices">打开设备与能力</button></footer></section></div>`;
   document.body.append(...overlay.children);
 
-  function recordBaseNames(){return [...new Set(records.map(r=>r.base||r.version).filter(Boolean))].sort((a,b)=>String(b).localeCompare(String(a),undefined,{numeric:true}))}
+  function recordBaseNames(){
+    const times=new Map();
+    for(const row of records){
+      const base=row.base||row.version;
+      if(base)times.set(base,Math.max(times.get(base)||0,Date.parse(row.time)||0));
+    }
+    return [...times.keys()].sort((a,b)=>times.get(b)-times.get(a));
+  }
   function recordBaseInfo(base){
     const initial=records.find(r=>r.type==='initial'&&(r.version===base||r.base===base));
     const schedules=records.filter(r=>r.type!=='initial'&&r.base===base).sort((a,b)=>String(b.version).localeCompare(String(a.version),undefined,{numeric:true}));
     const adopted=schedules.find(r=>r.everAdopted||r.status==='已采纳');
     return {base,initial,schedules,adopted,quotaUsed:!!adopted};
   }
-  function latestRecordBase(baseNames){
-    return [...baseNames].sort((a,b)=>{
-      const latest=base=>{const group=recordBaseInfo(base),times=[group.initial?.time,...group.schedules.map(item=>item.time)].filter(Boolean);return times.sort().at(-1)||''};
-      return String(latest(b)).localeCompare(String(latest(a)));
-    })[0]||'';
+  const recordTimeFormat=new Intl.DateTimeFormat('sv-SE',{
+    timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'medium',hourCycle:'h23'
+  });
+  function formatRecordTime(value){
+    const timestamp=value?Date.parse(value):NaN;
+    return Number.isFinite(timestamp)?recordTimeFormat.format(timestamp):'—';
   }
   function renderRecordBaseList(baseNames){
     const list=$('#recordBaseList');if(!list)return;
     const keyword=recordBaseKeyword.trim().toLowerCase();
-    const filtered=baseNames.filter(base=>{const g=recordBaseInfo(base),orderLabel=recordOrderLabels(g.initial||g.schedules[0]),text=[base,orderLabel,g.initial?.time,g.initial?.operator,g.adopted?.version].filter(Boolean).join(' ').toLowerCase();return !keyword||text.includes(keyword)});
-    if(!filtered.length){list.innerHTML='<div class="record-base-empty">未找到匹配的初始版本</div>';return}
+    const filtered=baseNames.filter(base=>{
+      if(!keyword)return true;
+      const group=recordBaseInfo(base);
+      const orders=[group.initial,...group.schedules].flatMap(record=>recordOrders(record));
+      const fields=[base,group.initial?.time,group.initial?.operator,...group.schedules.map(record=>record.version),
+        ...orders.flatMap(order=>[order.order,order.displayOrder,order.orderId])];
+      return fields.some(value=>String(value||'').toLowerCase().includes(keyword));
+    });
+    if(!filtered.length){
+      const empty=baseNames.length?'未找到匹配的初始版本':recordEmptyMessage();
+      const retry=!baseNames.length&&backendRecordsError
+        ?'<button type="button" class="record-base-more record-retry">重试</button>':'';
+      list.innerHTML=`<div class="record-base-empty">${esc(empty)}</div>${retry}`;
+      const retryButton=$('.record-retry',list);
+      if(retryButton)retryButton.onclick=()=>{hydrateBackendRecords(true);renderRecords()};
+      return;
+    }
     const shouldLimit=!keyword&&filtered.length>20,visible=shouldLimit&&!recordBaseExpanded?filtered.slice(0,20):filtered;
     const more=shouldLimit?`<button type="button" class="record-base-more">${recordBaseExpanded?'收起':'更多（'+(filtered.length-20)+'）'}</button>`:'';
-    list.innerHTML=visible.map(base=>{const g=recordBaseInfo(base),time=g.initial?.time||'初始快照未找到',op=g.initial?.operator||'—',active=base===selectedRecordBase,orderLabel=recordOrderLabels(g.initial||g.schedules[0]);return `<button type="button" class="record-base-item ${active?'on':''}" data-base="${esc(base)}"><span>${recordIdLabel(base)}<small class="record-base-orders" title="${esc(orderLabel)}">${esc(orderLabel)}</small><small class="record-base-meta">${esc(time)} · ${esc(op)}</small></span><em class="${g.quotaUsed?'used':'free'}">${g.quotaUsed?'已采纳':'可采纳'}</em><i>${g.schedules.length} 个排产版本</i></button>`}).join('')+more;
+    list.innerHTML=visible.map(base=>{const g=recordBaseInfo(base),time=g.initial?formatRecordTime(g.initial.time):'初始快照未找到',op=g.initial?.operator||'—',active=base===selectedRecordBase,orderLabel=recordOrderLabels(g.initial||g.schedules[0]);return `<button type="button" class="record-base-item ${active?'on':''}" data-base="${esc(base)}"><span>${recordIdLabel(base)}<small class="record-base-orders" title="${esc(orderLabel)}">${esc(orderLabel)}</small><small class="record-base-meta">${esc(time)} · ${esc(op)}</small></span><em class="${g.quotaUsed?'used':'free'}">${g.quotaUsed?'已采纳':g.schedules.some(recordHasExecutableTasks)?'可采纳':'无可采纳版本'}</em><i>${g.schedules.length} 个排产版本</i></button>`}).join('')+more;
     $$('.record-base-item',list).forEach(btn=>btn.onclick=()=>{selectedRecordBase=btn.dataset.base;renderRecords()});
     const moreBtn=$('.record-base-more',list);if(moreBtn)moreBtn.onclick=()=>{recordBaseExpanded=!recordBaseExpanded;renderRecordBaseList(baseNames)};
   }
@@ -439,14 +472,15 @@
     $('#baseVersion').textContent=currentInitial?.version||'待生成';
     const baseNames=recordBaseNames();
     const adoptedBases=baseNames.filter(base=>recordBaseInfo(base).quotaUsed);
-    if($('#recordGroupCount'))$('#recordGroupCount').textContent=`${baseNames.length} 个`;
-    if($('#adoptQuotaSummary'))$('#adoptQuotaSummary').textContent=`${adoptedBases.length}/${baseNames.length} 已使用 · 每个 1 个`;
-    if(!selectedRecordBase||!baseNames.includes(selectedRecordBase))selectedRecordBase=(currentInitial?currentBase:latestRecordBase(baseNames));
+    const waiting=!backendRecordsLoaded&&!baseNames.length;
+    if($('#recordGroupCount'))$('#recordGroupCount').textContent=waiting?'—':`${baseNames.length} 个`;
+    if($('#adoptQuotaSummary'))$('#adoptQuotaSummary').textContent=waiting?'—':`${adoptedBases.length}/${baseNames.length} 已使用 · 每个 1 个`;
+    if(!selectedRecordBase||!baseNames.includes(selectedRecordBase))selectedRecordBase=(currentInitial?currentBase:(baseNames[0]||''));
     renderRecordBaseList(baseNames);
     const selected=selectedRecordBase?recordBaseInfo(selectedRecordBase):null;
     const selectedBase=$('#recordSelectedBase'),selectedMeta=$('#recordSelectedMeta'),selectedQuota=$('#recordSelectedQuota');
     if(selectedBase){const orderLabel=recordOrderLabels(selected?.initial||selected?.schedules[0]);selectedBase.innerHTML=`${recordIdLabel(selected?.base, 'span', 'record-selected-id')}<span class="record-selected-order" title="${esc(orderLabel)}">${esc(orderLabel)}</span>`}
-    if(selectedMeta)selectedMeta.textContent=selected?`${selected.initial?.time||'未找到初始快照'} · ${selected.schedules.length} 个排产版本${selected.adopted?` · 已采纳 ${selected.adopted.version}`:''}`:'请选择初始版本';
+    if(selectedMeta)selectedMeta.textContent=selected?`${selected.initial?formatRecordTime(selected.initial.time):'未找到初始快照'} · ${selected.schedules.length} 个排产版本${selected.adopted?` · 已采纳 ${selected.adopted.version}`:''}`:'请选择初始版本';
     if(selectedQuota){selectedQuota.className=`record-quota ${selected?.quotaUsed?'used':'free'}`;selectedQuota.textContent=selected?.quotaUsed?`采纳额度 1/1 已使用 · ${selected.adopted?.version||''}`:'采纳额度 0/1 可用'}
     const groupRecords=[];if(selected?.initial)groupRecords.push(selected.initial);if(selected)groupRecords.push(...selected.schedules);
     const rows=groupRecords.map((r,idx)=>{
@@ -469,26 +503,48 @@
       const adoptBtn=isInitial?'':`<button class="op record-adopt" data-version-id="${esc(r.backendVersionId||r.backendVersion?.c_schedule_version_id||'')}" data-i="${i}" ${(baseHasAdopted||isAdopted||r.adopting||baselineMissing||failed)?'disabled':''}>${adoptLabel}</button>`;
       const apsLoadTitle=isInitial?'加载执行排产前的初始订单快照到APS智能排程':'加载该排产版本到APS智能排程，以列表形式复核排产结论';
       const resultLoadTitle=isInitial?'初始版本没有排产结果':(isAdopted?'加载已采纳版本的排产结果，可查看列表和甘特图':'查看该版本的预排列表和甘特图，不采纳、不改变正式排产');
-      const failureReason=r.backendVersion?.b_legacy_snapshot_missing?'该版本由旧排程逻辑生成，缺少输入快照，已禁止继续加载；请重新执行排产':Number(r.backendVersion?.n_invalid_duration_count||0)>0?'该版本包含缺少标准工时的任务，已禁止继续加载；请补齐工艺路线时间后重新排产':(r.backendVersion?.c_conflict_summary?.[0]?.reason||r.backendVersion?.j_conflict_summary?.[0]?.reason||'未生成可执行任务，请检查排程约束');
-      const failureText=failed?`<small class="record-failure-note">${esc(failureReason)}</small>`:'';
+      const storedConflicts = r.backendVersion?.j_conflict_summary;
+      const conflicts = Array.isArray(storedConflicts) ? storedConflicts : [];
+      const conflict = conflicts[0] || r.backendVersion?.c_conflict_summary?.[0];
+      const failureReason=r.backendVersion?.b_legacy_snapshot_missing?'该版本由旧排程逻辑生成，缺少输入快照，已禁止继续加载；请重新执行排产':Number(r.backendVersion?.n_invalid_duration_count||0)>0?'该版本包含缺少标准工时的任务，已禁止继续加载；请补齐工艺路线时间后重新排产':(conflict?.reason||conflict?.message||'未生成可执行任务，请检查排程约束');
+      const missingCalendars = conflicts.filter(item => item?.code === 'WORKSHOP_CALENDAR_UNAVAILABLE');
+      const missingShops = [...new Set(missingCalendars.flatMap(item => item.workshopCodes || []).filter(Boolean))];
+      const missingTools=new Map();
+      for(const issue of conflicts.filter(item=>item?.code==='TOOLING_UNAVAILABLE')){
+        const orderId=issue.orderId||String(issue.taskId||'').split(':')[0];
+        const order=orderRows.find(row=>row.orderId===orderId);
+        for(const tool of issue.toolIds||[]){
+          if(!missingTools.has(tool))missingTools.set(tool,new Set());
+          if(order)missingTools.get(tool).add(order.displayOrder||order.order||orderId);
+        }
+      }
+      const toolingDetails=missingTools.size?`<details class="record-failure-note"><summary>查看所需工装（${missingTools.size}）</summary>
+        ${[...missingTools].map(([tool,orders])=>`<div>${esc(tool)} ${[...orders].map(esc).join('、')}</div>`).join('')}</details>`:'';
+      const failureText=failed?`<small class="record-failure-note">${esc(failureReason)}${missingShops.length?`（缺少日历：${esc(missingShops.join('、'))}）`:''}</small>${toolingDetails}`:'';
       const apsLoadBtn=`<button class="op record-load-aps" data-i="${i}" title="${failed?'该版本没有可加载的排程任务':apsLoadTitle}" ${(isApsLoaded||failed)?'disabled':''}>${isApsLoaded?'APS已加载':failed?'无可加载任务':'加载APS排程'}</button>`;
       const resultLoadBtn=isInitial?'':`<button class="op record-load-result" data-i="${i}" title="${failed?'该版本没有预排任务':resultLoadTitle}" ${(isResultLoaded||failed)?'disabled':''}>${isResultLoaded?(isAdopted?'结果已加载':'预排已加载'):(failed?'无预排结果':isAdopted?'加载排产结果':'加载预排结果')}</button>`;
-      return `<tr class="${isApsLoaded?'record-loaded-row ':''}${isInitial?'record-initial-row':''}${failed?' record-failed-row':''}"><td>${idx+1}</td><td>${versionCell}</td><td>${esc(r.summary)}<small>${detailLine}</small>${failureText}</td><td>${esc(r.time)}</td><td>${esc(r.operator)}</td><td><span class="tag ${statusClass}">${esc(failed?'排程失败':r.status)}</span></td><td><div class="record-actions">${adoptBtn}${apsLoadBtn}${resultLoadBtn}</div></td></tr>`;
+      return `<tr class="${isApsLoaded?'record-loaded-row ':''}${isInitial?'record-initial-row':''}${failed?' record-failed-row':''}"><td>${idx+1}</td><td>${versionCell}</td><td>${esc(r.summary)}<small>${detailLine}</small>${failureText}</td><td class="record-time">${formatRecordTime(r.time)}</td><td class="record-time">${formatRecordTime(r.expectedCompletionTime)}</td><td>${esc(r.operator)}</td><td><span class="tag ${statusClass}">${esc(failed?'排程失败':r.status)}</span></td><td><div class="record-actions">${adoptBtn}${apsLoadBtn}${resultLoadBtn}</div></td></tr>`;
     });
-    $('#recordBody').innerHTML=rows.length?rows.join(''):'<tr><td colspan="7" class="record-no-data">请选择左侧初始版本查看排产记录</td></tr>';
+    $('#recordBody').innerHTML=rows.length?rows.join(''):`<tr><td colspan="8" class="record-no-data">${baseNames.length?'请选择左侧初始版本查看排产记录':recordEmptyMessage()}</td></tr>`;
     $$('.record-adopt').forEach(b=>b.onclick=e=>{e.stopPropagation();adopt(records[+b.dataset.i])});
     $$('.record-load-aps').forEach(b=>b.onclick=()=>confirmLoad(records[+b.dataset.i],'aps'));
     $$('.record-load-result').forEach(b=>b.onclick=()=>confirmLoad(records[+b.dataset.i],'result'));
   }
 
+  function recordEmptyMessage(){
+    if(backendRecordsRequest)return '正在加载排产记录…';
+    if(backendRecordsError)return backendRecordsError;
+    return backendRecordsLoaded?'暂无排产记录':'—';
+  }
+
   function openRecords(){
     recordBaseExpanded=false;
-    renderRecords();
     $('#recordMask').classList.add('show');
     $('#recordDrawer').classList.add('show');
     // 记录抽屉可能在滚动版本刚生成后打开；先显示现有快照，再从后端重载，
     // 确保候选滚动版本和正式版本不会停留在旧的内存列表。
     hydrateBackendRecords();
+    renderRecords();
     const search=$('#recordBaseSearch');
     if(search&&!search.dataset.bound){search.dataset.bound='1';search.oninput=()=>{recordBaseKeyword=search.value;recordBaseExpanded=false;renderRecordBaseList(recordBaseNames())}}
   }
@@ -563,9 +619,10 @@
     if(record.backendVersion)record.backendVersion.c_schedule_status='formal';
     logEngineSystem('采纳排产版本',`${isRollingCandidate?'滚动版本':'初始版本'} ${record.version} 切换为正式排产版本`,engineAuditBatch('ADOPT'));
     renderRecords();if(detailRecord===record)renderDetail();
+    hydrateBackendRecords(true);
     window.dispatchEvent(new CustomEvent('bz:accepted-version-changed',{detail:{version:record.version}}));
+    window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
     window.promiseUI?.notify(`已采纳 ${record.version}，已生成正式排产版本`);
-    hydrateBackendRecords();
   }
   let pendingLoadMode='aps';
   function confirmLoad(record,mode='aps'){
@@ -671,74 +728,143 @@
   function logEngineRun(rows,version){
     logEngineSystem('执行排产引擎',`执行排产引擎，生成排产版本 ${version}，本次共排产 ${rows.length} 单`,`SCH-${version}`);
   }
+  function fetchPendingLockedOrders(includePreviewed=false){
+    const filters={lock_status:'locked',stage_status:includePreviewed?'locked':'engine_pending'};
+    return window.BZApi.allOrders
+      ?window.BZApi.allOrders(filters)
+      :window.BZApi.orders({...filters,page:1,page_size:100});
+  }
   async function hydrateCurrentLockedOrders(){
     const hasSession=()=>!!(window.localStorage.getItem('bz.accessToken')||window.sessionStorage.getItem('bz.accessToken'));
     if(!window.BZApi||!hasSession()||loadedBaseline)return;
     const requestSeq=++lockedOrdersHydrationSeq;
+    lockedOrdersLoading=true;
+    lockedOrdersError=false;
+    refresh();
     try{
-      // APS 的候选集合必须来自后端完整的已锁订单集合，不能依赖计划池当前页。
-      // 计划池可能只加载了筛选后的少量行，直接复用它会导致 APS 显示 0 条。
-      const result=await (window.BZApi.allOrders
-        ? window.BZApi.allOrders({lock_status:'locked'})
-        : window.BZApi.orders({page:1,page_size:100,lock_status:'locked'}));
+      const result=await fetchPendingLockedOrders();
       if(requestSeq!==lockedOrdersHydrationSeq)return;
-      backendCurrentLockedOrders=(result.items||[]).filter(row=>row.b_locked&&!['scheduled','dispatched','partially_dispatched','running','completed','cancelled'].includes(String(row.c_order_status||'').toLowerCase())).map(row=>{
+      backendCurrentLockedOrders=(result.items||[]).map(row=>{
         const due=row.d_customer_due_time||'';
-        return {order:row.c_order_no||row.c_order_id,orderId:String(row.c_order_id||row.c_order_no||''),expectedVersion:Number(row.n_expected_version||1),displayOrder:row.c_order_display_no||row.c_order_no||row.c_order_id,sales:row.c_sales_order_no||'—',displaySales:row.c_sales_order_no||'—',customer:row.c_customer_id||'—',grade:row.c_customer_grade_snapshot||'—',product:row.c_product_id||'—',spec:row.c_specification||'—',qty:Number(row.n_order_quantity||0),due:due?String(due).slice(5,10):'—',dueFull:due?String(due).slice(0,10):'',urgent:row.b_urgent?'是':'否',material:row.c_material_ready_status||'—',materialComplete:['READY','齐套','已齐套'].includes(String(row.c_material_ready_status||''))};
+        return {order:row.c_order_no||row.c_order_id,orderId:String(row.c_order_id||row.c_order_no||''),expectedVersion:Number(row.n_expected_version||1),displayOrder:row.c_order_display_no||row.c_order_no||row.c_order_id,sales:row.c_sales_order_no||'—',displaySales:row.c_sales_order_no||'—',customer:row.c_customer_id||'—',grade:row.c_customer_grade_snapshot||'—',product:row.c_product_id||'—',spec:row.c_specification||'—',qty:Number(row.n_order_quantity||0),due:due?String(due).slice(5,10):'—',dueFull:due?String(due).slice(0,10):'',urgent:row.b_urgent?'是':'否',material:row.c_material_ready_status||'—',materialComplete:scheduleMaterialReady(row.c_material_ready_status)};
       });
-      refresh();
+      const pendingIds=new Set(backendCurrentLockedOrders.map(engineOrderKey));
+      for(const id of engineExcludedOrders){if(!pendingIds.has(id))engineExcludedOrders.delete(id);}
     }catch(error){
-      // 保留空数组而不是回退到计划池当前页；下一次进入 APS 或刷新事件会重试。
-      // 同时保留诊断信息，避免接口失败时页面静默显示“0 条”。
+      if(requestSeq!==lockedOrdersHydrationSeq)return;
+      lockedOrdersError=true;
+      console.warn('[APS] locked orders hydration failed',error);
+    }finally{
       if(requestSeq===lockedOrdersHydrationSeq){
-        backendCurrentLockedOrders=[];
-        console.warn('[APS] locked orders hydration failed',error);
+        lockedOrdersLoading=false;
         refresh();
       }
     }
   }
-  async function hydrateBackendRecords(){
-    const hasSession=()=>!!(window.localStorage.getItem('bz.accessToken')||window.sessionStorage.getItem('bz.accessToken'));
-    if(!window.BZApi||!hasSession())return;
-    const requestSeq=++backendRecordsRequestSeq;
-    try{
-      const [versionResult,orderResult,resourceResult]=await Promise.all([window.BZApi.versions(),window.BZApi.allOrders?window.BZApi.allOrders({include_readiness:'false'}):window.BZApi.orders({page:1,page_size:100,include_readiness:'false'}),window.BZApi.request('/aps/resources')]);
-      const resources=resourceResult.items||[];
-      const orderMap=new Map((orderResult.items||[]).map(row=>[String(row.c_order_id),row]));
-      const versions=versionResult.items||[];
-      const hydrated=await Promise.all(versions.slice(0,30).map(async version=>{
-        // 单个历史版本接口失败不能阻断整个记录列表；失败版本仍保留
-        // 版本头信息，成功版本照常展示任务和订单快照。
-        let tasks=[],tasksLoaded=true;
-        try{tasks=(await window.BZApi.request(`/aps/schedule-versions/${encodeURIComponent(version.c_schedule_version_id)}/tasks`)).items||[]}catch(error){tasksLoaded=false;console.warn('[APS] schedule version tasks failed',version.c_schedule_version_no,error)}
-        const inputSummary=version.j_input_summary&&typeof version.j_input_summary==='object'?version.j_input_summary:{};
-        const inputOrders=Array.isArray(inputSummary.orders)?inputSummary.orders:[];
-        const taskRows=tasks.map(task=>{const source=orderMap.get(String(task.c_order_id||''))||{};return {...source,...task,orderId:task.c_order_id||source.c_order_id}});
-        const inputRows=inputOrders.map(input=>({...input,...(orderMap.get(String(input.orderId||input.c_order_id||input.order_id||input.order||''))||{})}));
-        const orders=orderSnapshotFromTasks(taskRows,inputRows);
-        const status=version.c_schedule_status;
-        const taskCount=Number(version.n_task_count??tasks.length),orderCount=Number(version.n_order_count??orders.length);
-        return {backendVersionId:version.c_schedule_version_id,backendVersion:version,version:version.c_schedule_version_no||version.c_schedule_version_id,base:version.c_data_baseline_id||version.c_schedule_version_no||version.c_schedule_version_id,time:version.d_create_time||'—',operator:version.c_created_by||'—',status:status==='formal'?'已采纳':status==='candidate'?'待采纳':'历史版本',everAdopted:status==='formal'||!!version.d_adopted_time,type:'backend',summary:`${orderCount} 单 · ${taskCount} 个任务`,orders,inputOrders,tasks,tasksLoaded,taskCount,score:'—',onTime:'—',switches:'—',load:'—'};
-      }));
-      // 后端持久化了排产前订单快照后，在记录列表中补一条“初始版本”。
-      // 这样刷新页面仍能看到本次排产实际输入的订单，而不是只有孤立候选版本。
-      const initialByBase=new Map();
-      hydrated.forEach(record=>{
-        if(!record.inputOrders?.length||initialByBase.has(record.base))return;
-        const inputRows=record.inputOrders.map(input=>({...input,...(orderMap.get(String(input.orderId||input.c_order_id||input.order_id||input.order||''))||{})}));
-        const orders=orderSnapshotFromTasks([],inputRows);
-        initialByBase.set(record.base,{type:'initial',base:record.base,version:record.base,time:record.time,operator:record.operator,status:'初始版本',summary:`${orders.length} 单 · 执行排产前快照`,orders,inputOrders:record.inputOrders,tasks:[],score:'—',onTime:'—',switches:'—',load:'—'});
-      });
-      // 多个刷新事件可能同时触发；只允许最后一次响应覆盖页面记录，
-      // 避免较早请求把刚生成的滚动候选版本覆盖掉。
-      if(requestSeq!==backendRecordsRequestSeq)return;
-      records=[...initialByBase.values(),...hydrated];
-      backendRecordsLoaded=true;
-      renderRecords();
-      refresh();
-    }catch(error){
-      // 后端不可用时不把本地草稿冒充正式历史；保留当前内存草稿供用户继续处理。
+  function hydrateBackendRecords(force=false){
+    const token=window.localStorage.getItem('bz.accessToken')||window.sessionStorage.getItem('bz.accessToken');
+    if(!window.BZApi||!token)return Promise.resolve();
+    if(backendRecordsSession!==token){
+      backendRecordsSession=token;
+      backendRecordsRequest=null;
       backendRecordsLoaded=false;
+      backendRecordsLoadedAt=0;
+      records=[];
+    }
+    if(backendRecordsRequest){
+      return force?backendRecordsRequest.then(()=>hydrateBackendRecords(true)):backendRecordsRequest;
+    }
+    if(!force&&backendRecordsLoadedAt&&Date.now()-backendRecordsLoadedAt<recordFreshMs)return Promise.resolve();
+    backendRecordsError='';
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),recordTimeoutMs);
+    const request=window.BZApi.request('/aps/schedule-versions?limit=30',{priority:'high',signal:controller.signal}).then(result=>{
+      if(backendRecordsRequest!==request)return;
+      const initialByBase=new Map();
+      const hydrated=(result.items||[]).map(version=>{
+        const inputOrders=Array.isArray(version.j_input_summary?.orders)?version.j_input_summary.orders:[];
+        const orders=orderSnapshotFromTasks(version.j_record_orders,inputOrders);
+        const status=version.c_schedule_status;
+        const id=version.c_schedule_version_id,number=version.c_schedule_version_no||id;
+        const base=version.c_data_baseline_id||number,time=version.d_create_time||'—',operator=version.c_created_by||'—';
+        const taskCount=Number(version.n_task_count||0),orderCount=Number(version.n_order_count??orders.length);
+        if(inputOrders.length&&!initialByBase.has(base)){
+          initialByBase.set(base,{type:'initial',base,version:base,time,operator,status:'初始版本',
+            summary:`${inputOrders.length} 单 · 执行排产前快照`,orders:orderSnapshotFromTasks([],inputOrders),
+            inputOrders,score:'—',onTime:'—',switches:'—',load:'—'});
+        }
+        return {backendVersionId:id,backendVersion:version,version:number,base,time,operator,
+          expectedCompletionTime:version.d_expected_completion_time,
+          status:status==='formal'?'已采纳':status==='candidate'?'待采纳':'历史版本',
+          everAdopted:status==='formal'||!!version.d_adopted_time,type:'backend',
+          summary:`${orderCount} 单 · ${taskCount} 个任务`,orders,inputOrders,taskCount,
+          score:'—',onTime:'—',switches:'—',load:'—'};
+      });
+      records=[...initialByBase.values(),...hydrated];
+      const fresh=latestRunVersionId&&hydrated.find(record=>record.backendVersionId===latestRunVersionId);
+      if(fresh){selectedRecordBase=fresh.base;latestRunVersionId='';}
+      backendRecordsLoaded=true;
+      backendRecordsLoadedAt=Date.now();
+    }).catch(error=>{
+      if(backendRecordsRequest!==request)return;
+      backendRecordsLoadedAt=0;
+      backendRecordsError=controller.signal.aborted?'排产记录加载超时':'排产记录加载失败';
+      console.warn('[APS] schedule records failed',error);
+    }).finally(()=>{
+      clearTimeout(timer);
+      if(backendRecordsRequest!==request)return;
+      backendRecordsRequest=null;
+      if($('#recordDrawer').classList.contains('show'))renderRecords();
+    });
+    backendRecordsRequest=request;
+    return request;
+  }
+
+  async function fetchRecordDetails(record,mode){
+    if(!record.backendVersionId&&!record.inputOrders?.length)return record;
+    const [result,resources]=await Promise.all([
+      record.backendVersionId
+        ?window.BZApi.request(`/aps/schedule-versions/${encodeURIComponent(record.backendVersionId)}/tasks`)
+        :{items:[]},
+      mode==='result'?window.BZApi.request('/aps/resources'):{items:[]},
+    ]);
+    const tasks=result.items||[];
+    if(record.backendVersionId&&!tasks.length)throw new Error('该排产版本暂无可加载任务，请刷新排产记录');
+    const inputOrders=record.inputOrders||[];
+    const orderIds=[...new Set([...inputOrders,...tasks].map(orderSnapshotId).filter(Boolean))];
+    const lookups=[];
+    for(let index=0;index<orderIds.length;index+=32){
+      const query=new URLSearchParams({page_size:'100',include_readiness:'false'});
+      orderIds.slice(index,index+32).forEach(id=>query.append('order_ids',id));
+      lookups.push(window.BZApi.request(`/aps/orders?${query}`));
+    }
+    const pages=await Promise.all(lookups);
+    const orderMap=new Map(pages.flatMap(page=>(page.items||[]).map(row=>[String(row.c_order_id),row])));
+    const taskRows=tasks.map(task=>{
+      const source=orderMap.get(String(task.c_order_id||''))||{};
+      return {...source,...task,orderId:task.c_order_id||source.c_order_id};
+    });
+    const inputRows=inputOrders.map(input=>({...input,...(orderMap.get(orderSnapshotId(input))||{})}));
+    return {...record,tasks,orders:orderSnapshotFromTasks(taskRows,inputRows),resources:resources.items||[]};
+  }
+
+  async function confirmRecordDetails(){
+    const record=detailRecord,mode=pendingLoadMode,dialog=$('#engineConfirm'),button=$('#confirmOk');
+    if(!record||button.disabled)return;
+    button.disabled=true;
+    button.textContent='正在加载…';
+    try{
+      const loaded=await fetchRecordDetails(record,mode);
+      if(!dialog.classList.contains('show')||detailRecord!==record||pendingLoadMode!==mode)return;
+      dialog.classList.remove('show');
+      closeDetail();
+      if(mode==='result')loadToResult(loaded);
+      else loadToAps(loaded);
+    }catch(error){
+      if(dialog.classList.contains('show'))window.promiseUI?.notify(error.message||'排产版本详情加载失败，请重试');
+    }finally{
+      button.disabled=false;
+      button.textContent='确认加载';
     }
   }
   // 页面记录抽屉在联试后可显式刷新后端版本，仍复用同一套页面渲染与权限边界。
@@ -755,13 +881,13 @@
     const missing=Array.isArray(first.missingProcesses)?first.missingProcesses:[];
     pendingRouteFix={
       orderId:first.orderId||'',orderNo:first.orderNo||first.orderId||'',
-      routeId:first.routeId||'',routeCode:first.routeCode||'',
+      routeId:first.routeId||'',routeCode:first.routeCode||'',variantCode:first.routeVariant||'',
       processCode:missing[0]?.processCode||'',processName:missing[0]?.processName||''
     };
     const order=$('#engineRouteFixOrder'),list=$('#engineRouteFixList'),sub=$('#engineRouteFixSub');
     if(order)order.textContent=`订单：${first.orderNo||first.orderId||'—'} · 路线：${first.routeCode||'未返回路线编码'}`;
-    if(sub)sub.textContent=blocked.length>1?`共 ${blocked.length} 条订单需要补齐工艺路线，先打开第一条订单的配置。`:'请先补齐该订单工艺路线中的标准工时。';
-    if(list)list.innerHTML=missing.length?missing.map(row=>`<li><b>${esc(row.processName||row.processCode||'未命名工序')}</b><span>${esc(row.processCode||'无工序编码')} · 标准工时未维护</span></li>`).join(''):'<li><b>工艺路线数据不完整</b><span>请检查路线结构和工序主数据</span></li>';
+    if(sub)sub.textContent=blocked.length>1?`共 ${blocked.length} 条订单需要维护工艺或设备配置，先处理第一条。`:(first.reason||'请检查该工序的设备能力和节拍。');
+    if(list)list.innerHTML=missing.length?missing.map(row=>`<li><b>${esc(row.processName||row.processCode||'未命名工序')}</b><span>${esc(row.processCode||'无工序编码')}</span></li>`).join(''):'<li><b>工艺路线数据不完整</b><span>请检查路线结构和工序主数据</span></li>';
     const modal=$('#engineRouteFix');
     modal?.classList.add('show');
     modal?.setAttribute('aria-hidden','false');
@@ -779,19 +905,31 @@
     );
     if(!opened)window.promiseUI?.notify('未能定位对应工艺路线，请在产品排产工艺页搜索订单号');
   }
+  const runFailureNoticeMs=5000;
+  let runDismissTimer;
+  function dismissEngineRun(){
+    clearTimeout(runDismissTimer);
+    $('#engineRunMask')?.classList.remove('show');
+  }
+  const notifyRunFailure=message=>window.promiseUI?.notify(message,runFailureNoticeMs);
   async function run(){
-    if(engineEditMode){window.promiseUI?.notify('请先保存或取消当前编辑，再执行排产引擎');return}
-    if(engineRunning)return;
-    if(!window.BZApi){window.promiseUI?.notify('后端接口未连接，无法执行排产');return}
+    if(engineEditMode){notifyRunFailure('请先保存或取消当前编辑，再执行排产引擎');return}
+    if(engineRunning||(loadedBaseline&&loadedBaseline.type!=='initial'))return;
+    if(!window.BZApi){notifyRunFailure('后端接口未连接，无法执行排产');return}
+    clearTimeout(runDismissTimer);
     engineRunning=true;
     refresh();
     const mask=$('#engineRunMask'),bar=$('#engineRunBar'),steps=$$('#engineRunSteps li');
+    const close=$('#engineRunClose');
     const title=$('#engineRunTitle'),sub=$('#engineRunSub');
+    let keepFailure=false;
+    close.hidden=true;
     const stage=(index,state,message,progress)=>{
       const step=steps[index];
       if(step){step.className=state;$('small',step).textContent=message}
       if(bar&&progress!=null)bar.style.width=`${progress}%`;
-      if(title)title.textContent=state==='error'?'排产校验未通过':'排产引擎执行中';
+      if(state==='error')keepFailure=true;
+      if(title)title.textContent=state==='error'?'排产未完成':'排产引擎执行中';
       if(sub)sub.textContent=state==='error'?'请先处理提示中的数据问题后重新执行':message;
     };
     // Show the progress card before the first network call.  The order list
@@ -803,37 +941,57 @@
     try{
       // 排产只处理已锁定订单；拉取全部 1700+ 订单会触发多页实时齐套计算，
       // 让按钮在无关订单上等待十几秒。限定 lock_status 后仍保留完整齐套校验。
-      const result=await (window.BZApi.allOrders?window.BZApi.allOrders({lock_status:'locked'}):window.BZApi.orders({page:1,page_size:100,lock_status:'locked'}));
-      stage(0,'done',`已读取 ${result.items?.length||0} 条锁定订单`,28);
+      const replanIds=loadedBaseline?new Set(loadedBaseline.orders.map(engineOrderKey)):null;
+      const result=await fetchPendingLockedOrders(!!replanIds);
       // The visible APS list may have orders explicitly removed for this run.
       // Reuse that same exclusion set when building the backend request; otherwise
       // a removed order is silently sent back to /schedule-runs from the fresh
       // order query and the page result differs from the submitted plan.
-      const rows=(result.items||[]).filter(x=>x.b_locked&&!['scheduled','dispatched','partially_dispatched','running','completed','cancelled'].includes(String(x.c_order_status||'').toLowerCase())&&!engineExcludedOrders.has(String(x.c_order_id||x.c_order_no||'')));
+      const pending=(result.items||[]).filter(row=>!replanIds||replanIds.has(String(row.c_order_id||row.c_order_no||'')));
+      const rows=pending.filter(row=>!engineExcludedOrders.has(String(row.c_order_id||row.c_order_no||'')));
       // Only explicitly verified material-ready orders may enter the engine.
       // UNKNOWN must remain in the pool; sending it together with a READY
       // order makes one stale test order block the whole simulation run.
-      const eligible=rows.filter(x=>['READY','齐套','已齐套'].includes(String(x.c_material_ready_status||'').trim()));
-      if(!eligible.length){stage(1,'error','没有可排产的齐套订单',100);window.promiseUI?.notify(rows.length?'已锁订单均存在物料缺口，完成齐套或授权放行后再排程':'暂无已锁待排产生产订单');return}
+      const eligible=rows.filter(x=>scheduleMaterialReady(x.c_material_ready_status));
+      const removed=pending.length-rows.length,shortage=rows.length-eligible.length;
+      const counts=[`待排产 ${pending.length} 单`,`本次校验 ${eligible.length} 单`];
+      if(removed)counts.push(`已移出 ${removed} 单`);
+      if(shortage)counts.push(`未齐套 ${shortage} 单`);
+      stage(0,'done',counts.join(' · '),28);
+      if(!eligible.length){
+        const message=shortage?'当前订单均未齐套':removed?'本次订单已全部移出，可在列表恢复':'暂无已锁待排产订单';
+        stage(1,'error',message,100);notifyRunFailure(message);return;
+      }
       stage(1,'running',`正在校验 ${eligible.length} 条订单的工艺路线…`,42);
       if(window.BZApi.scheduleReadiness){
         const readiness=await window.BZApi.scheduleReadiness(eligible.map(x=>x.c_order_id));
         const blocked=(readiness.items||[]).filter(item=>!item.ready);
         if(blocked.length){
           const first=blocked[0],detail=first.reason||'工艺路线或排产前置条件未满足';
-          const action=first.reasonCode==='ROUTE_DURATION_MISSING'?'；请到“基础数据 → 产品排产工艺”为上述工序填写标准节拍':'';
           stage(1,'error',`校验未通过：${detail}`,100);
-          if(first.reasonCode==='ROUTE_DURATION_MISSING')showRouteFix(blocked);
-          else window.promiseUI?.notify(`排产未生成：${detail}${first.orderNo?`（订单 ${first.orderNo}）`:''}${action}`);
+          if(['ROUTE_DURATION_MISSING','RESOURCE_CAPABILITY_MISMATCH'].includes(first.reasonCode)){
+            keepFailure=false;
+            showRouteFix(blocked);
+          }else notifyRunFailure(`排产未生成：${detail}${first.orderNo?`（订单 ${first.orderNo}）`:''}`);
           return;
         }
       }
       stage(1,'done','工艺路线与排产前置条件已通过',55);
       stage(2,'running','正在执行设备与时窗分配…',68);
-      const runResult=await window.BZApi.schedule(eligible.map(x=>x.c_order_id));
-      const solved=['optimal','feasible','timeout_with_solution'].includes(runResult.solverStatus);
+      const runResult=await window.BZApi.schedule(eligible.map(x=>x.c_order_id),undefined,{pendingOnly:!replanIds});
+      latestRunVersionId=runResult.scheduleVersionId||'';
+      if($('#recordDrawer').classList.contains('show'))hydrateBackendRecords(true);
+      const solved=['optimal','feasible','timeout_with_solution'].includes(runResult.solverStatus)&&Number(runResult.taskCount)>0;
+      if(solved){
+        const scheduledIds=new Set(runResult.scheduledOrderIds||[]);
+        if(backendCurrentLockedOrders){
+          backendCurrentLockedOrders=backendCurrentLockedOrders.filter(order=>!scheduledIds.has(engineOrderKey(order)));
+        }
+        if(loadedBaseline)clearLoadedBaseline();
+        clearEngineExcludedOrders();
+      }
       stage(2,solved?'done':'error',solved?'设备与时窗分配已完成':'设备与时窗分配未生成',solved?88:100);
-      stage(3,solved?'done':'error',solved?'排产版本已生成':'请处理排产冲突后重试',100);
+      if(solved)stage(3,'done','排产版本已生成',100);
       // 排程结果已由后端保存；页面数据刷新放到后台，不能阻塞按钮反馈。
       // backend-refresh 会同时刷新订单池、风险和排产记录，避免这里重复等待一次完整刷新。
       window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
@@ -843,10 +1001,21 @@
         const reason=conflict.reason||conflict.message||'存在未满足的工艺、设备、工装或物料约束';
         const order=eligible.find(item=>String(item.c_order_id)===String(conflict.orderId));
         const ref=order?.c_order_no?`（订单 ${order.c_order_no}）`:'';
-        window.promiseUI?.notify(`排程未生成：${reason}${ref}`);
+        stage(3,'error',`${reason}${ref}`,100);
+        notifyRunFailure(`排程未生成：${reason}${ref}`);
       }
-    }catch(error){window.promiseUI?.notify(error.message||'排程执行失败')}
-    finally{engineRunning=false;refresh();setTimeout(()=>mask?.classList.remove('show'),300)}
+    }catch(error){
+      if(error.status===409)hydrateCurrentLockedOrders();
+      const message=error.message||'排程执行失败';
+      stage(steps.findIndex(step=>step.classList.contains('running')),'error',message,100);
+      notifyRunFailure(message);
+    }
+    finally{
+      engineRunning=false;
+      refresh();
+      close.hidden=!keepFailure;
+      runDismissTimer=setTimeout(dismissEngineRun,keepFailure?runFailureNoticeMs:300);
+    }
   }
   $('#engineRecords').onclick=openRecords;
   $('#engineOperationLog').onclick=openEngineOperationLog;
@@ -857,18 +1026,39 @@
   $('#engineRouteFixClose').onclick=closeRouteFix;
   $('#engineRouteFixLater').onclick=closeRouteFix;
   $('#engineRouteFixOpen').onclick=openRouteFix;
+  $('#engineRouteFixDevices').onclick=()=>{
+    closeRouteFix();
+    document.querySelector('[data-page="device"]')?.click();
+  };
   $('#run').onclick=run;
-  $('#engineReturnCurrent').onclick=clearLoadedBaseline;
+  $('#engineRunClose').onclick=dismissEngineRun;
+  $('#engineReturnCurrent').onclick=()=>{
+    clearLoadedBaseline();
+    hydrateCurrentLockedOrders();
+  };
+  $('#engineRestoreExcluded').onclick=()=>{
+    if(lockedOrdersError){hydrateCurrentLockedOrders();return;}
+    clearEngineExcludedOrders();
+    refresh();
+  };
   $('#recordMask').onclick=closeRecords;$('.engine-close').onclick=closeRecords;
   $('#engineOpMask').onclick=closeEngineOperationLog;$('.engine-op-close').onclick=closeEngineOperationLog;
-  $('#detailMask').onclick=closeDetail;$$('.detail-close').forEach(b=>b.onclick=closeDetail);$('.detail-max').onclick=()=>$('#detailDrawer').classList.toggle('max');$$('.detail-tabs [data-tab]').forEach(b=>b.onclick=()=>{detailTab=b.dataset.tab;renderDetail()});$$('.view-switch').forEach(b=>b.onclick=()=>{detailView=b.dataset.view;renderDetail()});$('#detailAdopt').onclick=()=>adopt(detailRecord);$('#detailCompare').onclick=compareVersions;$('#detailLoad').onclick=()=>confirmLoad(detailRecord,'aps');$('#confirmCancel').onclick=()=>$('#engineConfirm').classList.remove('show');$('#confirmOk').onclick=()=>{const record=detailRecord,mode=pendingLoadMode;$('#engineConfirm').classList.remove('show');closeDetail();mode==='result'?loadToResult(record):loadToAps(record)};
-  $$('[data-page="engine"]').forEach(b=>b.addEventListener('click',()=>setTimeout(()=>{refresh();hydrateCurrentLockedOrders();hydrateBackendRecords()},0)));
+  $('#detailMask').onclick=closeDetail;$$('.detail-close').forEach(b=>b.onclick=closeDetail);$('.detail-max').onclick=()=>$('#detailDrawer').classList.toggle('max');$$('.detail-tabs [data-tab]').forEach(b=>b.onclick=()=>{detailTab=b.dataset.tab;renderDetail()});$$('.view-switch').forEach(b=>b.onclick=()=>{detailView=b.dataset.view;renderDetail()});$('#detailAdopt').onclick=()=>adopt(detailRecord);$('#detailCompare').onclick=compareVersions;$('#detailLoad').onclick=()=>confirmLoad(detailRecord,'aps');$('#confirmCancel').onclick=()=>$('#engineConfirm').classList.remove('show');$('#confirmOk').onclick=confirmRecordDetails;
+  function loadEnginePage(){
+    hydrateBackendRecords();
+    hydrateCurrentLockedOrders();
+  }
   window.addEventListener('bz:page-shown',event=>{
     if(event.detail?.page!=='engine')return;
-    setTimeout(()=>{refresh();hydrateCurrentLockedOrders();hydrateBackendRecords()},0);
+    loadEnginePage();
   });
-  window.addEventListener('bz:backend-data-refreshed',()=>{if(document.querySelector('#engine.show'))hydrateBackendRecords()});
-  window.addEventListener('bz:backend-refresh',()=>{if(document.querySelector('#engine.show'))hydrateCurrentLockedOrders()});
-  window.addEventListener('bz:login-success',()=>{if(document.querySelector('#engine.show')){hydrateCurrentLockedOrders();hydrateBackendRecords()}});
-  refresh();renderRecords();hydrateCurrentLockedOrders();
+  window.addEventListener('bz:backend-refresh',()=>{
+    backendRecordsLoadedAt=0;
+    if(document.querySelector('#engine.show'))hydrateCurrentLockedOrders();
+    if($('#recordDrawer').classList.contains('show'))hydrateBackendRecords();
+  });
+  window.addEventListener('bz:order-state-changed',()=>{if(engine.classList.contains('show'))hydrateCurrentLockedOrders()});
+  window.addEventListener('bz:login-success',()=>{if(engine.classList.contains('show'))loadEnginePage()});
+  refresh();renderRecords();
+  if(engine.classList.contains('show'))loadEnginePage();
 })();

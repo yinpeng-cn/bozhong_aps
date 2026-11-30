@@ -12,7 +12,7 @@ from app.services.ids import new_id
 from app.services.customer_grade import current_customer_grade
 from app.api.orders import _active_route_code, _material_readiness_for_product
 from app.scheduling.constraint_model import ConstraintService
-from app.scheduling.outsource_inputs import effective_order_steps, load_order_policies, process_policy, committed_parts, device_bindings, device_times, outside_allowed, RECEIVED
+from app.scheduling.outsource_inputs import effective_order_steps, load_order_policies, process_policy, committed_parts, device_bindings, device_changeovers, device_times, outside_allowed, RECEIVED
 from app.services.duration import duration_for_quantity
 from app.scheduling.snapshot_builder import build_planning_snapshot
 from app.scheduling.planning_models import scenario_policy
@@ -72,7 +72,8 @@ def _finite_capacity_trial(db, process_rows, earliest, product_id=None, *, speci
             except json.JSONDecodeError:
                 constraints = {}
         part_qty = float(row.get('partQuantity', quantity))
-        durations, setups = device_times(bindings.get(row.get('c_process_code'), []), part_qty, constraints)
+        process_bindings = bindings.get(row.get('c_process_code'), [])
+        durations, setups = device_times(process_bindings, part_qty, constraints)
         duration = duration_for_quantity(row.get('n_standard_duration'), constraints, part_qty, quantity)
         if not duration and durations:
             constraints = {**constraints, 'taktResources':list(durations)}
@@ -92,9 +93,11 @@ def _finite_capacity_trial(db, process_rows, earliest, product_id=None, *, speci
             'duration_minutes': max(1, duration or min(durations.values(),default=1)),
             'metadata': {
                 'process_code': row.get('c_process_code'),
+                'route_handoff_at': row.get('routeHandoffAt'),
                 'specification': specification,
                 'constraints': constraints, 'resource_duration_minutes': durations,
                 'resource_setup_minutes': setups,
+                'resource_changeover_minutes': device_changeovers(process_bindings),
                 'customer_grade': customer_grade,
                 'urgent': bool(urgent),
                 'sequence': row.get('n_sequence_no') or index + 1,
@@ -136,14 +139,17 @@ def evaluate(order_id: str, db: Session=Depends(get_db), user=Depends(require_pe
     quantity = float(order['n_order_quantity'])
     trial_processes = []
     release_at = None
+    route_handoff_at = None
     for sequence,row in enumerate(process_rows,1):
         saved = row.get('saved_route') or {}
         constraints, fact = process_policy(policy, row['c_process_name'], row['c_process_code'], row['j_process_constraints'], saved)
         for qty,part_constraints in committed_parts(quantity,constraints,fact):
             trial_processes.append({**row,'n_standard_duration':saved.get('routeStandardMinutes', row['n_standard_duration']),
                                     'j_process_constraints':part_constraints,'partQuantity':qty,
-                                    'n_sequence_no':sequence,'releaseAt':release_at})
+                                    'n_sequence_no':sequence,'releaseAt':release_at,'routeHandoffAt':route_handoff_at})
+        route_handoff_at = None
         if fact and fact['status'] in RECEIVED and fact['returnedAt']:
+            route_handoff_at = fact['returnedAt']
             release_at = max(release_at,fact['returnedAt']) if release_at else fact['returnedAt']
     process_rows = trial_processes
     minutes=sum(float(row['n_standard_duration'] or 0) for row in process_rows)

@@ -28,6 +28,7 @@ class ScheduleRunRequest(BaseModel):
     order_ids: list[str] = Field(min_length=1)
     rule_version_id: str = 'rule-default'
     algorithm_mode: str = 'quick'
+    pending_only: bool = False
 
 class AdoptRequest(BaseModel):
     expected_version: int = Field(..., ge=1)

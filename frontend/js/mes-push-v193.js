@@ -14,18 +14,26 @@
     return {status:'failed',valid:false,reason:'任务当前状态不可下发'};
   }
   function buildTasks(reset=false){const s=source();if(tasks.length&&!reset)return;tasks=s.tasks.filter(t=>t.mode!=='委外').map((t,i)=>({id:t.backendId||t.id,version:s.version,expectedVersion:Number(t.expectedVersion||t.n_expected_version||t.backend?.n_expected_version||1),order:t.order,product:t.product||'—',process:t.process||'—',device:t.device||'—',qty:Number(t.qty)||0,start:fmtDate(t.planStart),end:fmtDate(t.planEnd),priority:i+1,operation:'CREATE',status:['dispatched','running','completed'].includes(t.status)?'pushed':'pending',valid:true,reason:'',backend:t})).filter(t=>t.id);selected.clear()}
-  async function loadBackend(){
+  let loadId=0;
+  async function loadBackend(snapshot){
+    const id=++loadId;
     try {
-      const versions=await window.BZApi.versions();
-      const formal=versions.items?.find(v=>v.c_schedule_status==='formal');
+      const formal=snapshot ? snapshot.version : (await window.BZApi.versions()).items?.find(v=>v.c_schedule_status==='formal');
+      if(id!==loadId)return;
       if(!formal){tasks=[];records=[];backendVersionId='';return render()}
+      const backendTasks=(snapshot ? snapshot.tasks : (await window.BZApi.request(`/aps/schedule-versions/${encodeURIComponent(formal.c_schedule_version_id)}/tasks`)).items||[])
+        .filter(t=>t.j_schedule_details?.processingMode!=='outsource');
+      if(id!==loadId)return;
+      if(backendVersionId!==formal.c_schedule_version_id)records=[];
       backendVersionId=formal.c_schedule_version_id;
-      const [taskResult,logResult]=await Promise.all([window.BZApi.request(`/aps/schedule-versions/${encodeURIComponent(backendVersionId)}/tasks`),window.BZApi.integrationLogs()]);
-      const backendTasks=(taskResult.items||[]).filter(t=>t.j_schedule_details?.processingMode!=='outsource');
       tasks=backendTasks.map((t,i)=>({id:t.c_task_id,version:formal.c_schedule_version_no,expectedVersion:Number(t.n_expected_version||1),order:t.c_order_no||t.c_order_id,product:t.c_product_id||'—',process:t.c_process_name||t.c_order_process_id||'—',device:t.c_resource_id||'—',qty:Number(t.n_plan_quantity)||0,start:fmtDate(t.d_plan_start_time),end:fmtDate(t.d_plan_end_time),priority:i+1,operation:'CREATE',...backendDispatchState(t),backend:t}));
-      records=(logResult.items||[]).filter(x=>x.c_interface_no==='IF-MES-003').map(x=>{const r=x.j_response_summary||{};return {no:x.c_business_batch_id||x.c_log_id,version:formal.c_schedule_version_no,time:fmtDate(x.d_request_time),user:x.c_operator_id||'—',count:Number(r.total)||Number(r.success)||0,success:Number(r.success)||0,failed:Number(r.failed)||0}});
       selected.clear();render();
-    } catch(error){tasks=[];records=[];backendVersionId='';render();notify(error.message||'MES数据加载失败')}
+      const logResult=await window.BZApi.integrationLogs();
+      if(id!==loadId)return;
+      records=(logResult.items||[]).filter(x=>x.c_interface_no==='IF-MES-003').map(x=>{const r=x.j_response_summary||{};return {no:x.c_business_batch_id||x.c_log_id,version:formal.c_schedule_version_no,time:fmtDate(x.d_request_time),user:x.c_operator_id||'—',count:Number(r.total)||Number(r.success)||0,success:Number(r.success)||0,failed:Number(r.failed)||0}});
+      if(tab==='records')renderRecords();
+      $('#mesRecordCount').textContent=records.length;
+    } catch(error){if(id===loadId&&error.status!==401&&error.status!==403)notify(error.message||'MES数据加载失败')}
   }
   function ensure(){if($('#mesPushCenter'))return;document.body.insertAdjacentHTML('beforeend',`<div class="mes-mask" id="mesMask"></div><section class="mes-center" id="mesPushCenter"><header class="mes-head"><div><h2>MES 推送中心</h2><p>将当前正式采用版本按设备工序任务推送至 MES，作为现场派工与执行基线</p></div><div><span class="mes-version" id="mesVersion"></span><button class="mes-close" id="mesClose">×</button></div></header><nav class="mes-tabs" id="mesTabs"><button data-tab="all">全部 <em id="mesAllCount">0</em></button><button class="on" data-tab="pending">待推送 <em id="mesPendingCount">0</em></button><button data-tab="pushed">已推送 <em id="mesPushedCount">0</em></button><button data-tab="failed">失败/变更 <em id="mesFailedCount">0</em></button><button data-tab="records">推送记录 <em id="mesRecordCount">0</em></button></nav><div class="mes-body"><div class="mes-task-area" id="mesTaskArea"><div class="mes-filters"><label>生产订单 / 产品<input id="mesSearch" placeholder="输入关键字"></label><label>设备<select id="mesDevice"><option value="">全部设备</option></select></label><label>操作类型<select id="mesOperation"><option value="">全部类型</option><option>CREATE</option><option>UPDATE</option><option>CANCEL</option></select></label><button class="outline" id="mesReset">重置</button></div><div class="mes-kpis" id="mesKpis"></div><section class="mes-card"><div class="mes-card-head"><label><input type="checkbox" id="mesSelectAll"> 全选当前可推送任务</label><span>唯一键：APS任务ID＋排程版本</span></div><div class="mes-table-wrap"><table class="mes-table"><thead><tr><th></th><th>状态</th><th>APS任务 / 操作</th><th>生产订单 / 产品</th><th>工序 / 设备</th><th>计划数量</th><th>计划时间窗</th><th>优先顺序</th><th>校验结果</th></tr></thead><tbody id="mesRows"></tbody></table></div><footer class="mes-card-foot"><span id="mesSelected">已选择 0 条</span><div><button class="outline" id="mesRetry">仅选择失败任务</button><button class="primary" id="mesValidate">校验并推送</button></div></footer></section></div><div class="mes-records" id="mesRecords"><table><thead><tr><th>推送批次</th><th>排程版本</th><th>时间</th><th>推送人</th><th>任务数</th><th>成功 / 失败</th><th>结果</th></tr></thead><tbody id="mesRecordRows"></tbody></table></div></div></section><section class="mes-confirm" id="mesConfirm"><header><h3>推送前校验</h3><p>只推送通过校验且未重复下发的设备工序任务</p></header><div class="mes-confirm-body" id="mesConfirmBody"></div><footer><button class="outline" id="mesConfirmCancel">取消</button><button class="primary" id="mesConfirmPush">推送通过校验任务</button></footer></section>`);bindSurface()}
   function counts(){return{all:tasks.length,pending:tasks.filter(t=>t.status==='pending').length,pushed:tasks.filter(t=>t.status==='pushed').length,failed:tasks.filter(t=>t.status==='failed'||t.status==='changed').length,records:records.length}}
@@ -43,7 +51,7 @@
     pushing=true;$('#mesConfirmPush').disabled=true;
     try{
       const result=await window.BZApi.mesPush({scheduleVersionId:backendVersionId,batchId:`PUSH-${Date.now()}`,taskIds:valid.map(t=>t.id)});
-      await window.BZBackendHydration?.refresh?.();await loadBackend();selected.clear();pendingPush=[];
+      await window.BZBackendHydration?.refresh?.();selected.clear();pendingPush=[];
       $('#mesConfirm').classList.remove('show');tab=result.failed?'failed':'pushed';render();
       notify(`MES已确认 ${result.success||0} 条，未确认或拒绝 ${result.failed||0} 条${result.compensationRequired?'，请到接口补偿队列核对':''}`);
     }catch(error){notify(error.message||'MES推送失败')}
@@ -53,5 +61,12 @@
   function updateEntry(){const current=$('#resultVersionLabel')?.textContent||'',allowed=current==='当前采纳版本';$('#pushMesBtn').disabled=!allowed;$('#pushMesBtn').title=allowed?'将当前正式采用版本推送至MES':'历史版本不能推送MES'}
   function statusForTask(task){buildTasks();const hit=tasks.find(t=>t.order===task?.order&&t.process===task?.process&&t.device===task?.device)||tasks.find(t=>t.order===task?.order&&t.process===task?.process);return hit?.status||'pending'}
   window.BZMesPushState={statusForTask,isPushed:task=>statusForTask(task)==='pushed',getCounts:()=>counts()};
-  $('#pushMesBtn')?.addEventListener('click',open);window.addEventListener('bz:result-context-changed',updateEntry);window.addEventListener('bz:accepted-version-changed',()=>{tasks=[];records=[];loadBackend();updateEntry()});window.addEventListener('bz:backend-data-refreshed',loadBackend);ensure();updateEntry();loadBackend();
+  $('#pushMesBtn')?.addEventListener('click',open);
+  window.addEventListener('bz:result-context-changed',updateEntry);
+  window.addEventListener('bz:accepted-version-changed',event=>{
+    if(event.detail?.reason==='人工甘特调整')loadBackend();
+    updateEntry();
+  });
+  window.addEventListener('bz:schedule-tasks-refreshed',event=>loadBackend(event.detail));
+  ensure();updateEntry();
 })();

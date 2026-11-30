@@ -13,6 +13,8 @@ def schedule_details(item):
         **(item.get('route_snapshot') or {}),
         **({'routeTiming':timing} if timing else {}),
         **({'toolingReprepared':True} if item.get('reprepare_tooling') else {}),
+        **({'processWaitMinutes': item['process_wait_minutes']} if 'process_wait_minutes' in item else {}),
+        **({'routeHandoffAt': stamp(item['route_handoff_at'])} if item.get('route_handoff_at') else {}),
         **({'processingMode': 'outsource', 'outsourceRule': item['outsource_rule']}
            if item.get('processing_mode') == 'outsource' else {}),
         'resourceId': item['resource_id'], 'workshopCode':item.get('workshop_code'), 'start': stamp(item['start']), 'end': stamp(item['end']),

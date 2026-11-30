@@ -121,7 +121,7 @@ _OPEN_TOOL_TASK = """t.d_plan_end_time>now() and t.d_plan_start_time is not null
 
 @router.get('')
 def list_tooling(db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read')),
-                 include_planned_counts: bool = False):
+                 include_planned_counts: bool = False, include_details: bool = False):
     rows = db.execute(text('''select r.*, coalesce(i.instance_count,0) instance_count,
         coalesce(i.available_count,0) instance_available_count,
         coalesce(i.occupied_count,0) instance_occupied_count,
@@ -139,19 +139,31 @@ def list_tooling(db: Session = Depends(get_db), user=Depends(require_permission(
     if include_planned_counts:
         planned_counts = dict(db.execute(text(f"""select i.c_tool_id,count(*) {_FUTURE_TOOL_ASSIGNMENTS}
             where {_OPEN_TOOL_TASK} and v.c_schedule_status='formal' group by i.c_tool_id""")).all())
+    tool_ids = [row['c_tool_id'] for row in rows]
+    bindings_by_tool = _active_tool_bindings(db, tool_ids)
+    instances_by_tool, outages_by_tool = defaultdict(list), defaultdict(list)
+    if include_details and tool_ids:
+        for instance in _tool_instance_rows(db, tool_ids):
+            instances_by_tool[instance['c_tool_id']].append(instance)
+        for period in db.execute(text("""select * from t_mst_tooling_unavailability
+            where c_tool_id=any(:ids) and c_status='active' order by d_start_time"""),
+            {'ids': tool_ids}).mappings():
+            outages_by_tool[period['c_tool_id']].append(dict(period))
     items=[]
     for row in rows:
-        item=dict(row)
+        item = dict(row)
+        tool_id = item['c_tool_id']
         if include_planned_counts:
-            item['planned_count'] = planned_counts.get(item['c_tool_id'], 0)
-        bindings=db.execute(text('''select c_binding_id,c_tool_id,c_process_code,c_process_name,c_status,
-            c_process_id,c_binding_status,c_source,d_source_update_time,d_create_time,d_update_time
-            from t_mst_tooling_process_binding where c_tool_id=:id and coalesce(c_status,c_binding_status,'active')='active' order by c_process_code'''), {'id':item['c_tool_id']}).mappings().all()
+            item['planned_count'] = planned_counts.get(tool_id, 0)
+        bindings = bindings_by_tool.get(tool_id, [])
         if bindings:
-            item['processBindings']=[dict(binding) for binding in bindings]
-            item['j_processes']=[binding['c_process_code'] for binding in bindings]
-        else:
-            item['processBindings']=[]
+            item['j_processes'] = [binding['c_process_code'] for binding in bindings]
+        item['processBindings'] = bindings
+        if include_details:
+            if not bindings:
+                item['processBindings'] = _legacy_tool_bindings(tool_id, item['j_processes'])
+            item['instances'] = instances_by_tool[tool_id]
+            item['unavailability'] = outages_by_tool[tool_id]
         items.append(item)
     return {'items': items}
 
@@ -218,10 +230,7 @@ def delete_tooling(tool_id: str, db: Session = Depends(get_db), user=Depends(req
         raise HTTPException(404, detail={'code':'TOOL_NOT_FOUND','message':'工装不存在'})
     db.commit(); return {'id':tool_id,'status':'deleted'}
 
-@router.get('/{tool_id}/instances')
-def list_instances(tool_id: str, db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
-    if not db.execute(text('select 1 from t_mst_tooling_resource where c_tool_id=:id and b_enabled=true'), {'id': tool_id}).scalar():
-        raise HTTPException(404, detail={'code':'TOOL_NOT_FOUND','message':'工装不存在'})
+def _tool_instance_rows(db, tool_ids):
     rows = db.execute(text('''select i.*, coalesce(t.c_resource_code,i.c_resource_code,'') as current_resource,
         coalesce(t.c_task_id,'') as current_task_id, t.d_plan_start_time,t.d_plan_end_time
         from t_mst_tooling_instance i
@@ -232,8 +241,14 @@ def list_instances(tool_id: str, db: Session = Depends(get_db), user=Depends(req
           where jsonb_exists(a.j_schedule_details->'toolInstanceIds',i.c_tool_instance_id)
             and a.c_task_status not in ('completed','cancelled') and a.d_plan_start_time<=now() and a.d_plan_end_time>now()
           order by a.d_plan_start_time limit 1) t on true
-        where i.c_tool_id=:id order by i.c_instance_code'''), {'id': tool_id}).mappings().all()
-    return {'items':[dict(r) for r in rows]}
+        where i.c_tool_id=any(:ids) order by i.c_tool_id,i.c_instance_code'''), {'ids': tool_ids}).mappings()
+    return [dict(row) for row in rows]
+
+@router.get('/{tool_id}/instances')
+def list_instances(tool_id: str, db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
+    if not db.execute(text('select 1 from t_mst_tooling_resource where c_tool_id=:id and b_enabled=true'), {'id': tool_id}).scalar():
+        raise HTTPException(404, detail={'code':'TOOL_NOT_FOUND','message':'工装不存在'})
+    return {'items': _tool_instance_rows(db, [tool_id])}
 
 @router.post('/{tool_id}/instances', dependencies=[Depends(lock_plan_writer)])
 def create_instance(tool_id: str, payload: dict, db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
@@ -264,13 +279,32 @@ def update_instance(instance_id: str, payload: dict, db: Session = Depends(get_d
     saved = db.execute(text('''update t_mst_tooling_instance set c_tool_status=coalesce(:status,c_tool_status),c_workshop_code=coalesce(:workshop,c_workshop_code),c_resource_code=coalesce(:resource,c_resource_code),j_product_ids=coalesce(cast(:products as jsonb),j_product_ids),j_process_codes=coalesce(cast(:processes as jsonb),j_process_codes),c_specification=coalesce(:spec,c_specification),d_calibration_due_time=coalesce(:calibration,d_calibration_due_time),d_update_time=now() where c_tool_instance_id=:id returning *'''), {'id':instance_id,'status':payload.get('status'),'workshop':payload.get('workshop'),'resource':payload.get('resourceCode'),'products':json.dumps(payload['productIds']) if 'productIds' in payload else None,'processes':json.dumps(payload['processCodes']) if 'processCodes' in payload else None,'spec':payload.get('specification'),'calibration':payload.get('calibrationDueTime')}).mappings().one()
     record_tool_change(db,user,'TOOLING_INSTANCE_UPDATE',before['c_tool_id'],before=before,after=saved); db.commit(); return {'instanceId':instance_id,'status':'updated'}
 
+def _active_tool_bindings(db, tool_ids):
+    bindings = defaultdict(list)
+    if tool_ids:
+        rows = db.execute(text("""select c_binding_id,c_tool_id,c_process_id,c_process_code,c_process_name,c_status,
+            c_binding_status,c_source,d_source_update_time,d_create_time,d_update_time
+            from t_mst_tooling_process_binding where c_tool_id=any(:ids)
+            and coalesce(c_status,c_binding_status,'active')='active' order by c_tool_id,c_process_code"""),
+            {'ids': tool_ids}).mappings()
+        for row in rows:
+            bindings[row['c_tool_id']].append(dict(row))
+    return bindings
+
+
+def _legacy_tool_bindings(tool_id, values):
+    return [{'c_binding_id': f'legacy-{tool_id}-{i}', 'c_tool_id': tool_id, 'c_process_code': str(code),
+             'c_process_name': str(code), 'c_status': 'active', 'legacy': True}
+            for i, code in enumerate(_json(values,[])) if code and code != '未绑定标准工序']
+
+
 def _tool_bindings(db, tool_id):
-    rows=db.execute(text('''select c_binding_id,c_tool_id,c_process_id,c_process_code,c_process_name,c_status,c_binding_status,c_source,d_source_update_time,d_create_time,d_update_time
-        from t_mst_tooling_process_binding where c_tool_id=:id and coalesce(c_status,c_binding_status,'active')='active' order by c_process_code'''), {'id':tool_id}).mappings().all()
-    if not rows:
-        legacy=db.execute(text('select j_processes from t_mst_tooling_resource where c_tool_id=:id and b_enabled=true'), {'id':tool_id}).scalar()
-        rows=[{'c_binding_id':f'legacy-{tool_id}-{i}','c_tool_id':tool_id,'c_process_code':str(p),'c_process_name':str(p),'c_status':'active','legacy':True} for i,p in enumerate(_json(legacy,[])) if p and p != '未绑定标准工序']
-    return [dict(r) for r in rows]
+    bindings = _active_tool_bindings(db, [tool_id]).get(tool_id)
+    if bindings:
+        return bindings
+    legacy = db.execute(text('select j_processes from t_mst_tooling_resource where c_tool_id=:id and b_enabled=true'),
+                        {'id': tool_id}).scalar()
+    return _legacy_tool_bindings(tool_id, legacy)
 
 
 @router.get('/{tool_id}/bindings')

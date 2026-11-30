@@ -112,3 +112,9 @@ html, body {
 .tooling-history .log-item:last-child{padding-bottom:8px}
 .tooling-history-status{color:#909399;font-size:12px}
 .tooling-history-status:not(:empty){padding:6px 0 8px 34px}
+
+.tooling-table tbody td.tooling-table-placeholder{height:160px;text-align:center;color:#62748a}
+.tooling-table-status{display:inline-flex;align-items:center;gap:8px}
+.tooling-table-status.is-loading::before{content:"";width:12px;height:12px;border:2px solid #d7e4f4;border-top-color:#357dcc;border-radius:50%;animation:tooling-status-spin .75s linear infinite}
+@keyframes tooling-status-spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){.tooling-table-status.is-loading::before{animation:none}}

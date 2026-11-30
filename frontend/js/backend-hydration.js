@@ -1,7 +1,8 @@
 /* 将后端正式版本、任务、风险和滚动数据灌入博众原型页面。 */
 (function () {
   const api = () => window.BZApi;
-  const hasToken = () => !!(window.localStorage.getItem('bz.accessToken') || window.sessionStorage.getItem('bz.accessToken'));
+  const accessToken = () => window.localStorage.getItem('bz.accessToken') || window.sessionStorage.getItem('bz.accessToken');
+  const hasToken = () => !!accessToken();
   const esc = value => String(value ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const fmt = value => value ? String(value).replace('T', ' ').slice(0, 16) : '—';
   const shortDateTime = value => {
@@ -83,40 +84,24 @@
       <td>${esc(riskReason(item))}</td><td>${esc(shortDateTime(item.j_impact_data?.plannedEnd))}</td>
       <td class="risk-recommendation" title="${esc(riskRecommendation(item))}">${riskRecommendationHtml(item)}</td><td>${esc(item.c_owner_id || '待分派')}</td>
       <td>${esc(fmt(item.d_closed_time))}</td><td>${item.c_risk_status === 'closed' ? '已关闭' : item.c_risk_status === 'processing' ? '处理中' : '待确认'}</td>
-      <td><div class="risk-backend-actions">${item.c_risk_status !== 'closed' ? riskActionOptions(item).map(action=>`<button class="op risk-backend-action" data-risk-id="${esc(item.c_risk_id)}" data-risk-action="${esc(action.type)}">${esc(action.label)}</button>`).join('') : ''}${item.c_risk_status === 'open' ? `<button class="text-btn bz-close-risk" data-risk-id="${esc(item.c_risk_id)}">关闭</button>` : ''}</div></td>
+      <td><div class="risk-backend-actions">${item.c_risk_status !== 'closed' ? riskActionOptions(item).map(action=>`<button class="op risk-backend-action" data-risk-id="${esc(item.c_risk_id)}" data-risk-action="${esc(action.type)}">${esc(action.label)}</button>`).join('') : ''}${['open','processing'].includes(item.c_risk_status) ? `<button class="text-btn bz-close-risk" data-risk-id="${esc(item.c_risk_id)}"${item.c_order_id?' title="后续排程不再重复提示此订单工序的同类风险"':''}>关闭</button>` : ''}</div></td>
     </tr>`).join('') : '<tr><td colspan="12" class="risk-empty">当前后端正式排产版本暂无风险数据</td></tr>';
     document.querySelector('#riskFilterCount')?.replaceChildren(document.createTextNode(`当前显示 ${visible.length} / ${scoped.length} 条`));
     document.querySelector('#riskVersionText')?.replaceChildren(document.createTextNode(version?.c_schedule_version_no || '—'));
     document.querySelector('#riskVersionScope')?.replaceChildren(document.createTextNode(`仅展示当前采纳版本 ${version?.c_schedule_version_no || '—'} 对应风险`));
     body.querySelectorAll('.bz-close-risk').forEach(button => button.addEventListener('click', async () => {
-      try { await api().request(`/aps/risks/${button.dataset.riskId}/close`, {method: 'POST', body: '{}'}); notify('风险已关闭'); await refresh(); }
-      catch (error) { notify(error.message || '关闭风险失败'); }
+      button.disabled = true;
+      try {
+        const decision = await api().request(`/aps/risks/${encodeURIComponent(button.dataset.riskId)}/close`, {method: 'POST', body: '{}'});
+        notify(decision.appliesToFutureSchedules ? '风险已关闭，后续排程不再重复提示' : '风险已关闭');
+        await refresh();
+      } catch (error) { notify(error.message || '关闭风险失败'); }
+      finally { button.disabled = false; }
     }));
     body.querySelectorAll('.risk-backend-action').forEach(button => button.addEventListener('click', () => {
       const item=scoped.find(row=>String(row.c_risk_id)===String(button.dataset.riskId));
       if (item) window.BZRiskActions?.openBackend?.(item, {type:button.dataset.riskAction,label:button.textContent.trim()});
     }));
-  }
-
-  function renderTasks(tasks, version, actualItems = []) {
-    if((document.querySelector('#result')?.dataset.resultMode||'current')==='current'){
-      document.querySelector('#resultVersionText')?.replaceChildren(document.createTextNode(version?.c_schedule_version_no || '—'));
-      const periodValues=(tasks||[]).flatMap(task=>[task.d_plan_start_time,task.d_plan_end_time]).filter(Boolean).map(value=>String(value).replace('T',' ').slice(0,16)).sort();
-      document.querySelector('#resultPeriod')?.replaceChildren(document.createTextNode(periodValues.length ? `排程周期：${periodValues[0]} — ${periodValues[periodValues.length-1]}` : '排程周期：暂无排产任务'));
-      const gantt = document.querySelector('#loadGantt');
-      if (gantt) {
-        gantt.innerHTML = tasks?.length ? tasks.map(task => `<div class="load-gantt-row bz-backend-task" data-task-id="${esc(task.c_task_id)}" data-expected-version="${esc(task.n_expected_version || 1)}">
-          <div class="load-gantt-label"><b>${esc(task.c_order_no || task.c_order_id)}</b><small>${esc(task.c_route_process_path || task.c_process_name || task.c_order_process_id)}</small></div>
-          <div class="load-gantt-track"><span class="task-bar normal" style="min-width:120px"><b>${esc((task.j_schedule_details?.processingMode==='outsource'?'委外加工':task.c_resource_id) || '待分配')}</b><small>${esc(fmt(task.d_plan_start_time))} — ${esc(fmt(task.d_plan_end_time))}</small></span></div>
-        </div>`).join('') : '<div class="empty-row">当前后端正式排产版本暂无任务</div>';
-      }
-    }
-    const actual = document.querySelector('#actualRows');
-    if (actual) {
-        const actualByTask = new Map((actualItems || []).map(item => [item.c_task_id, item]));
-        actual.innerHTML = tasks?.length ? tasks.map(task => { const item=actualByTask.get(task.c_task_id)||{}; const plan=Number(item.n_plan_quantity ?? task.n_plan_quantity ?? 0); const done=item.has_report===false||item.actual_quantity == null ? null : Number(item.actual_quantity); const completed=(item.c_task_status||task.c_task_status)==='completed'||(done!==null&&plan>0&&plan-done<=300); const rolling=completed||done===null?0:item.rolling_quantity == null ? Math.max(0,plan-done) : Number(item.rolling_quantity); const status=completed?'按计划完成':done==null?'待报工':'未完成'; return `<tr><td><input type="checkbox" data-task-id="${esc(task.c_task_id)}" ${rolling>0?'':'disabled'}></td><td>${esc(status)}</td><td>${esc(task.c_order_no || task.c_order_id)}</td><td>${esc(task.c_route_process_path || task.c_process_name || task.c_order_process_id)} / ${esc(task.c_resource_id || '—')}</td><td>${esc(fmt(task.d_plan_start_time))} — ${esc(fmt(task.d_plan_end_time))}</td><td>${plan.toLocaleString()}</td><td>${done==null?'待确认':done.toLocaleString()}</td><td>${rolling?rolling.toLocaleString():'—'}</td><td>${done==null?'等待执行实绩':status}</td><td>${rolling?'可滚动':'已冻结'}</td></tr>`; }).join('') : '<tr><td colspan="10" class="empty-row">当前后端正式排产版本暂无任务</td></tr>';
-    }
-    document.querySelector('#actualBaseline')?.replaceChildren(document.createTextNode(`当前计划 ${version?.c_schedule_version_no || '—'} · 后端正式版本`));
   }
 
   let auditItems=[];
@@ -314,6 +299,62 @@
   const poolState = {page: 0, total: 0, overallTotal: 0, unlockedTotal: 0, lockedTotal: 0, stageCounts: {locked: 0, scheduled: 0, dispatched: 0}, lockStatus: 'unlocked', stageStatus: '', search: '', pageSize: 20, loading: false, hasMore: true, resetToken: 0};
   const poolTotal = () => poolState.total;
   const poolTable = () => document.querySelector('#pool .tablebox');
+  const poolTabs = ['', 'unlocked', 'locked'];
+  const poolFirstPageTtl = 20000;
+  const lockedFirstPageMaxAge = 60000;
+  let poolFirstPages = new Map();
+
+  function poolOrderQuery(page, pageSize, lockStatus, stageStatus = '', search = '') {
+    return {page, page_size: pageSize, sort: 'urgent_due_desc', include_readiness: false,
+      ...(lockStatus ? {lock_status: lockStatus} : {}),
+      ...(lockStatus === 'locked' && stageStatus ? {stage_status: stageStatus} : {}),
+      ...(search ? {search} : {})};
+  }
+
+  function poolFirstPage(query, session) {
+    const key = query.lock_status || '';
+    const cached = poolFirstPages.get(key);
+    const now = Date.now();
+    const sameQuery = cached?.session === session && cached.pageSize === query.page_size;
+    if (sameQuery && (cached.pending || now - cached.loadedAt < poolFirstPageTtl)) return cached;
+    const cache = poolFirstPages;
+    const entry = {session, pageSize: query.page_size};
+    // Recheck a recently viewed locked page without delaying its display.
+    if (key === 'locked' && sameQuery && now - cached.loadedAt < lockedFirstPageMaxAge) {
+      entry.result = cached.result;
+    }
+    cache.set(key, entry);
+    entry.pending = api().orders(query).then(result => {
+      entry.result = result;
+      entry.loadedAt = Date.now();
+      return result;
+    }).catch(error => {
+      if (cache.get(key) === entry) cache.delete(key);
+      throw error;
+    }).finally(() => { entry.pending = null; });
+    return entry;
+  }
+
+  function warmPoolTabs(activeTab, pageSize, session) {
+    for (const tab of poolTabs) {
+      if (tab === activeTab) continue;
+      poolFirstPage(poolOrderQuery(1, pageSize, tab), session).pending?.catch(() => {});
+    }
+  }
+
+  function setPoolLoading(loading) {
+    if (poolState.loading === loading) return;
+    poolState.loading = loading;
+    const status = document.querySelector('#poolLoadStatus');
+    if (status) status.hidden = !loading;
+    const table = poolTable();
+    if (!table) return;
+    table.toggleAttribute('data-pool-loading', loading);
+    table.setAttribute('aria-busy', String(loading));
+    const rows = table.querySelector('#orders');
+    if (rows) rows.inert = loading;
+  }
+
   let erpSyncPromise = null;
   const sleep = ms => new Promise(resolve => window.setTimeout(resolve, ms));
   const syncTime = value => {
@@ -352,50 +393,86 @@
     })().finally(() => { erpSyncPromise = null; });
     return erpSyncPromise;
   }
-  async function loadPoolPage(page = 1, pageSize = poolState.pageSize) {
-    // 每次导航拥有独立序号，较早请求的晚到响应不能覆盖最新页。
+  function showPoolPage(result, page, pageSize, {resetScroll = true} = {}) {
+    const items = Array.isArray(result.items) ? result.items : [];
+    poolState.page = page;
+    poolState.pageSize = pageSize;
+    poolState.total = Number(result.total ?? items.length) || 0;
+    poolState.overallTotal = Number(result.overallTotal ?? poolState.total) || 0;
+    poolState.unlockedTotal = Number(result.unlockedTotal ?? poolState.unlockedTotal) || 0;
+    poolState.lockedTotal = Number(result.lockedTotal ?? poolState.lockedTotal) || 0;
+    if (result.stageCounts) {
+      poolState.stageCounts = {
+        locked: Number(result.stageCounts.locked || 0),
+        scheduled: Number(result.stageCounts.scheduled || 0),
+        dispatched: Number(result.stageCounts.dispatched || 0)
+      };
+    }
+    poolState.hasMore = page * pageSize < poolState.total;
+    window.BZPrototypeState?.hydrateOrders?.(items, {page, pageSize});
+    const table = poolTable();
+    if (table && resetScroll) table.scrollTop = 0;
+    window.dispatchEvent(new CustomEvent('bz:pool-visible-page', {detail: {page}}));
+    const navNode = document.querySelector('#poolNavCount');
+    if (navNode) navNode.textContent = String(poolState.unlockedTotal);
+  }
+
+  async function loadPoolPage(page = 1, pageSize = poolState.pageSize, prefetch = false) {
+    const session = accessToken();
+    if (!session) return;
     const token = ++poolState.resetToken;
-    poolState.loading = true;
+    const isCurrent = () => token === poolState.resetToken && session === accessToken();
+    const {lockStatus, stageStatus, search} = poolState;
+    const query = poolOrderQuery(page, pageSize, lockStatus, stageStatus, search);
+    const firstPage = page === 1 && !stageStatus && !search;
+    const warmTabs = prefetch && firstPage && document.querySelector('#pool.show');
     try {
-      const result = await api().orders({page, page_size: pageSize,
-        // Tab/page switches should read the stored pool snapshot.  Recomputing
-        // BOM and inventory readiness for every visible row turns a simple
-        // lock-tab click into dozens of extra database queries; the detail
-        // drawer remains the authoritative real-time readiness view.
-        include_readiness: false,
-        ...(poolState.lockStatus ? {lock_status: poolState.lockStatus} : {}),
-        ...(poolState.lockStatus === 'locked' && poolState.stageStatus ? {stage_status: poolState.stageStatus} : {}),
-        ...(poolState.search ? {search: poolState.search} : {})});
-      if (token !== poolState.resetToken) return;
-      const items = Array.isArray(result.items) ? result.items : [];
-      poolState.page = page;
-      poolState.pageSize = pageSize;
-      poolState.total = Number(result.total ?? items.length) || 0;
-      poolState.overallTotal = Number(result.overallTotal ?? poolState.total) || 0;
-      poolState.unlockedTotal = Number(result.unlockedTotal ?? poolState.unlockedTotal) || 0;
-      poolState.lockedTotal = Number(result.lockedTotal ?? poolState.lockedTotal) || 0;
-      if (result.stageCounts) {
-        poolState.stageCounts = {
-          locked: Number(result.stageCounts.locked || 0),
-          scheduled: Number(result.stageCounts.scheduled || 0),
-          dispatched: Number(result.stageCounts.dispatched || 0)
-        };
+      const entry = firstPage ? poolFirstPage(query, session) : null;
+      const cached = entry?.result;
+      const pending = entry ? entry.pending : api().orders(query);
+      setPoolLoading(!cached);
+      if (warmTabs && lockStatus !== 'locked') {
+        // Start the small locked request alongside the active tab. An early
+        // click can share it even when the larger active tab is still loading.
+        poolFirstPage(poolOrderQuery(1, pageSize, 'locked'), session).pending?.catch(() => {});
       }
-      poolState.hasMore = page * pageSize < poolState.total;
-      window.BZPrototypeState?.hydrateOrders?.(items, {page, pageSize});
-      const table = poolTable(); if (table) table.scrollTop = 0;
-      window.dispatchEvent(new CustomEvent('bz:pool-visible-page', {detail: {page}}));
-      const navNode=document.querySelector('#poolNavCount'); if(navNode) navNode.textContent=String(poolState.unlockedTotal);
+      if (cached) {
+        showPoolPage(cached, page, pageSize);
+        pending?.then(result => {
+          if (isCurrent() && JSON.stringify(result) !== JSON.stringify(cached)) {
+            showPoolPage(result, page, pageSize, {resetScroll: false});
+          }
+        }).catch(() => {});
+        if (warmTabs) warmPoolTabs(lockStatus, pageSize, session);
+        return cached;
+      }
+      const result = await pending;
+      if (!isCurrent()) return;
+      setPoolLoading(false);
+      showPoolPage(result, page, pageSize);
+      if (warmTabs) warmPoolTabs(lockStatus, pageSize, session);
       return result;
     } catch (error) {
-      if (token === poolState.resetToken) throw error;
+      if (isCurrent()) {
+        poolState.total = 0;
+        poolState.hasMore = false;
+        window.BZPrototypeState?.hydrateOrders?.([], {page: 1, pageSize});
+        throw error;
+      }
     } finally {
-      if (token === poolState.resetToken) poolState.loading = false;
+      if (token === poolState.resetToken) setPoolLoading(false);
     }
   }
   async function resetPoolOrders(lockStatus = poolState.lockStatus) {
+    poolFirstPages = new Map();
     poolState.lockStatus = lockStatus || '';
     if (poolState.lockStatus !== 'locked') poolState.stageStatus = '';
+    return loadPoolPage(1, poolState.pageSize, true);
+  }
+  async function setPoolLockStatus(status = '', search = poolState.search) {
+    poolState.lockStatus = status;
+    poolState.stageStatus = '';
+    poolState.search = String(search || '').trim();
     return loadPoolPage(1);
   }
   async function setPoolStageStatus(stageStatus = '') {
@@ -406,12 +483,12 @@
     const next = String(search || '').trim();
     if (next === poolState.search) return;
     poolState.search = next;
-    return resetPoolOrders(poolState.lockStatus);
+    return loadPoolPage(1);
   }
   async function setPoolPageSize(size) {
     const next = Number(size);
     if (![10, 20, 30, 50].includes(next)) return;
-    return loadPoolPage(1, next);
+    return loadPoolPage(1, next, true);
   }
   async function goToPoolPage(page) {
     const totalPages = Math.max(1, Math.ceil(poolState.total / poolState.pageSize));
@@ -420,28 +497,131 @@
     catch (error) { notify(error.message || '生产订单加载失败'); }
   }
   // 页码是唯一导航入口，滚动只移动当前页，不追加下一页的数据。
-  window.BZPoolLoader = {total: poolTotal, overallTotal: () => poolState.overallTotal, unlockedTotal: () => poolState.unlockedTotal, lockedTotal: () => poolState.lockedTotal, stageCounts: () => ({...poolState.stageCounts}), loadMore: () => goToPoolPage(poolState.page + 1), reset: resetPoolOrders, setSearch: setPoolSearch, setPageSize: setPoolPageSize, setStageStatus: setPoolStageStatus, setLockStatus: status => { poolState.stageStatus = ''; return resetPoolOrders(status || ''); }, goToPage: goToPoolPage, state: poolState};
+  window.BZPoolLoader = {total: poolTotal, overallTotal: () => poolState.overallTotal, unlockedTotal: () => poolState.unlockedTotal, lockedTotal: () => poolState.lockedTotal, stageCounts: () => ({...poolState.stageCounts}), loadMore: () => goToPoolPage(poolState.page + 1), reset: resetPoolOrders, setSearch: setPoolSearch, setPageSize: setPoolPageSize, setStageStatus: setPoolStageStatus, setLockStatus: setPoolLockStatus, goToPage: goToPoolPage, state: poolState};
 
-  async function refresh(options = {}) {
-    if (!hasToken() || !api()) return;
+  async function refreshAutomationSchedule() {
+    const schedule = await api().request('/aps/rolling-automation');
+    const syncTimes = schedule.mesSyncTimes.join(' / ');
+    const fields = {
+      reportCutoffTime: schedule.reportCutoff,
+      fixedReplanTime: schedule.rollingTime,
+      mesAutoSyncTimes: syncTimes,
+    };
+    for (const [id, value] of Object.entries(fields)) {
+      const field = document.getElementById(id);
+      if (field) field.value = value;
+    }
+    const labels = {
+      rollingParamSummaryCutoff: schedule.reportCutoff,
+      rollingParamSummaryTime: schedule.rollingTime,
+      rollingNextReplan: `自动滚动：${schedule.rollingTime}`,
+      rollingReportCutoff: `报工截止：${schedule.reportCutoff}`,
+      rollingMesSyncTimes: `MES 同步：${syncTimes}`,
+    };
+    for (const [id, value] of Object.entries(labels)) {
+      const label = document.getElementById(id);
+      if (label) label.textContent = value;
+    }
+  }
+
+  function optionalRead(promise) {
+    return promise.catch(error => {
+      if (error.status !== 403 && error.status !== 401) console.warn('[APS] workspace data refresh failed', error);
+      return {};
+    });
+  }
+
+  function resultResources(resources, tasks) {
+    const byId = new Map(resources.map(row => [row.c_resource_id, row]));
+    for (const task of tasks) {
+      if (!task.c_resource_id || byId.has(task.c_resource_id)) continue;
+      byId.set(task.c_resource_id, {
+        c_resource_id: task.c_resource_id,
+        c_resource_code: task.c_resource_code,
+        c_resource_name: task.c_resource_name,
+        c_workshop_code: task.c_workshop_code,
+        b_enabled: task.resource_enabled
+      });
+    }
+    return [...byId.values()];
+  }
+
+  async function refreshSchedule(versionsLoad, resourceLoad, isCurrent) {
     try {
-      // Start route loading independently of the pool and share the scoped equipment request.
-      const resourceLoad = window.BZProcessModel ? api().request('/aps/resources') : null;
-      if (resourceLoad) window.BZProcessModel.refresh(resourceLoad);
-      let erpSyncRefresh = null;
+      const versions = await versionsLoad;
+      if (!isCurrent()) return;
+      const formal = versions.items.find(item => item.c_schedule_status === 'formal');
+      const candidate = formal ? null : versions.items.find(item =>
+        item.c_schedule_status === 'candidate' && Number(item.n_task_count || 0) > 0
+      );
+      const version = formal || candidate || null;
+      const taskLoad = version
+        ? api().request(`/aps/schedule-versions/${encodeURIComponent(version.c_schedule_version_id)}/tasks`)
+        : Promise.resolve({items: []});
+      const [taskResult, resourceResult] = await Promise.all([taskLoad, resourceLoad]);
+      if (!isCurrent()) return;
+
+      const tasks = taskResult.items || [];
+      const resources = resultResources(resourceResult.items || [], tasks);
+      const resultPage = window.BZResultData;
+      const detail = {version, tasks, resources, actualItems: [], risks: []};
+      if (candidate) {
+        detail.viewMode = 'preview';
+        detail.orders = Array.isArray(candidate.j_input_summary?.orders) ? candidate.j_input_summary.orders : [];
+        resultPage?.loadBackendSnapshot(tasks, candidate, resources, detail.orders);
+      } else {
+        resultPage?.hydrateBackendTasks(tasks, formal, undefined, resources, {deferActuals: Boolean(formal)});
+      }
+      window.dispatchEvent(new CustomEvent('bz:schedule-tasks-refreshed', {
+        detail: {version: formal || null, tasks: formal ? tasks : []}
+      }));
+
+      if (!formal) {
+        renderRisk([], null);
+        return detail;
+      }
+
+      const versionId = formal.c_schedule_version_id;
+      await Promise.all([
+        optionalRead(api().risks()).then(result => {
+          if (!isCurrent()) return;
+          detail.risks = (result.items || []).filter(item => item.c_schedule_version_id === versionId);
+          renderRisk(detail.risks, formal);
+        }),
+        optionalRead(api().rollingComparison(versionId)).then(result => {
+          if (!isCurrent()) return;
+          detail.actualItems = result.items || [];
+          resultPage?.hydrateBackendActuals(versionId, detail.actualItems);
+        })
+      ]);
+      return detail;
+    } catch (error) {
+      if (!isCurrent()) return;
+      window.BZResultData?.showLoadError();
+      if (error.status !== 403 && error.status !== 401) notify(error.message || '排产结果加载失败');
+    }
+  }
+
+  let refreshId = 0;
+  async function refresh(options = {}) {
+    const token = accessToken();
+    if (!token || !api()) return;
+    const id = ++refreshId;
+    const isCurrent = () => id === refreshId && token === accessToken();
+    const versionsLoad = api().versions();
+    const resourceLoad = optionalRead(api().request('/aps/resources'));
+    const scheduleLoad = refreshSchedule(versionsLoad, resourceLoad, isCurrent);
+    const poolLoad = resetPoolOrders(poolState.lockStatus).catch(error => notify(error.message || '生产订单加载失败'));
+    refreshAutomationSchedule().catch(() => {});
+    try {
+      window.BZProcessModel?.refresh(resourceLoad);
       if (options.syncErp && document.querySelector('#pool.show')) {
-        // Do not hold the first paint on the K3 full snapshot.  The existing
-        // APS pool is rendered immediately; once the source commit finishes,
-        // reload just the pool so the user sees the fresh rows automatically.
-        erpSyncRefresh = syncErpForPool()
+        syncErpForPool()
           .then(() => document.querySelector('#pool.show') ? resetPoolOrders(poolState.lockStatus) : null)
           .catch(error => notify(error.message || 'ERP 订单同步失败，将显示上次已保存的计划池数据'));
       }
-      // 风险页首屏只依赖正式版本、任务和风险；订单池分页在后台继续加载，
-      // 避免全量订单请求阻塞用户先查看异常。
-      const riskPage = document.querySelector('#risk.show');
-      const poolLoad = resetPoolOrders(poolState.lockStatus);
-      if (!riskPage) await poolLoad;
+      if (!document.querySelector('#risk.show')) await poolLoad;
+      if (!isCurrent()) return;
       const evaluationPromise = api().evaluations();
       const permissionDetailPromise = Promise.allSettled([
         typeof api().permissionCatalog === 'function' ? api().permissionCatalog() : Promise.resolve({}),
@@ -449,11 +629,14 @@
         typeof api().users === 'function' ? api().users() : Promise.resolve({}),
         typeof api().permissionMatrix === 'function' ? api().permissionMatrix() : Promise.resolve({})
       ]);
-      const [evaluationResult, customerResult, resourceResult, auditResult, permissionResult, ruleResult, versions] = await Promise.all([evaluationPromise, api().request('/aps/customers'), resourceLoad || api().request('/aps/resources'), api().request('/aps/audit'), api().permissionSummary(), api().rules(), api().versions()]);
+      const [evaluationResult, customerResult, resourceResult, auditResult, permissionResult, ruleResult] =
+        await Promise.all([evaluationPromise, api().request('/aps/customers?grade_settings=true'), resourceLoad,
+          api().request('/aps/audit'), api().permissionSummary(), api().rules()].map(optionalRead));
+      if (!isCurrent()) return;
       window.BZPrototypeState?.hydrateEvaluations?.(evaluationResult.items || []);
       ['#promiseTotal','#promiseNavCount'].forEach(id=>{const n=document.querySelector(id);if(n)n.textContent=String((evaluationResult.items||[]).length)});
       window.BZPrototypeState?.hydrateMaster?.({customers:customerResult.items || [], resources:resourceResult.items || []});
-      window.BZCustomerGrade?.hydrate?.(customerResult.items || []);
+      window.BZCustomerGrade?.hydrate?.(customerResult);
       renderAudit(auditResult.items || []);
       const activeRule=(ruleResult.items||[]).find(item=>item.c_rule_status==='published')||(ruleResult.items||[])[0];
       const ruleVersion=activeRule?.c_rule_version_no||activeRule?.c_rule_version_id||'—';
@@ -465,10 +648,6 @@
       document.querySelector('#promiseParamVersion')?.replaceChildren(document.createTextNode(ruleVersion));
       document.querySelector('#promiseParamEffective')?.replaceChildren(document.createTextNode(activeRule?.d_published_time||activeRule?.d_create_time||'—'));
       document.querySelector('#promiseParamState')?.replaceChildren(document.createTextNode(`当前生效 · ${ruleVersion}`));
-      const cutoff=document.querySelector('#reportCutoffTime')?.value||'17:30';
-      const replan=document.querySelector('#fixedReplanTime')?.value||'18:00';
-      document.querySelector('#rollingNextReplan')?.replaceChildren(document.createTextNode(`下一次固定重排：${replan}`));
-      document.querySelector('#rollingReportCutoff')?.replaceChildren(document.createTextNode(`报工截止：${cutoff}`));
       window.dispatchEvent(new CustomEvent('bz:rule-meta',{detail:{version:ruleVersion,effective:activeRule?.d_published_time||activeRule?.d_create_time||'—',publisher:activeRule?.c_created_by||'—'}}));
       const permissionText=(id,value)=>document.querySelector(id)?.replaceChildren(document.createTextNode(value == null || value === '' ? '—' : String(value)));
       permissionText('#permissionRoleCount', permissionResult?.roleCount);
@@ -477,6 +656,7 @@
       permissionText('#permissionLastChange', permissionResult?.lastPermissionChange ? fmt(permissionResult.lastPermissionChange) : '暂无');
       // 权限目录不阻塞业务首屏；后端返回后再替换矩阵。这样即使目录查询慢，计划池和排产结果仍可先展示。
       permissionDetailPromise.then(permissionDetails => {
+        if (!isCurrent()) return;
         const permissionCatalogResult = permissionDetails?.[0]?.status === 'fulfilled' ? permissionDetails[0].value : {};
         const permissionRolesResult = permissionDetails?.[1]?.status === 'fulfilled' ? permissionDetails[1].value : {};
         const permissionUsersResult = permissionDetails?.[2]?.status === 'fulfilled' ? permissionDetails[2].value : {};
@@ -487,79 +667,16 @@
         if (permissionResult?.roleCount == null) permissionText('#permissionRoleCount', roleItems.length);
         if (permissionResult?.userCount == null) permissionText('#permissionUserCount', userItems.length);
       });
-      // 结果、风险和实绩只能展示当前正式版本，候选版本不能冒充生产基线。
-      const formal = versions.items?.find(item => item.c_schedule_status === 'formal');
-      if (!formal) {
-        // 排产引擎生成的候选版本和任务已经持久化到数据库。没有正式版本
-        // 时，刷新页面也要恢复最新候选，避免用户误以为重启导致排产数据丢失。
-        // 通过 result API 进入 preview 模式，页面会明确显示“未采纳预排”，
-        // 同时禁止推送 MES；只有采纳后才成为正式排产结果。
-        const candidate = versions.items?.find(item =>
-          item.c_schedule_status === 'candidate' && Number(item.n_task_count || 0) > 0
-        );
-        if (candidate && window.BZResultData?.loadBackendSnapshot) {
-          try {
-            const candidateTasks = await api().request(
-              `/aps/schedule-versions/${encodeURIComponent(candidate.c_schedule_version_id)}/tasks`
-            );
-            const inputOrders = candidate.j_input_summary && typeof candidate.j_input_summary === 'object'
-              ? (Array.isArray(candidate.j_input_summary.orders) ? candidate.j_input_summary.orders : [])
-              : [];
-            window.BZResultData.loadBackendSnapshot(
-              candidateTasks.items || [],
-              candidate,
-              resourceResult.items || [],
-              inputOrders
-            );
-            renderRisk([], null);
-            window.dispatchEvent(new CustomEvent('bz:backend-data-refreshed', {
-              detail: {
-                version: candidate,
-                tasks: candidateTasks.items || [],
-                actualItems: [],
-                resources: resourceResult.items || [],
-                risks: [],
-                evaluations: evaluationResult.items || [],
-                viewMode: 'preview',
-                orders: inputOrders
-              }
-            }));
-            return;
-          } catch (error) {
-            console.warn('[APS] candidate schedule restore failed', error);
-          }
-        }
-        renderTasks([], null);
-        renderRisk([], null);
-        window.dispatchEvent(new CustomEvent('bz:backend-data-refreshed', {detail: {version: null, tasks: [], actualItems: [], resources: resourceResult.items || [], risks: [], evaluations: evaluationResult.items || []}}));
-        return;
-      }
-      const [taskResult, riskResult, actualResult] = await Promise.all([
-        api().request(`/aps/schedule-versions/${encodeURIComponent(formal.c_schedule_version_id)}/tasks`),
-        api().risks(),
-        api().request(`/aps/rolling-comparison?version_id=${encodeURIComponent(formal.c_schedule_version_id)}`)
-      ]);
-      const formalRisks = (riskResult.items || []).filter(item => item.c_schedule_version_id === formal.c_schedule_version_id);
-      renderTasks(taskResult.items || [], formal, actualResult.items || []);
-      renderRisk(formalRisks, formal);
-      const setText=(id,value)=>{const node=document.querySelector(id);if(node)node.textContent=String(value)};
-      setText('#planQtyKpi',actualResult.totalPlanQuantity || 0);
-      setText('#actualQtyKpi',actualResult.totalActualQuantity || 0);
-      setText('#rollingQtyKpi',actualResult.totalRollingQuantity || 0);
-      setText('#actualRateKpi',actualResult.totalPlanQuantity ? `${((actualResult.totalActualQuantity/actualResult.totalPlanQuantity)*100).toFixed(1)}%` : '0%');
-      setText('#deviationKpi',(actualResult.items || []).filter(item=>Number(item.rolling_quantity)>0).length);
-      window.dispatchEvent(new CustomEvent('bz:backend-data-refreshed', {detail: {version: formal, tasks: taskResult.items || [], actualItems: actualResult.items || [], resources: resourceResult.items || [], risks: formalRisks, evaluations: evaluationResult.items || []}}));
-      if (riskPage) poolLoad.catch(error => notify(error.message || '生产订单加载失败'));
+      const schedule = await scheduleLoad;
+      if (!isCurrent()) return;
+      window.dispatchEvent(new CustomEvent('bz:backend-data-refreshed', {
+        detail: {...schedule, evaluations: evaluationResult.items || []}
+      }));
     } catch (error) {
-      // 任一关键接口失败时清空本次业务快照，避免旧数据与新时间点混合展示。
-      poolState.page = 0; poolState.total = 0; poolState.hasMore = false;
-      window.BZPrototypeState?.hydrateOrders?.([]);
+      if (!isCurrent()) return;
       window.BZPrototypeState?.hydrateEvaluations?.([]);
       window.BZPrototypeState?.hydrateMaster?.({customers:[], resources:[]});
-      ['#poolTotal','#promiseTotal','#promiseNavCount','#riskNavCount'].forEach(id=>document.querySelector(id)?.replaceChildren(document.createTextNode('0')));
-      document.querySelector('#poolNavCount')?.replaceChildren(document.createTextNode('0'));
-      renderTasks([], null);
-      renderRisk([], null);
+      ['#promiseTotal','#promiseNavCount'].forEach(id=>document.querySelector(id)?.replaceChildren(document.createTextNode('0')));
       notify(error.message || '后端数据加载失败');
     }
   }
@@ -567,10 +684,14 @@
   window.BZBackendHydration = {refresh, syncErp: syncErpForPool};
   // 页面登录、刷新和切页只读取 APS 当前快照。ERP 全量/增量同步由
   // Node-RED 定时任务负责；需要立即刷新时通过“同步 ERP 订单”按钮显式触发。
+  window.addEventListener('bz:customer-grade-saved', () => { poolFirstPages = new Map(); });
+  window.addEventListener('bz:auth-expired', () => { poolFirstPages = new Map(); });
   window.addEventListener('bz:login-success', () => refresh());
   window.addEventListener('bz:backend-refresh', refresh);
   window.addEventListener('bz:page-shown', event => {
-    if (event.detail?.page === 'pool') refresh();
+    if (event.detail?.page === 'pool' && !poolState.loading) {
+      loadPoolPage(1, poolState.pageSize, true).catch(error => notify(error.message || '生产订单加载失败'));
+    }
   });
   if (hasToken()) window.setTimeout(() => refresh(), 0);
 })();

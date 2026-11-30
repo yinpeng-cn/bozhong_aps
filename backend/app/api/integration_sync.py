@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.db.session import get_db
+from app.services.order_window import erp_order_time, erp_order_window
 from app.services.adoption_baseline import lock_plan_writer
 from app.security import get_current_user, require_permission
 from app.services.tooling_audit import record_matrix_changes, record_route_changes, route_tool_assignments, stored_tool_steps
@@ -19,6 +20,7 @@ from app.services.error_codes import INTEGRATION_BATCH_PAYLOAD_CONFLICT
 from app.config.settings import get_settings
 from app.services.order_quantity import below_minimum_order_quantity
 from app.services.sync_transaction import DeferredCommitSession
+from app.services.workshop_binding import workshop_options
 
 router = APIRouter(prefix='/integration', tags=['integration-sync'])
 
@@ -183,8 +185,8 @@ def _status_text(value) -> str:
     return str(value or '').strip().lower().replace(' ', '').replace('_', '').replace('-', '')
 
 
-def _order_sync_gate(item: dict) -> tuple[bool, str | None]:
-    """Exclude terminal business states and original line quantities below 500.
+def _order_sync_gate(item: dict, *, window=None) -> tuple[bool, str | None]:
+    """Check the active ERP order window, business state and line quantity.
 
     PRD_MO FStatus: 1计划、2计划确认、3下达、4开工、5完工、6结案、7结算。
     Never interpret FDocumentStatus (A/B/C/...) as a business status.
@@ -219,6 +221,14 @@ def _order_sync_gate(item: dict) -> tuple[bool, str | None]:
             return False, f'订单已{terminal[value]}'
     if below_minimum_order_quantity(item.get('orderQuantity')):
         return False, '订单数量小于500'
+    try:
+        order_time = erp_order_time(item.get('orderTime'))
+    except ValueError as exc:
+        raise HTTPException(422, detail={'code': 'ERP_ORDER_DATE_INVALID', 'message': 'orderTime 必须是有效的金蝶生产订单单据日期'}) from exc
+    if order_time:
+        start, end = window or erp_order_window(datetime.now(timezone.utc))
+        if not start <= order_time.date() < end:
+            return False, '单据日期不在最近180天'
     return True, None
 
 
@@ -305,12 +315,14 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
             if not items: continue
             request={'batchId':f'{batch}-{entity}','items':items}
             if entity=='shiftTemplates': request={'shiftTemplates':items}
+            if entity=='orders': request['sourceUpdatedAt'] = source.isoformat()
             results[entity]=handler(request,db=session,user=user)
         if materials:
             db.execute(text('''update t_ord_base_production_order set c_material_ready_status=:status,
                 d_expected_arrival_time=:arrival where c_order_id=:id'''),
                 [{'id':row['c_order_id'],'status':row['c_material_ready_status'],'arrival':row['d_expected_arrival_time']} for row in materials])
-        eligible=[key for key,item in zip(order_ids,entities['orders']) if _order_sync_gate(item)[0]]
+        window = erp_order_window(source)
+        eligible=[key for key,item in zip(order_ids,entities['orders']) if _order_sync_gate(item, window=window)[0]]
         # Absence changes membership only; keep all execution records and states.
         membership=db.execute(text('''update t_ord_base_production_order
             set b_source_excluded=not (c_order_id=any(:ids)),d_update_time=now()
@@ -540,7 +552,7 @@ def trigger_mes_actual_sync(db: Session=Depends(get_db), user=Depends(require_pe
 
 class MesReportConfirmation(BaseModel):
     taskId: str = Field(min_length=1, max_length=64)
-    eventTime: AwareDatetime
+    eventTime: AwareDatetime | None = None
 
 
 @router.get('/mes/reports')
@@ -958,7 +970,7 @@ def sync_calendar(payload: dict, db: Session = Depends(get_db), user=Depends(req
 @router.get('/calendar')
 def calendar(db: Session = Depends(get_db), user=Depends(require_permission('SCHEDULE_PARAM_VIEW', action='read'))):
     rows = db.execute(text('select c_calendar_id,c_workshop_code,d_calendar_date,j_work_periods,b_working_day,j_exception_data from t_res_calendar_work_calendar order by d_calendar_date,c_workshop_code')).mappings().all()
-    return {'items':[dict(row) for row in rows]}
+    return {'items':[dict(row) for row in rows], 'workshops':workshop_options(db)}
 
 @router.delete('/calendar/{workshop}/{calendar_date}', dependencies=[Depends(lock_plan_writer)])
 def delete_calendar(workshop: str, calendar_date: str, db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):

@@ -488,6 +488,7 @@ K3_MO_BUSINESS_STATUSES = {'1': '计划', '2': '计划确认', '3': '下达', '4
 K3_MO_EXCLUDED_STATUSES = frozenset({'5', '6', '7', '完工', '已完工', '结案', '已结案', '结算', '已结算'})
 # 以源单据类型编码筛选；编号及名称已用生产订单只读查询核对。
 K3_MO_BILL_TYPES = {'SCDD03_SYS': '直接入库-半成品普通生产', 'SCDD031_SYS': '直接入库-包装普通生产'}
+K3_MO_WINDOW_DAYS = 180
 K3_MO_ORDER_FILTER = "FBillType.FNumber IN ('SCDD03_SYS','SCDD031_SYS') AND FStatus NOT IN ('5','6','7') AND FQty >= 500"
 
 
@@ -496,15 +497,25 @@ def _mo_status(value) -> str:
 
 
 def build_payload() -> dict:
+    started = datetime.now(ZoneInfo('Asia/Shanghai'))
+    order_from = started.date() - timedelta(days=K3_MO_WINDOW_DAYS - 1)
+    order_until = started.date() + timedelta(days=1)
     client = K3Client()
     max_rows = int(os.getenv("K3_MAX_ORDER_ROWS", "20"))
     order_rows = client.query(
         os.getenv("K3_FORM_MO", "PRD_MO"),
         "FID,FBillNo,FDate,FDocumentStatus,FMaterialId.FNumber,FMaterialId.FName,FQty,FPlanStartDate,FPlanFinishDate,FPrdOrgId.FNumber,FCustId.FNumber,FCustId.FName,FSaleOrderNo,FMaterialId.FSpecification,FStatus,FBillType.FNumber,FBillType.FName",
-        filters=K3_MO_ORDER_FILTER,
+        filters=f"{K3_MO_ORDER_FILTER} AND FDate >= '{order_from}' AND FDate < '{order_until}'",
         limit=max_rows,
     )
-    sales_demand_customers = _sales_demand_customers(client, order_rows, max_rows * 5)
+    dated_orders = []
+    for row in order_rows:
+        if not isinstance(row, list) or len(row) < 7:
+            continue
+        order_time = _plan_time(row[2], 'FDate', required=True)
+        if order_from <= datetime.fromisoformat(order_time).date() < order_until:
+            dated_orders.append((row, order_time))
+    sales_demand_customers = _sales_demand_customers(client, [row for row, _ in dated_orders], max_rows * 5)
     sales_demand_form = os.getenv("K3_FORM_SALES_DEMAND", "ZC_SCBOS_SCXQD")
     products: dict[str, dict] = {}
     routes: list[dict] = []
@@ -523,10 +534,8 @@ def build_payload() -> dict:
     excluded_status_counts: dict[str, int] = {}
     excluded_bill_type_count = 0
     excluded_quantity_count = 0
-    now = datetime.now(timezone.utc).isoformat()
-    for row in order_rows:
-        if not isinstance(row, list) or len(row) < 7:
-            continue
+    now = started.astimezone(timezone.utc).isoformat()
+    for row, order_time in dated_orders:
         if len(row) < 15 or not _mo_status(row[14]):
             raise K3Error('生产订单缺少业务状态 FStatus，不能执行状态筛选')
         if len(row) < 17 or not _mo_status(row[15]) or not _mo_status(row[16]):
@@ -540,7 +549,7 @@ def build_payload() -> dict:
             label = K3_MO_BUSINESS_STATUSES.get(business_status, business_status)
             excluded_status_counts[label] = excluded_status_counts.get(label, 0) + 1
             continue
-        fid, order_no, order_date, status, product_code, product_name, quantity = row[:7]
+        fid, order_no, _, status, product_code, product_name, quantity = row[:7]
         try:
             source_quantity = Decimal(str(quantity))
         except (InvalidOperation, ValueError) as exc:
@@ -591,6 +600,7 @@ def build_payload() -> dict:
             # production-order number; no transport prefix is added.
             "orderId": order_id,
             "orderNo": str(order_no),
+            "orderTime": order_time,
             "orderLineNo": order_line_no,
             "businessStatus": business_status,
             "businessStatusName": K3_MO_BUSINESS_STATUSES.get(business_status, business_status),
@@ -813,7 +823,7 @@ def build_payload() -> dict:
     # orders in this batch and expose the skipped source documents in the
     # diagnostics so Node-RED/APS can report the data-quality gap.
     process_count = sum(len(route.get("processes") or []) for route in routes)
-    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
+    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
 
 
 class Handler(BaseHTTPRequestHandler):

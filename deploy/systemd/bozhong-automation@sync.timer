@@ -1,0 +1,10 @@
+[Unit]
+Description=Pull APS MES reports three times daily
+
+[Timer]
+OnCalendar=*-*-* 07,12,18:00:00 Asia/Shanghai
+AccuracySec=1s
+Unit=bozhong-automation@sync.service
+
+[Install]
+WantedBy=timers.target

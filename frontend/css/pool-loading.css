@@ -1,0 +1,10 @@
+#pool .pool-table-scroll[data-pool-loading]{display:none}
+#pool .pool-loading-status:not([hidden]){
+  flex:1;
+  min-height:160px;
+  display:grid;
+  place-items:center;
+  color:#53677f;
+  font-size:14px;
+}
+#pool .pool-loading-status:not([hidden]) + .pool-list-pager{visibility:hidden}

@@ -11,7 +11,8 @@
     if (token) headers.Authorization = `Bearer ${token}`;
     let response;
     try {
-      response = await fetch(`${base}${path}`, {...options, headers});
+      const cache = (options.method || 'GET').toUpperCase() === 'GET' ? 'no-store' : 'default';
+      response = await fetch(`${base}${path}`, {cache, ...options, headers});
     } catch (error) {
       throw new Error('APS 后端服务不可用，请确认 8001 端口服务已启动后刷新页面');
     }
@@ -23,7 +24,11 @@
       window.sessionStorage.removeItem('bz.accessToken');
       window.dispatchEvent(new CustomEvent('bz:auth-expired'));
     }
-    if (!response.ok) throw new Error(body?.detail?.message || body?.message || `接口请求失败（${response.status}）`);
+    if (!response.ok) {
+      const error = new Error(body?.detail?.message || body?.message || `接口请求失败（${response.status}）`);
+      error.status = response.status;
+      throw error;
+    }
     return body;
   }
   window.BZApi = {
@@ -48,7 +53,7 @@
       return {...first, items: [ ...(first.items || []), ...pages.flatMap(page => page.items || []) ]};
     },
     evaluations: () => request('/aps/evaluations'),
-    schedule: (orderIds, ruleVersionId='rule-default') => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick'})}),
+    schedule: (orderIds, ruleVersionId='rule-default', {pendingOnly=false}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly})}),
     scheduleReadiness: (orderIds=[]) => {
       const query = new URLSearchParams();
       orderIds.forEach(id => query.append('order_ids', id));

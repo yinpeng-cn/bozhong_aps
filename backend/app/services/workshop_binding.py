@@ -4,7 +4,7 @@ from math import isfinite
 from fastapi import HTTPException
 from sqlalchemy import text
 
-WORKSHOPS = ('印刷车间', '机械车间', '制袋车间', '包装车间')
+WORKSHOPS = ('印刷车间', '机械车间', '制袋车间', '笔记本车间', '礼品盒车间', '包装车间', '打孔车间')
 SHARED_TOOL_WORKSHOP = '全厂共享'
 
 
@@ -69,10 +69,9 @@ def valid_workshop(value):
 
 
 def workshop_options(db):
-    """Use actual configured workshops; the built-in four are starter choices."""
-    rows=db.execute(text("""select c_workshop_code from t_res_base_resource
-        union select c_workshop_code from t_res_calendar_work_calendar
-        union select c_scope from t_res_shift_template where b_active=true""")).scalars().all()
+    """Current workshop choices come from the shop list and enabled equipment."""
+    rows=db.execute(text("""select distinct c_workshop_code from t_res_base_resource
+        where b_enabled and c_resource_type='equipment'""")).scalars().all()
     return list(dict.fromkeys([*WORKSHOPS, *sorted({x for x in rows if valid_workshop(x)})]))
 
 

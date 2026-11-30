@@ -6,11 +6,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.db.session import get_db
+from app.services.order_window import order_window_sql
 from app.services.adoption_baseline import lock_plan_writer
 from app.security import get_current_user, require_permission, apply_workshop_scope, get_scope_types
-from app.services.customer_grade import save_customer_grade
+from app.services.customer_grade import CUSTOMER_GRADE_WEIGHTS, save_customer_grade
 from app.services.tooling_audit import record_route_changes, stored_tool_steps
 from app.services.ids import new_id
+from app.services.process_wait import normalize_process_wait_hours, process_wait_hours
 from app.services.workshop_binding import WORKSHOPS, validate_scope, normalize_resource_capability, normalize_dimension_range, process_workshops, valid_workshop, workshop_options
 from app.services.device_capabilities import device_capability_items
 from app.services.duration import route_step_timing, CANONICAL_DURATION_UNIT, duration_to_minutes
@@ -18,8 +20,32 @@ from app.services.duration import route_step_timing, CANONICAL_DURATION_UNIT, du
 router=APIRouter(prefix='/aps',tags=['master-data'],dependencies=[Depends(lock_plan_writer)])
 
 @router.get('/customers')
-def customers(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
-    rows=db.execute(text('select c_customer_id,c_customer_code,c_customer_name,c_customer_grade,d_grade_effective_time,b_enabled from t_mst_customer_customer order by c_customer_code')).mappings().all(); return {'items':[dict(x) for x in rows]}
+def customers(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read')),
+              grade_settings: bool = False):
+    if not grade_settings:
+        rows = db.execute(text('''select c_customer_id,c_customer_code,c_customer_name,c_customer_grade,
+            d_grade_effective_time,b_enabled from t_mst_customer_customer order by c_customer_code''')).mappings()
+        return {'items': [dict(row) for row in rows]}
+
+    # Older fixtures inherited the ERP source default, and replays can even
+    # have a source timestamp. The reserved codes identify them in the ledger.
+    fixture_codes = '^(C-(AUTO|UI-(TEST|CHECK))($|-)|C-(REPLAY|UNKNOWN)-|IDEMP-)'
+    rows = db.execute(text('''select c.c_customer_id,c.c_customer_code,c.c_customer_name,c.c_customer_grade,
+        c.d_grade_effective_time,c.b_enabled,c.c_source_system,c.d_source_update_time,
+        grade_edit.d_create_time as d_grade_updated_time,
+        coalesce(u.c_display_name,grade_edit.c_operator_id) as c_grade_updated_by
+        from t_mst_customer_customer c
+        left join lateral (
+            select a.d_create_time,a.c_operator_id from t_aud_log_operation_log a
+            where a.c_business_type='customer' and a.c_action_code='CUSTOMER_GRADE_UPDATE'
+              and a.c_result_status='success' and a.c_business_id in (c.c_customer_id,c.c_customer_code)
+            order by a.d_create_time desc,a.c_log_id desc limit 1
+        ) grade_edit on true
+        left join t_sys_base_user u on u.c_user_id=grade_edit.c_operator_id
+        where c.b_enabled and c.c_customer_code !~* :fixtures and c.c_customer_id !~* :fixtures
+        order by c.c_customer_code'''), {'fixtures': fixture_codes}).mappings()
+    return {'items': [dict(row) for row in rows], 'gradeWeights': CUSTOMER_GRADE_WEIGHTS}
+
 
 @router.post('/customers/{customer_id}/grade')
 def update_customer_grade(customer_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
@@ -72,7 +98,7 @@ def _resource_items(db, scope_sql, scope_params, *, display_order=False):
         order_by = """nullif(trim(r.j_capability_data->>'workArea'),'') collate aps_device_display_order nulls last,
             coalesce(nullif(r.c_resource_code,''),r.c_resource_id) collate aps_device_display_order, r.c_resource_code"""
     rows=db.execute(text(f'''select r.c_resource_id,r.c_resource_code,r.c_resource_name,r.c_workshop_code,r.c_resource_type,r.j_capability_data,r.c_resource_status,r.b_enabled,r.d_source_update_time,
-        coalesce((select jsonb_agg(jsonb_build_object('bindingId',b.c_binding_id,'processId',p.c_process_id,'processCode',p.c_process_code,'processName',p.c_process_name,'priority',b.n_priority,'standardTakt',b.n_standard_takt,'taktUnit',b.c_takt_unit,'prepMinutes',b.n_setup_minutes) order by b.n_priority,p.c_process_code)
+        coalesce((select jsonb_agg(jsonb_build_object('bindingId',b.c_binding_id,'processId',p.c_process_id,'processCode',p.c_process_code,'processName',p.c_process_name,'priority',b.n_priority,'standardTakt',b.n_standard_takt,'taktUnit',b.c_takt_unit,'prepMinutes',b.n_setup_minutes,'bindingData',b.j_binding_data) order by b.n_priority,p.c_process_code)
           from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
           where b.c_resource_id=r.c_resource_id and b.c_status='active' and p.c_status='active'),'[]'::jsonb) as process_bindings
         from t_res_base_resource r where {scope_sql} order by {order_by}'''), scope_params).mappings().all()
@@ -156,10 +182,9 @@ def update_process_workshop(process_code: str, payload: dict, db: Session=Depend
 
 @router.get('/processes')
 def processes(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read'))):
-    # 设备能力与产品路线必须使用同一套真实工序目录。路线工序来自
-    # Node-RED/K3 快照；local_process 只承担设备绑定的稳定引用，不再
-    # 作为独立的、可能过期的工序来源。
-    rows=db.execute(text('''select coalesce(min(lp.c_process_id),min(p.c_process_id)) as c_process_id,
+    # Return ERP route processes plus explicitly maintained equipment processes.
+    rows=db.execute(text('''with route_catalog as (
+        select coalesce(min(lp.c_process_id),min(p.c_process_id)) as c_process_id,
         p.c_process_code,max(p.c_process_name) as c_process_name,
         max(coalesce(lp.c_process_type,'route')) as c_process_type,
         coalesce(max(lp.c_status) filter (where lp.c_status='active'),'active') as c_status,
@@ -171,7 +196,17 @@ def processes(db: Session=Depends(get_db), user=Depends(require_permission('MAST
         left join t_mst_process_workshop w on w.c_process_code=p.c_process_code
         left join t_res_process_binding b on b.c_process_id=lp.c_process_id
         group by p.c_process_code
-        order by p.c_process_code''')).mappings().all()
+      )
+      select * from route_catalog
+      union all
+      select lp.c_process_id,lp.c_process_code,lp.c_process_name,lp.c_process_type,lp.c_status,
+        lp.c_description,w.c_workshop_code,coalesce(w.c_status,'pending'),
+        (select count(*) from t_res_process_binding b where b.c_process_id=lp.c_process_id and b.c_status='active')
+      from t_mst_local_process lp
+      left join t_mst_process_workshop w on w.c_process_code=lp.c_process_code
+      where lp.c_status='active' and lp.c_process_type='equipment'
+        and not exists (select 1 from route_catalog r where r.c_process_code=lp.c_process_code)
+      order by c_process_code''')).mappings().all()
     return {'items':[dict(row) for row in rows],'workshops':workshop_options(db)}
 
 @router.post('/processes')
@@ -237,22 +272,68 @@ def _binding_parameters(payload: dict, current=None):
             raise HTTPException(422, detail={'code':'RESOURCE_PROCESS_TAKT_UNIT_INVALID','message':str(exc)}) from exc
     return takt, unit, prep
 
+
+def _binding_data(payload, current=None):
+    extra = dict(payload.get('bindingData') or {})
+    if 'processWaitHours' in payload or 'processWaitHours' in extra:
+        try:
+            extra['processWaitHours'] = normalize_process_wait_hours(
+                payload.get('processWaitHours', extra.get('processWaitHours')))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(422, detail={'code': 'RESOURCE_PROCESS_WAIT_INVALID',
+                'message': '工艺等待时间必须是有效的非负小时数'}) from exc
+    if 'prepMinutes' in payload and (payload['prepMinutes'] is None or
+                                   ((current or {}).get('j_binding_data') or {}).get('prepPending')):
+        extra['prepPending'] = payload['prepMinutes'] is None
+    return extra
+
+
+def _bindable_process(db, reference, user_id):
+    query = text("""select c_process_id,c_process_code,c_process_name from t_mst_local_process
+        where (c_process_code=:ref or c_process_id=:ref) and c_status='active'
+        order by (c_process_code=:ref) desc limit 1""")
+    params = {'ref': reference}
+    row = db.execute(query, params).mappings().first()
+    if row:
+        return row
+    route = db.execute(text("""select c_process_code,c_process_name from t_mst_route_process
+        where c_process_code=:ref or c_process_id=:ref
+        order by (c_process_code=:ref) desc,c_process_id limit 1"""), params).mappings().first()
+    if route:
+        code = route['c_process_code']
+        db.execute(text("""insert into t_mst_local_process
+            (c_process_id,c_process_code,c_process_name,c_process_type,c_created_by)
+            values(:id,:code,:name,'route',:user) on conflict(c_process_code) do nothing"""),
+            {'id':_route_key('catalog', code), 'code':code, 'name':route['c_process_name'], 'user':user_id})
+        row = db.execute(query, {'ref':code}).mappings().first()
+        if row:
+            return row
+    raise HTTPException(422, detail={'code':'PROCESS_BINDING_REFERENCE_INVALID',
+        'message':f'工序 {reference or "—"} 不存在或已停用，无法绑定设备'})
+
 @router.post('/resources/{resource_id}/process-bindings')
 def create_resource_process_binding(resource_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
     resource=db.execute(text('select c_resource_id from t_res_base_resource where c_resource_id=:id or c_resource_code=:id limit 1'), {'id':resource_id}).scalar()
-    process=db.execute(text('select c_process_id from t_mst_local_process where (c_process_id=:value or c_process_code=:value) and c_status=\'active\''), {'value':str(payload.get('processId') or payload.get('processCode') or '').strip()}).scalar()
-    if not resource or not process: raise HTTPException(422,detail={'code':'PROCESS_BINDING_REFERENCE_INVALID','message':'设备或本地工序不存在'})
+    if not resource:
+        raise HTTPException(422,detail={'code':'PROCESS_BINDING_REFERENCE_INVALID','message':'设备不存在'})
+    process_row = _bindable_process(db, str(payload.get('processCode') or payload.get('processId') or '').strip(), user['sub'])
+    process, code = process_row['c_process_id'], process_row['c_process_code']
     resource_row=db.execute(text('select c_workshop_code,j_capability_data from t_res_base_resource where c_resource_id=:id'), {'id':resource}).mappings().one()
-    code=db.execute(text('select c_process_code from t_mst_local_process where c_process_id=:id'), {'id':process}).scalar_one()
     validate_scope(db, resource_row['c_workshop_code'], [code])
     existing=db.execute(text('select n_standard_takt,c_takt_unit,n_setup_minutes,j_binding_data from t_res_process_binding where c_resource_id=:resource and c_process_id=:process'), {'resource':resource,'process':process}).mappings().first()
     takt, unit, prep = _binding_parameters(payload, existing)
+    extra = _binding_data(payload, existing)
     bid=str(payload.get('bindingId') or new_id('resource-process'))
-    try: db.execute(text('''insert into t_res_process_binding(c_binding_id,c_resource_id,c_process_id,n_priority,c_created_by) values(:id,:resource,:process,:priority,:user) on conflict(c_resource_id,c_process_id) do update set c_status='active',n_priority=excluded.n_priority,d_update_time=now()'''), {'id':bid,'resource':resource,'process':process,'priority':int(payload.get('priority') or 0),'user':user['sub']})
+    priority = int(payload['priority']) if payload.get('priority') is not None else None
+    try: bid=db.execute(text('''insert into t_res_process_binding(c_binding_id,c_resource_id,c_process_id,n_priority,c_created_by)
+        values(:id,:resource,:process,coalesce(:priority,0),:user)
+        on conflict(c_resource_id,c_process_id) do update set c_status='active',
+            n_priority=coalesce(:priority,t_res_process_binding.n_priority),d_update_time=now()
+        returning c_binding_id'''), {'id':bid,'resource':resource,'process':process,'priority':priority,'user':user['sub']}).scalar_one()
     except Exception as exc: db.rollback(); raise HTTPException(409,detail={'code':'PROCESS_BINDING_DUPLICATE','message':'设备已绑定此工序'}) from exc
-    db.execute(text("""update t_res_process_binding set n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
+    saved_data = db.execute(text("""update t_res_process_binding set n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
         j_binding_data=coalesce(j_binding_data,'{}'::jsonb) || cast(:extra as jsonb),d_update_time=now()
-        where c_resource_id=:resource and c_process_id=:process"""), {'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(payload.get('bindingData') or {}, ensure_ascii=False),'resource':resource,'process':process})
+        where c_binding_id=:id returning j_binding_data"""), {'id':bid,'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(extra, ensure_ascii=False)}).scalar_one()
     db.execute(text("""update t_res_base_resource r set j_capability_data=coalesce(j_capability_data,'{}'::jsonb) || jsonb_build_object('processCodes',
         (select coalesce(jsonb_agg(p.c_process_code),'[]'::jsonb) from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
         where b.c_resource_id=r.c_resource_id and b.c_status='active')),d_update_time=now() where r.c_resource_id=:id"""), {'id':resource})
@@ -261,7 +342,7 @@ def create_resource_process_binding(resource_id: str, payload: dict, db: Session
         db.execute(text("""update t_res_base_resource
             set j_capability_data=coalesce(j_capability_data,'{}'::jsonb) || jsonb_build_object('dimensionRange', cast(:dimension_range as jsonb)),d_update_time=now()
             where c_resource_id=:id"""), {'id':resource, 'dimension_range':json.dumps(dimension_range, ensure_ascii=False)})
-    db.commit(); return {'bindingId':bid,'status':'created'}
+    db.commit(); return {'bindingId':bid,'processWaitHours':process_wait_hours(saved_data),'status':'created'}
 
 
 @router.put('/resources/process-bindings/{binding_id}')
@@ -272,9 +353,10 @@ def update_resource_process_binding(binding_id: str, payload: dict, db: Session=
     if not before:
         raise HTTPException(404, detail={'code':'PROCESS_BINDING_NOT_FOUND','message':'设备工序绑定不存在'})
     takt, unit, prep = _binding_parameters(payload, before)
-    db.execute(text('''update t_res_process_binding set n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
+    extra = _binding_data(payload, before)
+    saved_data = db.execute(text('''update t_res_process_binding set n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
         j_binding_data=coalesce(j_binding_data,'{}'::jsonb) || cast(:extra as jsonb),d_update_time=now()
-        where c_binding_id=:id'''), {'id':binding_id,'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(payload.get('bindingData') or {}, ensure_ascii=False)})
+        where c_binding_id=:id returning j_binding_data'''), {'id':binding_id,'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(extra, ensure_ascii=False)}).scalar_one()
     if 'dimensionRange' in payload:
         dimension_range = normalize_dimension_range(payload.get('dimensionRange'))
         db.execute(text("""update t_res_base_resource
@@ -283,7 +365,8 @@ def update_resource_process_binding(binding_id: str, payload: dict, db: Session=
     db.execute(text("""insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status)
         values(:log,:user,'RESOURCE_PROCESS_BINDING_UPDATE','resource_process_binding',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"""), {'log':new_id('audit'),'user':user['sub'],'id':binding_id,'before':json.dumps(dict(before),default=str),'after':json.dumps(payload,ensure_ascii=False)})
     db.commit()
-    return {'bindingId':binding_id,'standardTakt':takt,'taktUnit':unit,'prepMinutes':prep,'status':'updated'}
+    return {'bindingId':binding_id,'standardTakt':takt,'taktUnit':unit,'prepMinutes':prep,
+            'processWaitHours':process_wait_hours(saved_data),'status':'updated'}
 
 @router.delete('/resources/process-bindings/{binding_id}')
 def delete_resource_process_binding(binding_id: str, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
@@ -459,20 +542,30 @@ def _replace_resource_bindings(db, resource_id, capability, user_id):
     db.execute(text("update t_res_process_binding set c_status='disabled',d_update_time=now() where c_resource_id=:id"), {'id':resource_id})
     priorities=capability.get('processPriorities') or {}
     binding_parameters={str(item.get('processId') or item.get('processCode')):item for item in (capability.get('processBindings') or []) if isinstance(item,dict)}
-    for code in capability.get('processCodes') or []:
-        process=db.execute(text('select c_process_id,c_process_name from t_mst_local_process where c_process_code=:code'), {'code':code}).mappings().first()
-        if not process:
+    requested_codes = capability.get('processCodes') or []
+    actual_codes = []
+    for reference in requested_codes:
+        process = _bindable_process(db, reference, user_id)
+        code = process['c_process_code']
+        if code in actual_codes:
             continue
+        actual_codes.append(code)
         old=existing.get(str(process['c_process_id'])) or {}
-        supplied=binding_parameters.get(str(process['c_process_id'])) or binding_parameters.get(str(code)) or {}
+        supplied=binding_parameters.get(str(process['c_process_id'])) or binding_parameters.get(code) or binding_parameters.get(reference) or {}
         takt,unit,prep=_binding_parameters(supplied,old)
-        db.execute(text("""insert into t_res_process_binding(c_binding_id,c_resource_id,c_process_id,n_priority,c_created_by)
-            values(:id,:resource,:process,:priority,:user) on conflict(c_resource_id,c_process_id) do update set
+        db.execute(text("""insert into t_res_process_binding(c_binding_id,c_resource_id,c_process_id,n_priority,c_created_by,
+                n_standard_takt,c_takt_unit,n_setup_minutes,j_binding_data)
+            values(:id,:resource,:process,:priority,:user,:takt,:unit,:prep,cast(:extra as jsonb))
+            on conflict(c_resource_id,c_process_id) do update set
             c_status='active',n_priority=excluded.n_priority,n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
             j_binding_data=coalesce(t_res_process_binding.j_binding_data,'{}'::jsonb) || cast(:extra as jsonb),d_update_time=now()"""),
             {'id':new_id('resource-process'),'resource':resource_id,'process':process['c_process_id'],
-             'priority':int(priorities.get(code) or priorities.get(process['c_process_name']) or 0),'user':user_id,
-             'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(supplied.get('bindingData') or {},ensure_ascii=False)})
+             'priority':int(priorities.get(code) or priorities.get(reference) or priorities.get(process['c_process_name']) or 0),'user':user_id,
+             'takt':takt,'unit':unit,'prep':prep,'extra':json.dumps(_binding_data(supplied,old),ensure_ascii=False)})
+    if actual_codes != requested_codes:
+        db.execute(text("""update t_res_base_resource set j_capability_data =
+            j_capability_data || jsonb_build_object('processCodes',cast(:codes as jsonb))
+            where c_resource_id=:id"""), {'id':resource_id, 'codes':json.dumps(actual_codes)})
 
 
 @router.post('/resources')
@@ -578,12 +671,13 @@ def _pool_routes(db: Session) -> dict:
     This projection is read-only: it never recalculates readiness or imports
     routes. Its order/material labels use the same rules as the pool list.
     """
-    rows=db.execute(text('''with pool as (
+    rows=db.execute(text(f'''with pool as (
         select o.c_order_id,o.c_order_no,o.c_order_line_no,o.c_product_id,o.c_specification,
             o.c_order_status,o.c_route_id,o.c_route_code,
             count(*) over (partition by coalesce(o.c_order_no,o.c_order_id)) as line_count,
             row_number() over (partition by coalesce(o.c_order_no,o.c_order_id) order by o.c_order_id) as line_index
         from t_ord_base_production_order o where o.c_order_status <> 'source_excluded' and o.b_source_excluded=false
+          and {order_window_sql('o')}
     )
     select o.c_order_id,o.c_order_no,o.c_order_line_no,o.line_count,o.line_index,
         o.c_product_id,coalesce(p.c_product_name,o.c_product_id) as c_product_name,

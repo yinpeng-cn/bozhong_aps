@@ -292,14 +292,16 @@
 #recordDrawer .record-browser{grid-template-columns:224px minmax(0,1fr);gap:14px}
 #recordDrawer .record-base-more{width:100%;height:34px;margin:3px 0 1px;border:1px dashed #b9c7d7;border-radius:6px;background:#fff;color:#517095;font-size:11px;cursor:pointer}
 #recordDrawer .record-base-more:hover{border-color:#7ea6d8;color:#246fcd;background:#f6f9fe}
-#recordDrawer .record-group-panel .record-table th:nth-child(1){width:5%}
+#recordDrawer .record-group-panel .record-table{overflow-x:auto}
+#recordDrawer .record-group-panel .record-table table{min-width:990px}
+#recordDrawer .record-group-panel .record-table th:nth-child(1){width:4%}
 #recordDrawer .record-group-panel .record-table th:nth-child(2){width:12%}
-#recordDrawer .record-group-panel .record-table th:nth-child(3){width:24%}
-#recordDrawer .record-group-panel .record-table th:nth-child(4){width:14%}
-#recordDrawer .record-group-panel .record-table th:nth-child(5){width:8%}
-#recordDrawer .record-group-panel .record-table th:nth-child(6){width:10%}
-#recordDrawer .record-group-panel .record-table th:nth-child(7){width:27%}
-#recordDrawer .record-group-panel .record-table td:nth-child(6),#recordDrawer .record-group-panel .record-table td:nth-child(6) .tag{white-space:nowrap!important;word-break:keep-all}
+#recordDrawer .record-group-panel .record-table th:nth-child(3){width:16%}
+#recordDrawer .record-group-panel .record-table th:nth-child(4),#recordDrawer .record-group-panel .record-table th:nth-child(5){width:14%}
+#recordDrawer .record-group-panel .record-table th:nth-child(6),#recordDrawer .record-group-panel .record-table th:nth-child(7){width:8%}
+#recordDrawer .record-group-panel .record-table th:nth-child(8){width:24%}
+#recordDrawer .record-group-panel .record-table .record-time{white-space:nowrap;font-variant-numeric:tabular-nums}
+#recordDrawer .record-group-panel .record-table td:nth-child(7) .tag{white-space:nowrap}
 #recordDrawer .record-group-panel .record-table td:last-child{white-space:normal;line-height:1.4}
 #recordDrawer .record-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 #recordDrawer .record-actions .op{margin:0!important;min-height:28px;padding:4px 8px;border:1px solid #d9e2ec;border-radius:5px;background:#fff;color:#4d647d;line-height:1.2;white-space:nowrap}
@@ -326,3 +328,7 @@
 
 .engine-material-status{display:inline-flex;align-items:center;min-height:22px;padding:0 8px;border-radius:11px;font-size:10px;font-weight:700;white-space:nowrap}.engine-material-status.ready{background:#e7f7ef;color:#16845f}.engine-material-status.shortage{background:#fff0df;color:#b96a0c}.engine-material-blocked{background:#fffaf3}.engine-material-blocked:hover{background:#fff5e7!important}
 .record-failed-row td{background:#fff9f9}.record-failure-note{display:block;color:#c44b55;font-size:10px;line-height:1.45;margin-top:4px}
+
+.engine-run-card header #engineRunClose { margin-inline-start: auto; flex-shrink: 0; }
+.engine-run-card header #engineRunClose[hidden] { display: none; }
+.engine-run-card li.error { height: auto; min-height: 49px; padding-block: 8px; }

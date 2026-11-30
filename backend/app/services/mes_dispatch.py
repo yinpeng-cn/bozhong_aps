@@ -281,8 +281,9 @@ def push_mes(payload,db,user):
     if db.execute(text('select c_schedule_status from t_aps_version_schedule_version where c_schedule_version_id=:id'),{'id':version}).scalar()!='formal':
         raise HTTPException(409,detail={'code':'VERSION_NOT_FORMAL','message':'只有当前正式版本允许首次推送MES'})
     rows=db.execute(text('''select t.*,o.c_order_no,o.c_product_id,op.n_sequence_no,p.c_process_code,p.c_process_name,
-        d.c_status as dispatch_status,d.c_first_batch_id
+        d.c_status as dispatch_status,d.c_first_batch_id,r.b_enabled as resource_enabled
         from t_aps_task_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
+        left join t_res_base_resource r on r.c_resource_id=t.c_resource_id
         left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
         left join t_mst_route_process p on p.c_process_id=op.c_process_id
         left join t_int_mes_dispatch_task d on d.c_schedule_version_id=t.c_schedule_version_id and d.c_task_id=t.c_task_id
@@ -305,6 +306,8 @@ def push_mes(payload,db,user):
                 results[tid]={'taskId':tid,'status':'failed','reason':blocked_by_outsource[tid]}
         elif tid in tooling_blocks:
             results[tid]={'taskId':tid,'status':'failed','reason':tooling_blocks[tid]}
+        elif row.get('resource_enabled') is False and row['c_task_status'] in ('planned','ready'):
+            results[tid]={'taskId':tid,'status':'failed','reason':'原设备已停用，请重新安排设备'}
         elif row['c_task_status'] in ('planned','ready'):
             fresh.append(row)
         elif requested:

@@ -217,19 +217,29 @@ def committed_parts(quantity, constraints, fact):
     return parts
 
 
-def device_bindings(db, codes):
-    if not codes:
+def device_bindings(db, codes=None):
+    if db is None or (codes is not None and not codes):
         return {}
     rows = db.execute(text("""select p.c_process_code,r.c_resource_id,r.c_resource_code,
-        b.n_standard_takt,b.c_takt_unit,b.n_setup_minutes
+        b.n_standard_takt,b.c_takt_unit,b.n_setup_minutes,b.j_binding_data,
+        r.j_capability_data->'routeProcessAliases'->p.c_process_code as aliases
         from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
         join t_res_base_resource r on r.c_resource_id=b.c_resource_id
-        where p.c_process_code=any(:codes) and b.c_status='active' and r.b_enabled
-          and r.c_resource_status='available'"""), {'codes':list(codes)}).mappings()
+        where b.c_status='active' and p.c_status='active' and r.b_enabled
+          and r.c_resource_status='available'
+        order by p.c_process_code,b.c_binding_id""")).mappings().all()
     by_code = {}
     for row in rows:
-        by_code.setdefault(row['c_process_code'], []).append(row)
-    return by_code
+        code = row['c_process_code']
+        if codes is None or code in codes:
+            by_code.setdefault(code, {})[row['c_resource_id']] = row
+    for row in rows:
+        aliases = row['aliases']
+        if isinstance(aliases, list):
+            for code in aliases:
+                if isinstance(code, str) and (codes is None or code in codes):
+                    by_code.setdefault(code, {}).setdefault(row['c_resource_id'], row)
+    return {code: list(bindings.values()) for code, bindings in by_code.items()}
 
 
 def device_times(bindings, quantity, constraints):
@@ -242,11 +252,17 @@ def device_times(bindings, quantity, constraints):
         except ValueError:
             takt = 0
         for key in (row['c_resource_id'], row['c_resource_code']):
-            if takt > 0 and not constraints.get('ratePerHour'):
+            if takt > 0:
                 durations[key] = max(1, ceil(takt * quantity))
             if 'processPrepMinutes' not in constraints:
                 setups[key] = max(0, float(row['n_setup_minutes'] or 0))
     return durations, setups
+
+
+def device_changeovers(bindings):
+    return {key: ceil(float(row['n_setup_minutes'])) for row in bindings
+            if row.get('n_setup_minutes')
+            for key in (row['c_resource_id'], row['c_resource_code'])}
 
 
 def dispatch_blocks(db, rows):

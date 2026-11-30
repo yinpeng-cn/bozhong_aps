@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from app.services.execution_completion import apply_report_completion
 from app.services.ids import new_id
-from app.services.mes_dispatch import acknowledge_tasks
+from app.services.mes_dispatch import acknowledge_tasks, refresh_order_execution
 
 EXECUTION_EVENTS = {'started', 'report', 'completed', 'paused', 'scrap'}
 DEVICE_EVENTS = {'device_fault', 'device_recovered'}
@@ -32,7 +32,7 @@ def _quantity(value, *, stored=False):
     return number
 
 
-def _execution(db, payload, event_time, event_type):
+def _execution(db, payload, event_time, event_type, *, plan_report=False):
     task_id = payload.get('taskId')
     if not isinstance(task_id, str) or not task_id:
         raise HTTPException(422, detail={'code': 'TASK_ID_REQUIRED', 'message': '执行事实必须提供 taskId'})
@@ -48,8 +48,20 @@ def _execution(db, payload, event_time, event_type):
     # A durable dispatch reservation is also valid while its receipt is pending:
     # MES can report execution before its delivery acknowledgement arrives.
     # Task state alone never proves that anything was sent to MES.
-    if not task['c_first_batch_id']:
+    if plan_report and task['c_schedule_status'] != 'formal' and (
+            payload.get('source') == 'aps-quantity-report' or not task['c_first_batch_id']):
+        raise HTTPException(409, detail={'code': 'REPORT_PLAN_CHANGED', 'message': '正式排产版本已变更，请刷新任务后报工'})
+    if not plan_report and not task['c_first_batch_id']:
         raise HTTPException(409, detail={'code': 'MES_TASK_NOT_DISPATCHED', 'message': '任务没有正式下发记录，不能接收报工'})
+    if task['c_schedule_status'] == 'archived' and db.execute(text("""select 1
+        from t_aps_task_schedule_task t join t_aps_version_schedule_version v
+        on v.c_schedule_version_id=t.c_schedule_version_id where v.c_schedule_status='formal'
+        and t.c_order_id=:order and t.c_order_process_id=:process
+        and t.j_schedule_details->'rollingSplit'->>'part'='reported'
+        and (t.j_schedule_details->'executionSourceTaskIds') ? :task limit 1"""),
+        {'task':task_id,'order':task['c_order_id'],'process':task['c_order_process_id']}).scalar():
+        raise HTTPException(409, detail={'code':'MES_TASK_REMAINDER_REPLANNED',
+            'message':'该任务已按报工数量结转，请将新增执行实绩关联当前正式计划的余量任务'})
     if task['c_task_status'] == 'cancelled':
         raise HTTPException(409, detail={'code': 'MES_TASK_CANCELLED', 'message': '已取消任务不能接收生产报工'})
     for field, column, code in (
@@ -68,7 +80,8 @@ def _execution(db, payload, event_time, event_type):
         where c_task_id=:task and c_schedule_version_id=:version and (c_first_batch_id=:batch or c_last_batch_id=:batch)'''),
         {'task': task_id, 'version': task['c_schedule_version_id'], 'batch': payload['batchId']}).scalar():
         raise HTTPException(422, detail={'code': 'MES_BATCH_MISMATCH', 'message': 'batchId 与任务原下发批次不一致'})
-    if task['d_plan_start_time'] and event_time < task['d_plan_start_time']:
+    check_execution_time = not plan_report or payload.get('timeBasis') == 'reported'
+    if check_execution_time and task['d_plan_start_time'] and event_time < task['d_plan_start_time']:
         raise HTTPException(422, detail={'code': 'MES_EVENT_BEFORE_TASK_START', 'message': 'eventTime 不能早于任务计划开始时间'})
     good = _quantity(payload.get('goodQuantity'))
     scrap = _quantity(payload.get('scrapQuantity'))
@@ -78,9 +91,9 @@ def _execution(db, payload, event_time, event_type):
     planned = _quantity(task['n_plan_quantity'], stored=True)
     if planned <= 0:
         raise HTTPException(409, detail={'code': 'MES_STORED_QUANTITY_INVALID', 'message': '任务计划数量必须大于0'})
-    if event_type in {'report', 'completed', 'scrap'}:
-        current = _quantity(db.execute(text('''select coalesce(sum(n_report_quantity),0) from t_mes_actual_execution
-            where c_task_id=:task and c_event_type in ('report','completed','scrap')'''), {'task': task_id}).scalar(), stored=True)
+    if event_type == 'scrap':
+        current = db.execute(text('''select coalesce(sum(n_report_quantity),0) from t_mes_actual_execution
+            where c_task_id=:task and c_event_type in ('report','completed','scrap')'''), {'task': task_id}).scalar_one()
         if current + report > planned:
             raise HTTPException(422, detail={'code': 'MES_QUANTITY_EXCEEDS_PLAN', 'message': '累计报工数量超过计划数量'})
     if task['c_task_status'] == 'completed' and event_type != 'completed':
@@ -90,13 +103,13 @@ def _execution(db, payload, event_time, event_type):
     return task, report if event_type in {'report', 'completed', 'scrap'} else Decimal(0)
 
 
-def receive_mes_event(payload, db, user, *, device_defaults=False):
+def receive_mes_event(payload, db, user, *, device_defaults=False, plan_report=False):
     """Validate, append and advance states; the route commits the transaction."""
     event_type = str(payload.get('eventType') or ('device_fault' if device_defaults else ''))
     if event_type not in EXECUTION_EVENTS | DEVICE_EVENTS:
         raise HTTPException(422, detail={'code': 'EVENT_TYPE_INVALID', 'message': 'eventType 必须属于协议定义枚举'})
     raw_time = payload.get('eventTime')
-    if not raw_time and device_defaults and event_type in DEVICE_EVENTS:
+    if not raw_time and ((device_defaults and event_type in DEVICE_EVENTS) or (plan_report and event_type == 'report')):
         event_time = datetime.now(timezone.utc)
     elif not raw_time:
         raise HTTPException(422, detail={'code': 'EVENT_TIME_REQUIRED', 'message': 'eventTime 不能为空'})
@@ -126,7 +139,7 @@ def receive_mes_event(payload, db, user, *, device_defaults=False):
     report = Decimal(0)
     equipment_status = None
     if event_type in EXECUTION_EVENTS:
-        task, report = _execution(db, payload, event_time, event_type)
+        task, report = _execution(db, payload, event_time, event_type, plan_report=plan_report)
     else:
         resource = payload.get('resourceId') or payload.get('resourceCode')
         if not resource:
@@ -155,9 +168,23 @@ def receive_mes_event(payload, db, user, *, device_defaults=False):
             state = 'paused' if event_type == 'paused' else 'running'
             allowed = ['running', 'in_progress', 'dispatched'] if state == 'paused' else ['planned', 'ready', 'dispatched', 'paused', 'in_progress']
             db.execute(text('''update t_aps_task_schedule_task set c_task_status=:state,b_frozen=true,
+                c_freeze_reason=case when not b_frozen and c_freeze_reason is null then 'MES执行锁' else c_freeze_reason end,
+                j_schedule_details=case when b_frozen and c_freeze_reason is null and c_task_status not in ('running','in_progress')
+                    then j_schedule_details || jsonb_build_object('independentFreeze',true) else j_schedule_details end,
                 n_expected_version=n_expected_version+1,d_update_time=now()
                 where c_task_id=:task and c_task_status=any(:allowed)'''), {'task': task['c_task_id'], 'state': state, 'allowed': allowed})
         if event_type in {'report', 'completed'}:
             completion = apply_report_completion(db, task['c_task_id'], event_id, event_type, user['sub'])
-        acknowledge_tasks(db, task['c_schedule_version_id'], [task['c_task_id']])
+        if plan_report:
+            db.execute(text('''insert into t_aud_log_operation_log
+                (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_after_data,c_result_status)
+                values (:log,:user,'PLAN_QUANTITY_REPORT','task',:task,cast(:data as jsonb),'success')'''),
+                {'log': new_id('audit'), 'user': user['sub'], 'task': task['c_task_id'],
+                 'data': json.dumps({'eventId': event_id, 'orderId': task['c_order_id'],
+                                     'scheduleVersionId': task['c_schedule_version_id'], 'quantity': str(report),
+                                     'source': payload.get('source')})})
+        if not plan_report or (task['c_first_batch_id'] and payload.get('source') == 'mes-report-openapi'):
+            acknowledge_tasks(db, task['c_schedule_version_id'], [task['c_task_id']])
+        else:
+            refresh_order_execution(db, task['c_schedule_version_id'], [task['c_order_id']])
     return {'eventId': event_id, 'duplicate': False, 'status': 'accepted', **completion}

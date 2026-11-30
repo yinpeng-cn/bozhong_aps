@@ -10,6 +10,7 @@ from math import ceil, floor, isfinite
 from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from app.services.product_dimensions import DIMENSION_AXES, parse_product_dimensions
+from app.services.workshop_binding import valid_workshop
 
 TRANSITION_FIELDS = ('changeoverMinutes', 'setupMinutes', 'changeMoldMinutes', 'trialMinutes', 'cleaningMinutes', 'lineClearMinutes')
 COMBINATION_TRANSITION_MODE = 'max_parallel'
@@ -217,6 +218,12 @@ def resource_capability_matches(resource, operation, product_id=None):
     process_allowed = next((capability.get(k) for k in ('processCodes', 'processes', 'processCode', 'process_code', 'process') if capability.get(k) is not None), None)
     process_values = {str(x) for x in (process_allowed if isinstance(process_allowed, list) else [process_allowed])} if process_allowed else set()
     code_based = any(k in capability for k in ('processCodes','processCode','process_code'))
+    route_aliases = as_constraints(capability.get('routeProcessAliases'))
+    if code_based and route_aliases:
+        for code in tuple(process_values):
+            aliases = route_aliases.get(code)
+            if isinstance(aliases, list):
+                process_values.update(str(alias) for alias in aliases if alias)
     process_matches = not process_values or any(value is not None and str(value) in process_values for value in ((process_code,) if code_based else (process_code, process_name)))
     return (
         bool(process_values)
@@ -235,8 +242,8 @@ def _clock_minute(value):
 def calendar_block_intervals(calendar, base_minute, day_end_minute, overtime_windows=()):
     """Return non-working intervals for one local calendar day.
 
-    Missing calendars are deliberately a full-day block.  All three planning
-    paths use this policy so an absent calendar cannot silently create capacity.
+    A day with no working periods after applying its template and overrides
+    has no capacity. Explicit closures also take precedence over overtime.
     """
     start=max(0, int(base_minute)); end=max(start, int(day_end_minute))
     if not calendar or not calendar.get('b_working_day'):
@@ -368,7 +375,7 @@ def tooling_unavailable_intervals(db, tool_instance_id, started, horizon):
             continue
     return merge_intervals(blocks)
 
-def transition_minutes(previous, current, force=False):
+def transition_minutes(previous, current, force=False, *, opening=False):
     """Return sequence-dependent setup when product, process or tooling changes.
 
     Process code/name is used instead of the order-process row id because that
@@ -386,16 +393,25 @@ def transition_minutes(previous, current, force=False):
         return 0
     pc = as_constraints(previous.get('constraints') or previous.get('_constraints'))
     cc = as_constraints(current.get('constraints') or current.get('_constraints'))
-    return max(0, int(sum(float(cc.get(k) or pc.get(k) or 0) for k in TRANSITION_FIELDS)))
+    fields = ('trialMinutes', 'cleaningMinutes', 'lineClearMinutes') if opening else TRANSITION_FIELDS
+    return max(0, int(sum(float(cc.get(k) or pc.get(k) or 0) for k in fields)))
 
-def matrix_transition_minutes(db, previous, current, resource_code=None):
+def matrix_transition_minutes(db, previous, current, resource_code=None, lookup=None, *, opening=False):
     """Resolve the field-confirmed tooling matrix before JSON fallback."""
     before = sorted(tooling_keys(previous)); after = sorted(tooling_keys(current))
+    if lookup is not None:
+        return lookup.matrix_minutes(before, after, previous.get('product_id', previous.get('c_product_id')),
+                                     current.get('product_id', current.get('c_product_id')), resource_code, opening=opening)
+    if db is None:
+        return None, None
     pairs=[(a,b) for a in (before or [None]) for b in (after or [None])]
     # 现场尚未提供主/辅工装角色和并行切换矩阵，因此规则版本明确采用
     # max_parallel：每个匹配组合取最严格的单项时间，避免重复累加同一
     # 次并行换型。切换矩阵导入时必须保持同一业务口径。
     best=None
+    fields = ('n_trial_minutes','n_cleaning_minutes','n_line_clear_minutes')
+    if not opening:
+        fields = ('n_changeover_minutes','n_change_mold_minutes',*fields)
     for from_tool,to_tool in pairs:
         params={'from_tool': from_tool, 'to_tool': to_tool,
                 'from_product': previous.get('product_id', previous.get('c_product_id')),
@@ -416,14 +432,16 @@ def matrix_transition_minutes(db, previous, current, resource_code=None):
           d_source_update_time desc nulls last,
           c_matrix_id desc
         limit 1"""), params).mappings().first()
-        if row and (best is None or float(row.get('n_changeover_minutes') or 0)+float(row.get('n_change_mold_minutes') or 0)+float(row.get('n_trial_minutes') or 0)+float(row.get('n_cleaning_minutes') or 0)+float(row.get('n_line_clear_minutes') or 0) > best[0]):
-            best=(sum(float(row.get(k) or 0) for k in ('n_changeover_minutes','n_change_mold_minutes','n_trial_minutes','n_cleaning_minutes','n_line_clear_minutes')),row)
+        if row:
+            minutes = sum(float(row.get(k) or 0) for k in fields)
+            if best is None or minutes > best[0]:
+                best = (minutes, row)
     if not best:
         return None, None
     return max(0,int(best[0])), best[1]['c_matrix_id']
 
 
-def debug_time_minutes(db, previous, current, resource_code=None):
+def debug_time_minutes(db, previous, current, resource_code=None, lookup=None):
     """Resolve the maintained product/process/device debug time.
 
     A debug time belongs to the *target* operation: when a machine changes to
@@ -443,20 +461,23 @@ def debug_time_minutes(db, previous, current, resource_code=None):
         return (0, None) if tooling_keys(previous) == tooling_keys(current) else (None, None)
     if not current_product or not current_process:
         return None, None
-    try:
-        row = db.execute(text("""select c_debug_time_id,n_debug_minutes
-            from t_mst_device_debug_time
-            where c_product_id=:product and c_process_code=:process
-              and c_status='enabled'
-              and (c_resource_code=:resource or c_resource_code is null)
-              and (d_effective_time is null or d_effective_time <= now())
-            order by (c_resource_code is not null) desc,d_effective_time desc nulls last,d_update_time desc
-            limit 1"""), {'product': current_product, 'process': current_process, 'resource': resource_code}).mappings().first()
-    except Exception:
-        # Older development databases may not have applied migration 020 yet;
-        # the API/migration check reports that state, while legacy scheduling
-        # keeps its existing matrix/setup behavior instead of crashing.
-        return None, None
+    if lookup is not None:
+        row = lookup.debug_row(current_product, current_process, resource_code)
+    else:
+        try:
+            row = db.execute(text("""select c_debug_time_id,n_debug_minutes
+                from t_mst_device_debug_time
+                where c_product_id=:product and c_process_code=:process
+                  and c_status='enabled'
+                  and (c_resource_code=:resource or c_resource_code is null)
+                  and (d_effective_time is null or d_effective_time <= now())
+                order by (c_resource_code is not null) desc,d_effective_time desc nulls last,d_update_time desc
+                limit 1"""), {'product': current_product, 'process': current_process, 'resource': resource_code}).mappings().first()
+        except Exception:
+            # Older development databases may not have applied migration 020 yet;
+            # the API/migration check reports that state, while legacy scheduling
+            # keeps its existing matrix/setup behavior instead of crashing.
+            return None, None
     if not row or row.get('n_debug_minutes') is None:
         return None, None
     return max(0, int(float(row['n_debug_minutes']))), row.get('c_debug_time_id')
@@ -483,32 +504,24 @@ def default_tool_changeover_minutes(db, tool_keys, cache):
     return max((cache[key] for key in tool_keys), default=0)
 
 
-def resolve_transition_minutes(db, previous, current, resource_code=None, force=False, *, tool_changeovers=None):
+def resolve_transition_minutes(db, previous, current, resource_code=None, force=False, *,
+                               tool_changeovers=None, lookup=None, opening=False):
     """统一解析设备级切换矩阵，并在矩阵缺失时使用工艺默认规则。
 
     所有排程入口都必须通过该函数，确保矩阵优先级、组合工装语义和
     默认转换规则保持一致；调用方只负责把结果绑定到具体设备选择变量。
     """
-    # Process preparation and tooling setup start together and share one reservation.
     cc = as_constraints(current.get('constraints') or current.get('_constraints'))
     pc = as_constraints(previous.get('constraints') or previous.get('_constraints'))
-    device_setups = current.get('resource_setup_minutes') or current.get('resourceSetupMinutes') or {}
-    try:
-        device_prep = max(0, ceil(float(device_setups.get(str(resource_code)) or 0)))
-    except (ValueError, TypeError, OverflowError):
-        device_prep = 0
-    reprepare = bool(current.get('reprepare_tooling') and tooling_keys(current))
-    prep = ceil(float(cc.get('processPrepMinutes', device_prep) or 0))
-    use_device_prep = reprepare and 'processPrepMinutes' not in cc and device_prep > 0
-    if 'processPrepMinutes' in cc or use_device_prep:
-        current = {**current, 'constraints': {**cc, 'setupMinutes': 0}}
-    if 'processPrepMinutes' in pc or 'processPrepMinutes' in cc or use_device_prep:
+    prep = 0 if opening else max(0, ceil(float(cc.get('processPrepMinutes', cc.get('setupMinutes')) or 0)))
+    current = {**current, 'constraints': {**cc, 'setupMinutes': 0}}
+    if previous:
         previous = {**previous, 'constraints': {**pc, 'setupMinutes': 0}}
-    gap, source = _changeover_minutes(db, previous, current, resource_code, force, tool_changeovers)
-    return max(prep, gap), source
+    gap, source = _changeover_minutes(db, previous, current, resource_code, force, tool_changeovers, lookup, opening)
+    return prep + gap, source
 
 
-def _changeover_minutes(db, previous, current, resource_code, force, tool_changeovers):
+def _changeover_minutes(db, previous, current, resource_code, force, tool_changeovers, lookup, opening):
     # A generic matrix/default must not charge unchanged product, process and
     # selected tooling again merely because this is another production order.
     same_product = previous.get('product_id', previous.get('c_product_id')) == current.get('product_id', current.get('c_product_id'))
@@ -516,22 +529,27 @@ def _changeover_minutes(db, previous, current, resource_code, force, tool_change
         return row.get('process_code') or row.get('c_process_code') or row.get('process_name') or row.get('c_process_name')
     before_tools, after_tools = tooling_keys(previous), tooling_keys(current)
     reprepare = bool(current.get('reprepare_tooling') and after_tools)
-    if not force and not reprepare and same_product and process_key(previous) == process_key(current) and before_tools == after_tools:
+    if previous and not force and not reprepare and same_product and process_key(previous) == process_key(current) and before_tools == after_tools:
         return 0, None
+    args = (db, previous, current, resource_code) if lookup is None else (db, previous, current, resource_code, lookup)
+    debug, debug_id = debug_time_minutes(*args)
     installed_tools = after_tools if reprepare else after_tools - before_tools
-    debug, debug_id = debug_time_minutes(db, previous, current, resource_code)
-    if debug is not None and not installed_tools:
-        return debug, debug_id
-    matrix, matrix_id = matrix_transition_minutes(db, previous, current, resource_code)
+    matrix, matrix_id = matrix_transition_minutes(*args, opening=True) if opening else matrix_transition_minutes(*args)
     if matrix is not None:
         preparation, source = (debug, debug_id) if debug is not None and debug >= matrix else (matrix, matrix_id)
-        if not reprepare:
-            return preparation, source
     else:
-        preparation = debug if debug is not None else transition_minutes(previous, current, force=force)
+        preparation = debug if debug is not None else transition_minutes(previous, current, force=force, opening=opening)
         source = debug_id
-    tool_default = default_tool_changeover_minutes(db, installed_tools, {} if tool_changeovers is None else tool_changeovers)
-    return (preparation, source) if preparation >= tool_default else (tool_default, None)
+    if opening:
+        return preparation, source
+    device_times = (current.get('resource_changeover_minutes') or current.get('resource_setup_minutes')
+                    or current.get('resourceSetupMinutes') or {})
+    equipment_minutes = max(0, ceil(float(device_times.get(str(resource_code)) or 0)))
+    default_minutes = 0
+    if matrix is None or reprepare:
+        default_minutes = default_tool_changeover_minutes(db, installed_tools, {} if tool_changeovers is None else tool_changeovers)
+    switch_minutes = max(equipment_minutes, default_minutes)
+    return (preparation, source) if preparation >= switch_minutes else (switch_minutes, None)
 
 def validate_operation_duration(duration):
     if duration is None or float(duration) <= 0:
@@ -554,6 +572,8 @@ class ConstraintService:
         self._workshop_calendar_rows = {}
         self._shift_templates = None
         self._tool_changeovers = {}
+        self.transition_lookup = None
+        self._pending_transition_tools = None
 
     def resources(self, require_workshop=True):
         where = "and c_workshop_code is not null" if require_workshop else ""
@@ -592,23 +612,29 @@ class ConstraintService:
                 result.append(resource)
         return result
 
+    def _calendar_key(self, resource):
+        return (resource.get('c_resource_id') or resource.get('c_resource_code'),
+                resource.get('c_workshop_code'), resource.get('c_timezone') or 'Asia/Shanghai', self.horizon)
+
+    def shift_openings(self, resource):
+        """Offsets of the first regular shift, before any in-shift changeover."""
+        key = self._calendar_key(resource)
+        if key not in self._calendar_cache:
+            self.calendar_blocks(resource)
+        return self._calendar_cache.get(key, ((), ()))[1]
+
     def calendar_blocks(self, resource):
-        """返回整个排程视窗的日历禁用区间，缺失日历按全天不可用。"""
-        tz_name = resource.get('c_timezone') or 'Asia/Shanghai'
-        # Device-specific overtime changes the working windows per resource;
-        # cache by resource as well as workshop so one device's extra hours do
-        # not leak into another device on the same shop floor.
-        cache_key = (resource.get('c_resource_id') or resource.get('c_resource_code'),
-                     resource.get('c_workshop_code'), tz_name, self.horizon)
+        """Resolve dated exceptions over the workshop or plant shift template."""
+        cache_key = self._calendar_key(resource)
         if cache_key in self._calendar_cache:
-            return list(self._calendar_cache[cache_key])
+            return list(self._calendar_cache[cache_key][0])
         try:
-            local_tz = ZoneInfo(tz_name)
+            local_tz = ZoneInfo(cache_key[2])
         except Exception:
             local_tz = ZoneInfo('UTC')
         local_now = self.started.astimezone(local_tz)
         day_cursor = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc) if self.started.tzinfo else local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        blocks = []
+        blocks, openings = [], []
         if self._shift_templates is None:
             self._shift_templates = [dict(row) for row in self.db.execute(text(
                 "select c_shift_id,c_scope,j_shifts,j_device_overtime,d_effective_date "
@@ -634,17 +660,25 @@ class ConstraintService:
         range_key = (shop, first_day, last_day)
         if range_key not in self._workshop_calendar_rows:
             self._workshop_calendar_rows[range_key] = self.db.execute(text("""
-                select d_calendar_date,j_work_periods,b_working_day from t_res_calendar_work_calendar
-                where c_workshop_code=:shop and b_working_day=true
+                select d_calendar_date,j_work_periods,b_working_day,j_exception_data from t_res_calendar_work_calendar
+                where c_workshop_code=:shop
                 and d_calendar_date between :first_day and :last_day order by d_calendar_date
             """), {'shop': shop, 'first_day': first_day, 'last_day': last_day}).mappings().all()
         previous_overtime = []
         next_overtime_day = None
         covered = 0
-        # Days without a working calendar are fully closed. Represent gaps in a
-        # single interval, even when an external lead time spans several years.
-        for calendar in self._workshop_calendar_rows[range_key]:
-            day = calendar['d_calendar_date']
+        overrides = {row['d_calendar_date']: row for row in self._workshop_calendar_rows[range_key]}
+        known_workshop = valid_workshop(shop)
+        has_default = known_workshop and any(
+            t.get('c_scope') in (shop, '全厂')
+            and (not t.get('d_effective_date') or t['d_effective_date'] <= last_day)
+            for t in templates
+        )
+        if has_default:
+            days = (first_day + timedelta(days=i) for i in range((last_day - first_day).days + 1))
+        else:
+            days = sorted(overrides)
+        for day in days:
             day_offset = (day - local_now.date()).days
             base = int(((day_cursor + timedelta(days=day_offset)) - self.started).total_seconds() / 60)
             day_end = min(self.horizon, base + 1440)
@@ -660,12 +694,17 @@ class ConstraintService:
                 effective_date = template.get('d_effective_date')
                 if effective_date is None or effective_date <= day:
                     effective.setdefault(template.get('c_scope'), template)
+            calendar = overrides.get(day) or {}
+            exception = calendar.get('j_exception_data') or {}
             periods = calendar.get('j_work_periods') or []
+            standard = (effective.get(shop) or effective.get('全厂')) if known_workshop else None
             placeholder = (len(periods) == 1 and periods[0].get('start') == '00:00'
-                           and periods[0].get('end') == '23:59')
-            if placeholder:
-                standard = effective.get(shop) or effective.get('全厂')
-                calendar = {**calendar, 'j_work_periods': standard['j_shifts'] if standard else []}
+                           and periods[0].get('end') == '23:59' and exception.get('type') != 'special')
+            if calendar.get('b_working_day') is False or exception.get('type') in ('stop', 'holiday'):
+                calendar = {'b_working_day': False}
+            elif not calendar or placeholder or (standard and (exception.get('type') == 'normal'
+                    or (exception.get('simulated') and exception.get('type') != 'special'))):
+                calendar = {'b_working_day': bool(standard), 'j_work_periods': standard['j_shifts'] if standard else []}
             # Each overtime row has its own workshop. The template scope selects
             # standard shifts, and may differ from the row's workshop.
             for template in effective.values():
@@ -688,7 +727,18 @@ class ConstraintService:
                         overtime.append((start, end + 1440 if end < start else end))
             if day_end > 0:
                 blocks.extend(calendar_block_intervals(calendar, base, day_end, previous_overtime + overtime))
-            previous_overtime = [(0, end - 1440) for _, end in overtime if end > 1440]
+                regular = calendar.get('j_work_periods') or []
+                if calendar.get('b_working_day') and regular:
+                    opening = min(_clock_minute(period['start']) for period in regular)
+                    if 0 <= base + opening < day_end and not any(
+                            start < opening <= end for start, end in previous_overtime + overtime):
+                        openings.append(base + opening)
+            overnight_ends = [end for _, end in overtime if end > 1440]
+            for period in calendar.get('j_work_periods') or []:
+                start, end = _clock_minute(period['start']), _clock_minute(period['end'])
+                if end <= start:
+                    overnight_ends.append(end + 1440)
+            previous_overtime = [(0, max(overnight_ends) - 1440)] if overnight_ends and calendar.get('b_working_day') else []
             next_overtime_day = day + timedelta(days=1)
             covered = max(covered, day_end)
         if covered < self.horizon:
@@ -698,7 +748,7 @@ class ConstraintService:
         # cannot contain two overlapping fixed intervals, so normalize them
         # before binding the resource calendar.
         merged = merge_intervals(blocks)
-        self._calendar_cache[cache_key] = tuple(merged)
+        self._calendar_cache[cache_key] = (tuple(merged), tuple(openings))
         return merged
 
     def unavailable_blocks(self, resource_id):
@@ -707,9 +757,18 @@ class ConstraintService:
     def tooling_unavailable_blocks(self, tool_instance_id):
         return tooling_unavailable_intervals(self.db, tool_instance_id, self.started, self.horizon)
 
-    def transition(self, previous, current, resource_code=None, force=False):
+    def prepare_transitions(self, tool_keys):
+        self._pending_transition_tools = tool_keys if self.db is not None else None
+
+    def transition(self, previous, current, resource_code=None, force=False, *, opening=False):
+        if self._pending_transition_tools is not None:
+            from .transition_lookup import TransitionLookup
+            self.transition_lookup = TransitionLookup(self.db)
+            default_tool_changeover_minutes(self.db, self._pending_transition_tools, self._tool_changeovers)
+            self._pending_transition_tools = None
         return resolve_transition_minutes(self.db, previous, current, resource_code, force=force,
-                                          tool_changeovers=self._tool_changeovers)
+                                          tool_changeovers=self._tool_changeovers, lookup=self.transition_lookup,
+                                          opening=opening)
 
     @staticmethod
     def bind_no_overlap(model, interval_groups):

@@ -3,13 +3,16 @@ from app.services.execution_completion import remaining_to_schedule
 from app.services.workshop_binding import process_workshops
 from datetime import datetime, timedelta, timezone
 import json
+from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.services.ids import new_id
 from app.services.adoption_baseline import current_adoption_baseline, save_adoption_baseline, lock_plan_writer
+from app.services.order_schedule_state import PREVIEWED_ORDER_SQL
 from app.services.customer_grade import current_customer_grade
-from app.scheduling.outsource_inputs import route_snapshot, effective_order_steps, load_order_policies, process_policy, outside_allowed, committed_parts, RECEIVED, device_times
+from app.scheduling.outsource_inputs import route_snapshot, effective_order_steps, load_order_policies, process_policy, outside_allowed, committed_parts, RECEIVED, device_bindings, device_changeovers, device_times
 from app.scheduling.work_details import schedule_details
+from app.scheduling.risks import persist_deadline_risks
 from app.scheduling.snapshot_builder import build_planning_snapshot
 from app.scheduling.planning_models import scenario_policy
 from app.scheduling.unified_model import UnifiedCPSATSolver
@@ -55,6 +58,7 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
             'metadata': {
                 'constraints': operation.get('constraints') or {},
                 'route_snapshot': operation.get('route_snapshot') or {},
+                'route_handoff_at': operation.get('route_handoff_at'),
                 'reprepare_tooling': operation['order_id'] in previously_planned,
                 'specification': operation.get('specification'),
                 'process_code': operation.get('process_code'),
@@ -64,6 +68,7 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
                 'urgent': bool(operation.get('urgent')),
                 'resource_duration_minutes': operation.get('resource_duration_minutes') or {},
                 'resource_setup_minutes': operation.get('resource_setup_minutes') or {},
+                'resource_changeover_minutes': operation.get('resource_changeover_minutes') or {},
             },
         })
     # The planning window must cover working-calendar capacity, not only twice
@@ -163,21 +168,7 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
             'prefix': new_id('carry')[:16], 'version': version_id, 'ids': order_ids,
         })
 
-    for task in db.execute(text('''select t.c_task_id,t.c_order_id,t.c_order_process_id,t.d_plan_end_time,o.d_customer_due_time
-        from t_aps_task_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
-        where t.c_schedule_version_id=:version'''), {'version': version_id}).mappings().all():
-        if task['d_customer_due_time'] and task['d_plan_end_time'] > task['d_customer_due_time']:
-            planned_end = task['d_plan_end_time'].isoformat()
-            due_time = task['d_customer_due_time'].isoformat()
-            reason_text = f"计划完工时间 {planned_end} 超过客户交期 {due_time}"
-            db.execute(text("""insert into t_aps_risk_schedule_risk
-                (c_risk_id,c_schedule_version_id,c_order_id,c_order_process_id,c_task_id,c_risk_level,c_risk_type,c_reason_code,j_impact_data)
-                values (:risk,:version,:order,:process,:task,'高','交期风险','DUE_LATE',cast(:impact as jsonb))"""), {
-                'risk': new_id('risk'), 'version': version_id, 'order': task['c_order_id'],
-                'process': task['c_order_process_id'], 'task': task['c_task_id'],
-                'impact': json.dumps({'reasonCode': 'DUE_LATE', 'reasonText': reason_text,
-                                      'dueTime': due_time, 'plannedEnd': planned_end}, ensure_ascii=False),
-            })
+    persist_deadline_risks(db, version_id)
     for conflict in conflicts:
         conflict_reason = conflict.get('reason') or conflict.get('message') or '排程约束未满足，任务无法按当前资源和日历执行'
         db.execute(text("""insert into t_aps_risk_schedule_risk
@@ -229,11 +220,13 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
     db.commit()
     return {'scheduleVersionId': version_id, 'scheduleVersionNo': version_no,
             'algorithmRunId': run_id, 'solverStatus': solver_status,
+            'scheduledOrderIds': sorted(scheduled_order_ids),
             'taskCount': task_count, 'conflicts': conflicts, 'warnings':result.warnings,
             'algorithmPipeline': ['UNIFIED_CPSAT']}
 
 
-def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algorithm_mode: str, created_by: str) -> dict:
+def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algorithm_mode: str,
+                 created_by: str, *, pending_only: bool = False) -> dict:
     # Plan on whole-minute boundaries.  Keeping wall-clock seconds in the
     # solver origin turns an 08:00 calendar boundary into values such as
     # 07:59:49 in persisted task timestamps.
@@ -243,6 +236,15 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
     # Lock their order routes consistently before materializing any steps.
     db.execute(text("""select c_order_id from t_ord_base_production_order where c_order_id=any(:ids)
         order by c_order_id for update"""), {'ids':order_ids}).all()
+    if pending_only:
+        # Another workstation can finish a preview while this request waits for the order locks.
+        previewed = db.execute(text(f"""select o.c_order_id from t_ord_base_production_order o
+            where o.c_order_id=any(:ids) and ({PREVIEWED_ORDER_SQL})"""),
+            {'ids':order_ids}).scalars().all()
+        if previewed:
+            raise HTTPException(409, detail={'code':'ORDERS_ALREADY_PREVIEWED',
+                'message':'部分订单已生成预排，请查看排产记录或重新执行剩余订单',
+                'orderIds':previewed})
     adoption_baseline = current_adoption_baseline(db)
     started = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     baseline = new_id('baseline'); run_id = new_id('run'); version_id = new_id('cand')
@@ -251,18 +253,11 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
     db.execute(text("insert into t_aps_version_schedule_version (c_schedule_version_id,c_schedule_version_no,c_schedule_version_type,c_schedule_status,c_rule_version_id,c_data_baseline_id,c_algorithm_run_id,c_created_by) values (:id,:no,'candidate','candidate',:rule,:base,:run,:by)"), {'id':version_id,'no':version_no,'rule':rule_version_id,'base':baseline,'run':run_id,'by':created_by})
     save_adoption_baseline(db, version_id, adoption_baseline)
     operations=[]; order_count=0; conflicts=[]; grade_cache={}; order_snapshot=[]
-    binding_rows=db.execute(text('''select b.c_resource_id,r.c_resource_code,p.c_process_code,
-        b.n_standard_takt,b.c_takt_unit,b.n_setup_minutes
-        from t_res_process_binding b join t_res_base_resource r on r.c_resource_id=b.c_resource_id
-        join t_mst_local_process p on p.c_process_id=b.c_process_id
-        where b.c_status='active' and r.b_enabled=true and r.c_resource_status='available' ''')).mappings().all()
-    binding_by_process={}
-    for binding in binding_rows:
-        binding_by_process.setdefault(str(binding['c_process_code']),[]).append(binding)
+    binding_by_process = device_bindings(db)
     order_policies = load_order_policies(db, order_ids)
     for oid in order_ids:
         # 只有计划池中已锁定且未进入执行链路的订单可以进入本次排程。
-        order=db.execute(text("select c_order_id,c_customer_id,c_product_id,c_route_id,c_route_code,c_specification,n_order_quantity,d_customer_due_time,d_expected_arrival_time,c_material_ready_status,c_customer_grade_snapshot,b_urgent from t_ord_base_production_order where c_order_id=:id and b_locked=true and b_source_excluded=false and c_order_status not in ('scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded')"), {'id':oid}).mappings().first()
+        order=db.execute(text("select c_order_id,c_order_no,c_customer_id,c_product_id,c_route_id,c_route_code,c_specification,n_order_quantity,d_customer_due_time,d_expected_arrival_time,c_material_ready_status,c_customer_grade_snapshot,b_urgent from t_ord_base_production_order where c_order_id=:id and b_locked=true and b_source_excluded=false and c_order_status not in ('scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded')"), {'id':oid}).mappings().first()
         if not order:
             conflicts.append({'orderId':oid,'reason':'订单不存在、未锁定或已进入执行链路'}); continue
         if below_minimum_order_quantity(order['n_order_quantity']):
@@ -304,24 +299,30 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
             missing_labels=[f"{p.get('c_process_name') or p.get('c_process_code') or p.get('c_order_process_id')}（{p.get('c_process_code') or '无编码'}）" for p in invalid_processes]
             conflicts.append({'orderId':oid,'reason':f"工艺路线缺少有效标准工时：{'、'.join(missing_labels)}；拒绝使用默认工时排程",'code':'ROUTE_DURATION_MISSING','processIds':[p.get('c_order_process_id') for p in invalid_processes],'missingProcesses':[{'processId':p.get('c_order_process_id'),'processCode':p.get('c_process_code'),'processName':p.get('c_process_name')} for p in invalid_processes]}); continue
         release_at = order.get('d_expected_arrival_time')
+        route_handoff_at = None
         order_operation_start = len(operations)
         for process in processes:
             planned=float(process['n_planned_quantity'] or order['n_order_quantity'] or 0)
-            progress=db.execute(text('''select coalesce(sum(e.n_report_quantity),0) as actual_quantity,count(*) as report_event_count
+            progress=db.execute(text('''select coalesce(sum(e.n_report_quantity),0) as actual_quantity,count(*) as report_event_count,
+                coalesce(max(e.d_event_time) filter (where e.c_event_type='completed'),max(e.d_event_time)) as completed_at
                 from t_mes_actual_execution e left join t_aps_task_schedule_task t on t.c_task_id=e.c_task_id
                 where coalesce(e.c_order_id,t.c_order_id)=:order
                   and coalesce(e.c_order_process_id,t.c_order_process_id)=:process
                   and e.c_event_type in ('report','completed')'''),{'order':oid,'process':process['c_order_process_id']}).mappings().one()
             remaining=remaining_to_schedule(planned,progress['actual_quantity'],progress['report_event_count'])
-            if remaining <= 0: continue
             fact = process['commitment']
+            received_at = fact['returnedAt'] if fact and fact['status'] in RECEIVED else None
+            if remaining <= 0:
+                known_ends = [at for at in (progress.get('completed_at'), received_at, route_handoff_at) if at]
+                route_handoff_at = max(known_ends, default=None)
+                continue
             parts = committed_parts(remaining, process['constraints'], fact)
             for part_index, (remaining, constraints) in enumerate(parts):
                 setup_minutes=max(0,int(sum(float(constraints.get(key) or 0) for key in ('changeoverMinutes','setupMinutes','trialMinutes','cleaningMinutes','changeMoldMinutes','lineClearMinutes'))))
                 standard_duration=process.get('duration_minutes')
                 run_duration=duration_for_quantity(standard_duration, constraints, remaining, planned)
-                resource_duration_minutes,resource_setup_minutes = device_times(
-                    binding_by_process.get(str(process.get('c_process_code') or ''), []), remaining, constraints)
+                bindings = binding_by_process.get(process.get('c_process_code'), [])
+                resource_duration_minutes,resource_setup_minutes = device_times(bindings, remaining, constraints)
                 if resource_duration_minutes and not run_duration:
                     constraints = {**constraints, 'taktResources': list(resource_duration_minutes)}
                     run_duration = min(resource_duration_minutes.values())
@@ -336,13 +337,16 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
                 # Preparation is reserved once by the machine's actual adjacency
                 # in the shared solver; processing duration must not include it.
                 effective_duration=run_duration
-                operations.append({'task_id':f'{oid}:{process["c_order_process_id"]}:{part_index}','order_id':oid,'product_id':order['c_product_id'],'specification':order.get('c_specification'),'order_due':order['d_customer_due_time'],'expected_arrival_time':release_at,'customer_grade':grade_cache[customer_id],'urgent':bool(order['b_urgent']),'process_id':process['c_order_process_id'],'process_code':process.get('c_process_code'),'process_name':process.get('c_process_name'),'sequence':process['n_sequence_no'],'duration':effective_duration,'run_duration':run_duration,'quantity':remaining,'setup_minutes':setup_minutes,'resource_candidates':constraints.get('resourceCandidates') or [],'resource_duration_minutes':resource_duration_minutes,'resource_setup_minutes':resource_setup_minutes,'constraints':constraints,
+                operations.append({'task_id':f'{oid}:{process["c_order_process_id"]}:{part_index}','order_id':oid,'product_id':order['c_product_id'],'specification':order.get('c_specification'),'order_due':order['d_customer_due_time'],'expected_arrival_time':release_at,'customer_grade':grade_cache[customer_id],'urgent':bool(order['b_urgent']),'process_id':process['c_order_process_id'],'process_code':process.get('c_process_code'),'process_name':process.get('c_process_name'),'sequence':process['n_sequence_no'],'duration':effective_duration,'run_duration':run_duration,'quantity':remaining,'setup_minutes':setup_minutes,'resource_candidates':constraints.get('resourceCandidates') or [],'resource_duration_minutes':resource_duration_minutes,'resource_setup_minutes':resource_setup_minutes,
+                    'resource_changeover_minutes':device_changeovers(bindings),'constraints':constraints,
+                    'route_handoff_at':route_handoff_at,
                                    'route_snapshot':route_snapshot(order_policies.get(oid), process['constraints'], standard_duration, path)})
             if conflicts and conflicts[-1].get('orderId') == oid and conflicts[-1].get('code') == 'ROUTE_DURATION_MISSING':
                 del operations[order_operation_start:]
                 break
-            if fact and fact['status'] in RECEIVED and fact['returnedAt']:
-                release_at = max(release_at, fact['returnedAt']) if release_at else fact['returnedAt']
+            if received_at:
+                release_at = max(release_at, received_at) if release_at else received_at
+            route_handoff_at = received_at
         # 排程成功前不改变订单状态；失败时订单必须继续留在原计划池状态。
         order_count+=1
 

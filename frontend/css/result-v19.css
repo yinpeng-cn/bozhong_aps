@@ -76,6 +76,11 @@
 @media(max-width:900px){.device-task-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.device-task-day-head{align-items:flex-start;flex-direction:column;gap:6px}.device-task-day-metrics{justify-content:flex-start}}
 
 /* MES 报工明细：固定弹窗和列表可视范围，明细较多时只在表格内上下滚动。 */
+.actual-actions{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.task-quantity-field{display:grid;gap:6px;margin:12px 0;color:#344054;font-size:13px}
+.task-quantity-field label,.task-quantity-field div{display:grid;gap:6px}
+.task-quantity-field b{overflow-wrap:anywhere}
+.task-quantity-field input,.task-quantity-field select{min-width:0;width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cfd8e3;border-radius:5px;font:inherit;color:inherit}
 .v19-dialog.mes-reports-dialog{
   width:min(820px,calc(100vw - 32px));
   max-height:calc(100vh - 32px);
@@ -830,19 +835,47 @@
 
 .result-list-shell{position:sticky;left:0;min-width:0;width:100%;background:#fff}
 .result-list-toolbar{
-  min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 12px;
+  min-height:40px;display:flex;align-items:center;padding:8px 12px;
   border-bottom:1px solid #e8edf4;background:#fff;
 }
-.result-list-order-filter{height:28px;width:200px;min-width:160px;max-width:220px;padding:0 9px;border:1px solid #d5dfeb;border-radius:5px;background:#fff;color:#41536b;font:inherit;font-size:12px;cursor:text}
-.result-list-order-filter:focus{outline:2px solid #c3dcf8;outline-offset:1px}
-.result-list-toolbar .result-list-device-search{margin-left:auto}
+.result-column-filter{
+  position:relative;display:inline-grid;place-items:center;inline-size:18px;block-size:18px;
+  margin-inline-start:4px;padding:0;vertical-align:middle;border:0;border-radius:3px;
+  background:transparent;color:#62748b;cursor:pointer;
+}
+.result-column-filter::after{
+  content:"";inline-size:5px;block-size:5px;border:solid currentColor;border-width:0 1px 1px 0;
+  transform:translateY(-2px) rotate(45deg);pointer-events:none;
+}
+.result-column-filter:hover,.result-column-filter.is-active,.result-column-filter:has(+ :popover-open){color:#1e66c1;background:#e7f0fe}
+.result-column-filter:focus-visible{outline:2px solid #5794dc;outline-offset:1px}
+.result-column-filter-menu{
+  position:fixed;inset:auto;box-sizing:border-box;width:min(268px,calc(100vw - 16px));margin:0;padding:6px;
+  border:1px solid #d5dfeb;border-radius:7px;background:#fff;color:#243d5e;
+  box-shadow:0 6px 18px #233b5d26;font-size:12px;font-weight:400;
+}
+.result-column-filter-menu:popover-open{display:flex;flex-direction:column;gap:4px}
+.result-column-filter-menu input{
+  flex:none;width:100%;height:28px;padding:0 8px;border:1px solid #cdd9e9;
+  border-radius:4px;color:inherit;font:inherit;
+}
+.result-column-filter-menu input:focus{outline:1px solid #5794dc;border-color:#5794dc}
+.result-column-filter-choices{min-height:0;max-height:190px;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain}
+.result-column-filter-choices button:not([hidden]){display:block}
+.result-column-filter-choices button{
+  position:relative;width:100%;padding:5px 8px 5px 25px;border:0;border-radius:4px;background:transparent;
+  color:inherit;font:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;
+}
+.result-column-filter-choices button:hover,.result-column-filter-choices button:focus-visible,.result-column-filter-choices button[aria-pressed="true"]{
+  background:#edf5ff;color:#1e66c1;
+}
+.result-column-filter-choices button[aria-pressed="true"]::before{content:"✓";position:absolute;left:8px}
+.result-column-filter-empty{margin:6px 8px;color:#728197;font-weight:400}
 .result-list-summary{display:flex;align-items:center;gap:7px;color:#728197;font-size:11px;white-space:nowrap}
 .result-list-summary>b{color:#234b79;font-size:13px}
 .result-list-summary>i{width:1px;height:13px;background:#e2e7ee}
 .result-list-summary .risk-num{color:#f58003}
 .result-list-summary .started-num{color:#3a7e62}
-.result-list-device-search{width:250px;flex:0 0 250px;z-index:30}
-.result-list-device-search .result-device-suggest{right:0;left:auto;width:290px}
 .result-list-table-wrap{overflow:auto;max-height:650px;background:#fff}
 .result-list-shell,.result-list-table-wrap{min-width:0;max-width:100%}
 .result-list-table-wrap{

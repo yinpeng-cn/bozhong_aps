@@ -1,4 +1,4 @@
-"""Read the MES report snapshot and reconcile it with dispatched APS tasks."""
+"""Read MES report quantities and reconcile them with APS production tasks."""
 from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -230,11 +230,37 @@ def _item(row):
 
 
 def list_reports(db, page, page_size):
-    total = db.execute(text('select count(*) from t_int_mes_report_inbox')).scalar_one()
-    rows = db.execute(text('''select * from t_int_mes_report_inbox
-        order by (c_event_id is null and b_present) desc, j_report->>'voucherDate' desc nulls last, c_source_key
-        limit :limit offset :offset'''), {'limit': page_size, 'offset': (page - 1) * page_size}).mappings()
-    return {'items': [_item(row) for row in rows], 'total': total, 'page': page, 'pageSize': page_size}
+    total = db.execute(text('''select (select count(*) from t_int_mes_report_inbox)
+        + (select count(*) from t_mes_actual_execution where j_event_data->>'source'='aps-quantity-report'
+           and c_event_type='report')''')).scalar_one()
+    rows = db.execute(text('''with reports as (
+        select c_source_key,j_report,b_conflict,b_present,c_event_id,c_task_id,
+            j_report->>'voucherDate' as report_day,'mes' as origin from t_int_mes_report_inbox
+        union all
+        select e.c_event_id,jsonb_build_object('reportCode',e.c_event_id,'qty',e.n_report_quantity,
+            'voucherDate',(e.d_event_time at time zone 'Asia/Shanghai')::date),false,true,
+            e.c_event_id,e.c_task_id,((e.d_event_time at time zone 'Asia/Shanghai')::date)::text,'manual'
+        from t_mes_actual_execution e where e.j_event_data->>'source'='aps-quantity-report' and e.c_event_type='report'
+    ), page_rows as (
+        select * from reports order by (c_event_id is null and b_present) desc,report_day desc nulls last,c_source_key
+        limit :limit offset :offset
+    )
+    select b.*,v.c_schedule_version_no,o.c_order_no,o.c_product_id,p.c_process_code,p.c_process_name
+    from page_rows b left join t_aps_task_schedule_task t on t.c_task_id=b.c_task_id
+    left join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
+    left join t_ord_base_production_order o on o.c_order_id=t.c_order_id
+    left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
+    left join t_mst_route_process p on p.c_process_id=op.c_process_id
+    order by (b.c_event_id is null and b.b_present) desc,b.report_day desc nulls last,b.c_source_key
+    '''), {'limit': page_size, 'offset': (page - 1) * page_size}).mappings()
+    items = []
+    for row in rows:
+        item = {**_item(row), 'versionNo': row['c_schedule_version_no'], 'origin': row['origin']}
+        if row['origin'] == 'manual':
+            item['report'].update(manufactureOrderCode=row['c_order_no'], itemCode=row['c_product_id'],
+                                  processCode=row['c_process_code'], processName=row['c_process_name'])
+        items.append(item)
+    return {'items': items, 'total': total, 'page': page, 'pageSize': page_size}
 
 
 def _get_report(db, source_key, *, lock=False):
@@ -253,25 +279,28 @@ def matching_tasks(db, row, task_id=None):
     rows = db.execute(text('''
         select t.c_task_id as "taskId",v.c_schedule_version_no as "versionNo",
             t.d_plan_start_time as "planStart",t.d_plan_end_time as "planEnd",
-            r.c_resource_code as "resourceCode"
+            r.c_resource_code as "resourceCode", o.c_order_line_no as "orderLine",
+            o.c_sales_order_no as "salesOrder", o.c_order_no as "orderNo", p.c_process_name as "processName"
         from t_aps_task_schedule_task t
         join t_aps_version_schedule_version v using (c_schedule_version_id)
-        join t_int_mes_dispatch_task d using (c_schedule_version_id,c_task_id)
+        left join t_int_mes_dispatch_task d using (c_schedule_version_id,c_task_id)
         join t_ord_base_production_order o using (c_order_id)
         join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
         join t_mst_route_process p on p.c_process_id=op.c_process_id
         left join t_res_base_resource r on r.c_resource_id=t.c_resource_id
-        where v.c_schedule_status in ('formal','archived')
+        where (v.c_schedule_status='formal' or (v.c_schedule_status='archived' and d.c_status<>'failed'))
           and t.c_task_status not in ('cancelled','completed')
-          and d.c_status<>'failed'
           and o.c_order_no=:order_no and o.c_product_id=:item_code and p.c_process_code=:process
-          and (cast(:sales as text) is null or o.c_sales_order_no is null or o.c_sales_order_no=:sales)
-          and (cast(:task as text) is null or t.c_task_id=:task)
         order by (v.c_schedule_status='formal') desc, t.d_plan_start_time desc, t.c_task_id
-        limit 100
     '''), {'order_no': report['manufactureOrderCode'], 'item_code': report['itemCode'],
-           'process': report['processCode'], 'sales': report.get('saleOrderCode'), 'task': task_id}).mappings()
-    return [dict(task) for task in rows]
+           'process': report['processCode']}).mappings()
+    candidates = [dict(task) for task in rows]
+    # Kingdee may identify the sales demand while MES identifies the sales order.
+    # When both carry the same reference it can disambiguate repeated MO lines.
+    sales = report.get('saleOrderCode')
+    if sales:
+        candidates = [task for task in candidates if task['salesOrder'] == sales] or candidates
+    return [task for task in candidates if task_id is None or task['taskId'] == task_id]
 
 
 def report_candidates(db, source_key):
@@ -282,15 +311,18 @@ def report_candidates(db, source_key):
 def confirm_report(db, source_key, task_id, event_time, user):
     row = _get_report(db, source_key, lock=True)
     if row['c_event_id']:
-        if row['c_task_id'] != task_id or row['d_event_time'] != event_time:
+        if row['c_task_id'] != task_id or (event_time is not None and row['d_event_time'] != event_time):
             raise _error(409, 'MES_REPORT_ALREADY_IMPORTED', '该明细已入账，不能改绑或重复入账')
         return {'eventId': row['c_event_id'], 'taskId': task_id, 'duplicate': True}
     if _item(row)['status'] != 'pending':
         raise _error(409, 'MES_REPORT_NOT_CONFIRMABLE', '该明细有冲突或已不在 MES 查询结果中')
+    booked_now = event_time is None
+    if booked_now:
+        event_time = datetime.now(timezone.utc)
     if event_time.tzinfo is None or event_time.utcoffset() is None or event_time > datetime.now(timezone.utc):
         raise _error(422, 'MES_REPORT_TIME_INVALID', '请填写带时区且不晚于当前的实际报工时间')
     if not matching_tasks(db, row, task_id):
-        raise _error(409, 'MES_REPORT_TASK_MISMATCH', '请选择工单、物料和工序一致的已下发任务')
+        raise _error(409, 'MES_REPORT_TASK_MISMATCH', '找不到与该报工明细对应的正式排产任务，请刷新后核对')
     report = row['j_report']
     if report['qty'] is None:
         raise _error(422, 'MES_REPORT_QUANTITY_MISSING', 'MES 未提供报工数量，不能入账')
@@ -299,8 +331,9 @@ def confirm_report(db, source_key, task_id, event_time, user):
                'taskId': task_id, 'eventTime': event_time.astimezone(timezone.utc).isoformat(),
                'reportQuantity': report['qty'], 'goodQuantity': report['qualifiedQty'],
                'scrapQuantity': report['unqualifiedQty'], 'source': 'mes-report-openapi',
-               'sourceReportCode': report['reportCode'], 'sourceVoucherDate': report['voucherDate']}
-    result = receive_mes_event(payload, db, user)
+               'sourceReportCode': report['reportCode'], 'sourceVoucherDate': report['voucherDate'],
+               'timeBasis': 'booking' if booked_now else 'reported'}
+    result = receive_mes_event(payload, db, user, plan_report=True)
     db.execute(text('''update t_int_mes_report_inbox set
         c_event_id=:event,c_task_id=:task,d_event_time=:time,c_confirmed_by=:operator
         where c_source_key=:key'''), {'key': source_key, 'event': result['eventId'], 'task': task_id,

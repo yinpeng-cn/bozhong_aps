@@ -1,0 +1,12 @@
+[Unit]
+Description=Bozhong APS automation (%i)
+After=bozhong-backend.service network-online.target
+Wants=bozhong-backend.service network-online.target
+
+[Service]
+Type=oneshot
+User=bozhong
+WorkingDirectory=/opt/bozhong-aps/current/backend
+EnvironmentFile=/etc/bozhong-aps/backend.env
+ExecStart=/opt/bozhong-aps/venv/bin/python -m app.automation %i
+TimeoutStartSec=900

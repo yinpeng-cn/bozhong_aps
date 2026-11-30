@@ -6,12 +6,13 @@ tooling selection, calendars, fixed occupancy, sequence-dependent transitions,
 solver status and hard-constraint validation.
 """
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from itertools import groupby, product
 from math import ceil, floor
 from time import monotonic
 
 from .constraint_model import (
-    ConstraintService,
+    ConstraintService, TRANSITION_FIELDS, tooling_keys,
     merge_intervals,
     as_constraints,
     eligible_tool_instances,
@@ -25,9 +26,12 @@ from .constraint_validator import validate_plan
 from .tooling_outages import saved_tooling_blocks
 from .occupancy import fixed_task_facts, timestamp
 from .outsource_capacity import SupplierCapacity, assess_outsource
+from .outsource_inputs import device_bindings, device_changeovers
 from .planning_models import PlanningSnapshot, ScenarioPolicy
+from .schedule_seed import primary_placements, verify_placements
 from .solver_result import SolverResult
 from app.services.customer_grade import CUSTOMER_GRADE_WEIGHTS, normalize_customer_grade
+from app.services.process_wait import inherited_process_wait_minutes, process_wait_minutes
 
 try:
     from ortools.sat.python import cp_model
@@ -72,15 +76,109 @@ def bind_working_point(model, wall, work, windows, selected, name, *, finish=Fal
     minute-by-minute tables. Start endpoints exclude closing time; finish
     endpoints include it so a task can use the last minute of a shift.
     """
+    if len(windows) == 1:
+        begin, end = windows[0]
+        model.add_linear_constraint(wall, begin + int(finish), end - int(not finish)).only_enforce_if(selected)
+        model.add(work == wall - begin).only_enforce_if(selected)
+        return
+    # A shift repeated every day (or every week) has the same linear map on
+    # each occurrence. One integer selects the occurrence without introducing
+    # three reified constraints per date for every endpoint of every task.
+    groups = []
+    index = 0
+    while index < len(windows):
+        begin, end = windows[index]
+        width = end - begin
+        stop = index + 1
+        stride = windows[stop][0] - begin if stop < len(windows) else 0
+        while stop < len(windows):
+            left, right = windows[stop]
+            if right - left != width or left != begin + (stop - index) * stride:
+                break
+            stop += 1
+        groups.append((begin, width, stride, stop - index))
+        index = stop
+
     flags, elapsed = [], 0
-    for index, (begin, end) in enumerate(windows):
-        flag = model.new_bool_var(f'{name}_{index}')
+    for group, (begin, width, stride, count) in enumerate(groups):
+        flag = selected if len(groups) == 1 else model.new_bool_var(f'{name}_{group}')
         flags.append(flag)
-        model.add(wall >= begin + int(finish)).only_enforce_if(flag)
-        model.add(wall <= end - int(not finish)).only_enforce_if(flag)
-        model.add(work == wall - begin + elapsed).only_enforce_if(flag)
-        elapsed += end - begin
-    model.add(sum(flags) == selected)
+        occurrence = model.new_int_var(0, count - 1, f'{name}_{group}_shift') if count > 1 else 0
+        shift_start = begin + stride * occurrence
+        model.add(wall >= shift_start + int(finish)).only_enforce_if(flag)
+        model.add(wall <= shift_start + width - int(not finish)).only_enforce_if(flag)
+        model.add(work == elapsed + wall - begin - (stride - width) * occurrence).only_enforce_if(flag)
+        elapsed += count * width
+    if len(groups) != 1:
+        model.add(sum(flags) == selected)
+
+
+class MachineTransitions:
+    """Share identical transition inputs and certify when a target ignores its predecessor."""
+    def __init__(self, service, code, assigned, operations, entries, tools, entry_tools, has_openings):
+        self.service = service
+        self.code = code
+        self.has_openings = has_openings
+        self.profiles = [{}]
+        keys = {}
+        def options(row, choices):
+            result = []
+            for tool_ids, flags in choices:
+                candidate = {**row, 'selectedToolInstances': list(tool_ids)}
+                cfg = as_constraints(candidate.get('constraints') or candidate.get('_constraints'))
+                product_id = candidate.get('product_id', candidate.get('c_product_id'))
+                process = candidate.get('process_code') or candidate.get('c_process_code') or candidate.get('process_name') or candidate.get('c_process_name')
+                setup = candidate.get('resource_setup_minutes') or candidate.get('resourceSetupMinutes') or {}
+                changeover = candidate.get('resource_changeover_minutes') or {}
+                key = (product_id, process, frozenset(tooling_keys(candidate)), bool(candidate.get('reprepare_tooling')),
+                       'processPrepMinutes' in cfg, cfg.get('processPrepMinutes'), setup.get(str(code)), changeover.get(str(code)),
+                       tuple(cfg.get(k) for k in TRANSITION_FIELDS))
+                if key not in keys:
+                    keys[key] = len(self.profiles)
+                    self.profiles.append(candidate)
+                result.append((keys[key], flags))
+            return result
+        self.exit = {i:options(operations[i],tools[i]) for i in assigned}
+        self.entry = {i:options(entries[i],entry_tools[i]) if i in entry_tools else self.exit[i] for i in assigned}
+        self.previous = {p for items in self.exit.values() for p,_ in items}
+        def gap(before, after):
+            left, right = self.profiles[before], self.profiles[after]
+            regular = service.transition(left, right, code)[0]
+            opening = service.transition(left, right, code, opening=True)[0] if has_openings and regular else regular
+            return regular, opening
+        self.gap = lru_cache(maxsize=32768)(gap)
+        self.independent = lru_cache(maxsize=None)(self._independent)
+        self.previous_defaults = {}
+        for k in TRANSITION_FIELDS:
+            self.previous_defaults[k] = max(0, *(float(as_constraints(self.profiles[p].get('constraints') or
+                self.profiles[p].get('_constraints')).get(k) or 0) for p in self.previous))
+
+    def _independent(self, target):
+        initial = self.gap(0, target)
+        lookup = self.service.transition_lookup
+        row = self.profiles[target]
+        if lookup is not None and not lookup.has_matrix(self.code):
+            cfg = as_constraints(row.get('constraints') or row.get('_constraints'))
+            prep = max(0, ceil(float(cfg.get('processPrepMinutes', cfg.get('setupMinutes')) or 0)))
+            fallback = {k: max(0, float(cfg[k])) if cfg.get(k) else self.previous_defaults[k]
+                        for k in TRANSITION_FIELDS if k != 'setupMinutes'}
+            upper = sum(fallback.values())
+            opening_upper = sum(fallback[k] for k in ('trialMinutes','cleaningMinutes','lineClearMinutes'))
+            process = row.get('process_code') or row.get('c_process_code') or row.get('process_name') or row.get('c_process_name')
+            debug = lookup.debug_row(row.get('product_id',row.get('c_product_id')), process, self.code)
+            debug_minutes = float(debug.get('n_debug_minutes') or 0) if debug else 0
+            change = initial[0] - prep
+            at_open = initial[1] if self.has_openings else change
+            reinstall = row.get('reprepare_tooling') and tooling_keys(row)
+            if (int(debug_minutes) <= at_open == 0 and int(opening_upper) == 0
+                    and ((change == 0 and int(upper) == 0) or (reinstall and int(upper) < change))):
+                return initial
+        # An exact comparison also catches equal applicable matrix rows, tools with
+        # zero changeover and small heterogeneous pools. For large uncertified pools
+        # leave the original adjacent-machine circuit intact.
+        if len(self.previous) <= 64 and all(self.gap(p,target) == initial for p in self.previous):
+            return initial
+        return None
 
 
 class UnifiedCPSATSolver:
@@ -144,6 +242,15 @@ class UnifiedCPSATSolver:
             )
 
         operations = {index: self._operation(task) for index, task in enumerate(snapshot.tasks)}
+        formal_rows = [row for row in snapshot.formal_occupancy if row.get('c_task_status') != 'cancelled']
+        process_codes = {op.get('process_code') for op in operations.values()}
+        process_codes.update(row.get('c_process_code') for row in formal_rows)
+        bindings = device_bindings(self.db, process_codes - {None})
+        waits_by_process = {
+            code: {str(row['c_resource_id']): process_wait_minutes(row) for row in rows}
+            for code, rows in bindings.items()
+        }
+        default_wait = process_wait_minutes()
         outsource_rules = {}
         external_lots = {}
         conflicts, warnings = [], []
@@ -172,7 +279,29 @@ class UnifiedCPSATSolver:
         if conflicts:
             return SolverResult(status='infeasible', solver_status='infeasible', conflicts=conflicts, warnings=warnings,
                                 input_snapshot_id=snapshot.snapshot_id, rule_version_id=snapshot.rule_version_id)
-        self.horizon = self.base_horizon
+        # Allow elapsed handoff time in addition to the caller's working-capacity window.
+        first_stage = {}
+        for row in formal_rows:
+            order, stage = row.get('c_order_id'), row.get('n_sequence_no')
+            if order and stage is not None:
+                first_stage[order] = min(first_stage.get(order, stage), stage)
+        for index, task in enumerate(snapshot.tasks):
+            stage = operations[index]['sequence']
+            first_stage[task.order_id] = min(first_stage.get(task.order_id, stage), stage)
+        wait_by_order_stage = {}
+        for index, task in enumerate(snapshot.tasks):
+            operation = operations[index]
+            if outsource_rules[index].get('mode') == '必须委外':
+                continue
+            stage = operation['sequence']
+            if stage == first_stage[task.order_id] and not (task.predecessor_task_ids or operation.get('route_handoff_at')):
+                continue
+            stages = wait_by_order_stage.setdefault(task.order_id, {})
+            alternatives = waits_by_process.get(operation.get('process_code'), {}).values()
+            wait = max(default_wait, max((value for value in alternatives if value <= max_horizon), default=0))
+            stages[stage] = max(stages.get(stage, 0), wait)
+        max_route_wait = max((sum(stages.values()) for stages in wait_by_order_stage.values()), default=0)
+        self.horizon = min(max_horizon, self.base_horizon + max_route_wait)
         if external_lots:
             # Keep the original window for internal work and leave room for
             # external transit, sequential route steps and shared daily quotas.
@@ -184,7 +313,9 @@ class UnifiedCPSATSolver:
         resources = [row for row in resources if row.get('c_resource_id')]
         resource_ids = [str(row['c_resource_id']) for row in resources]
         resource_info = {str(row['c_resource_id']): row for row in resources}
-        def transition_minutes(previous, current, resource_code=None):
+        def transition_minutes(previous, current, resource_code=None, *, opening=False):
+            if opening:
+                return self.service.transition(previous, current, resource_code, opening=True)[0]
             return self.service.transition(previous, current, resource_code)[0]
         model = cp_model.CpModel()
         vendor_capacity = SupplierCapacity(model, self.started, self.horizon)
@@ -193,12 +324,23 @@ class UnifiedCPSATSolver:
         busy_starts, spans, work_points, setup_sizes = {}, {}, {}, {}
         windows_by_resource = {resource_id: working_windows(self.service.calendar_blocks(resource_info[resource_id]), self.horizon)
                                for resource_id in resource_ids}
+        openings_by_resource = {rid: self.service.shift_openings(resource_info[rid]) for rid in resource_ids}
+        calendars = {}
+        resource_calendars = {}
+        for rid, windows in windows_by_resource.items():
+            resource_calendars[rid] = calendars.setdefault(tuple(windows), len(calendars))
         fixed_indices = set()
         selected_arcs = {}
         intervals_by_resource = {resource_id: [] for resource_id in resource_ids}
         tool_intervals = {}
         tool_options = {}
+        instance_choices = {}
         tool_device_options = {}
+        seed_edges = []
+        seed_releases = [0] * len(snapshot.tasks)
+        fixed_handoffs = {}
+        wait_by_choice = {}
+        seed_deadlines = [self.horizon] * len(snapshot.tasks)
         tooling = load_tool_instances(self.db, started=self.started)
         tool_bindings = load_tool_process_bindings(self.db)
         tool_requirements = [tooling_requirements(self._operation(task), tool_bindings) for task in snapshot.tasks]
@@ -211,7 +353,6 @@ class UnifiedCPSATSolver:
         fixed_tool_blocks={}
         for instance_id in sorted({instance for values in tooling.values() for instance in values}):
             fixed_tool_blocks[str(instance_id)]=tooling_unavailable_intervals(self.db,instance_id,self.started,self.horizon)
-        formal_rows=[row for row in snapshot.formal_occupancy if row.get('c_task_status')!='cancelled']
         inherited = [row['c_task_id'] for row in formal_rows if row.get('c_task_id')
                      and row.get('c_task_status') in ('planned','ready','paused')]
         if inherited:
@@ -224,13 +365,16 @@ class UnifiedCPSATSolver:
         for row in formal_rows:
             vendor_capacity.add_formal(row)
         formal_facts=[fixed_task_facts(row) for row in formal_rows]
-        for facts in formal_facts:
+        for row, facts in zip(formal_rows, formal_facts):
             details = facts['details']
             returned = details.get('returnedAt') if details.get('processingMode') == 'outsource' else None
             try:
-                facts['release'] = timestamp(returned) if returned else facts['end']
+                facts['release'] = timestamp(returned or row.get('_actual_completion_at')) or facts['end']
             except (TypeError, ValueError):
                 facts['release'] = facts['end']
+            facts['process_wait'] = inherited_process_wait_minutes(details, next(
+                (binding for binding in bindings.get(row.get('c_process_code'), ())
+                 if str(binding['c_resource_id']) == facts['resource_id']), None))
         for row_index,row in enumerate(formal_rows):
             fixed=self._fixed_interval(model,self.started,self.horizon,dict(row),f'formal_{row_index}')
             facts=formal_facts[row_index]
@@ -262,6 +406,7 @@ class UnifiedCPSATSolver:
             for number,(bs,be) in enumerate(merge_intervals(blocks)):
                 tool_intervals.setdefault(tool,[]).append(model.new_fixed_size_interval_var(bs,be-bs,f'fixed_tool_{tool}_{number}'))
 
+        missing_work_calendars = []
         for index, task in enumerate(snapshot.tasks):
             operation = operations[index]
             duration = max(1, int(task.duration_minutes))
@@ -328,38 +473,63 @@ class UnifiedCPSATSolver:
                     candidates = [r for r in candidates if not any(
                         as_constraints(r.get('j_capability_data')).get(k) for k in ('outsource', 'isOutsource', 'outsourceCapable'))]
             candidates = [str(row['c_resource_id']) for row in candidates]
+            if not fixed and candidates:
+                working_candidates = [rid for rid in candidates if windows_by_resource[rid]]
+                if not working_candidates and external is None:
+                    missing_work_calendars.append({
+                        'code': 'WORKSHOP_CALENDAR_UNAVAILABLE', 'taskId': task.task_id,
+                        'orderId': task.order_id, 'processCode': operation.get('process_code'),
+                        'workshopCodes': sorted({str(resource_info[rid].get('c_workshop_code') or '') for rid in candidates}),
+                        'message': '候选设备所属车间在排程窗口内没有可用工作日历',
+                    })
+                    continue
+                candidates = working_candidates
             choices[index] = []
-            for resource_id in candidates:
-                selected = model.new_bool_var(f'unified_assign_{index}_{resource_id}')
-                interval = model.new_optional_interval_var(
-                    busy_starts[index], spans[index], ends[index], selected,
-                    f'unified_interval_{index}_{resource_id}',
-                )
-                intervals_by_resource.setdefault(resource_id, []).append(interval)
-                choices[index].append((resource_id, selected))
-                windows = windows_by_resource[resource_id]
-                work_setup = model.new_int_var(0, self.horizon, f'work_setup_{index}_{resource_id}')
-                work_start = model.new_int_var(0, self.horizon, f'work_start_{index}_{resource_id}')
-                work_end = model.new_int_var(0, self.horizon, f'work_end_{index}_{resource_id}')
-                setup_size = model.new_int_var(0, self.horizon, f'setup_size_{index}_{resource_id}')
-                work_points[index, resource_id] = (work_setup, work_start, work_end)
-                setup_sizes[index, resource_id] = setup_size
+            clock_groups = {}
+            for rid in candidates:
+                selected = model.new_bool_var(f'unified_assign_{index}_{rid}')
+                interval = model.new_optional_interval_var(busy_starts[index], spans[index], ends[index],
+                                                           selected, f'unified_interval_{index}_{rid}')
+                intervals_by_resource[rid].append(interval)
+                choices[index].append((rid, selected))
+                clock_groups.setdefault(resource_calendars[rid], []).append((rid,selected))
+            for calendar, group in clock_groups.items():
+                if len(group) == 1:
+                    active = group[0][1]
+                else:
+                    active = model.new_bool_var(f'uses_calendar_{index}_{calendar}')
+                    model.add(active == sum(selected for _, selected in group))
+                windows = windows_by_resource[group[0][0]]
+                work_setup, work_start, work_end = (model.new_int_var(0, self.horizon, f'{kind}_{index}_{calendar}')
+                                                   for kind in ('work_setup','work_start','work_end'))
+                setup_size = model.new_int_var(0, self.horizon, f'setup_size_{index}_{calendar}')
                 if fixed:
                     for var, point in ((work_setup, fixed_bs), (work_start, fixed_bs), (work_end, fixed_be)):
-                        model.add(var == working_minute(windows, point)).only_enforce_if(selected)
-                    model.add(setup_size == 0).only_enforce_if(selected)
+                        model.add(var == working_minute(windows, point)).only_enforce_if(active)
+                    model.add(setup_size == 0).only_enforce_if(active)
                 else:
-                    bind_working_point(model, busy_starts[index], work_setup, windows, selected, f'setup_point_{index}_{resource_id}')
-                    bind_working_point(model, starts[index], work_start, windows, selected, f'start_point_{index}_{resource_id}')
-                    bind_working_point(model, ends[index], work_end, windows, selected, f'end_point_{index}_{resource_id}', finish=True)
-                    selected_duration = resource_duration_map.get(str(resource_id), resource_duration_map.get(str(resource_info[resource_id].get('c_resource_code'))))
-                    try:
-                        selected_duration = max(1, int(selected_duration)) if selected_duration is not None else duration
-                    except (TypeError, ValueError):
-                        selected_duration = duration
-                    model.add(work_end == work_start + selected_duration).only_enforce_if(selected)
-                    model.add(work_start == work_setup + setup_size).only_enforce_if(selected)
-                    model.add(starts[index] >= busy_starts[index]).only_enforce_if(selected)
+                    bind_working_point(model, busy_starts[index], work_setup, windows, active, f'setup_point_{index}_{calendar}')
+                    bind_working_point(model, starts[index], work_start, windows, active, f'start_point_{index}_{calendar}')
+                    bind_working_point(model, ends[index], work_end, windows, active, f'end_point_{index}_{calendar}', finish=True)
+                    model.add(work_start == work_setup + setup_size).only_enforce_if(active)
+                    model.add(starts[index] >= busy_starts[index]).only_enforce_if(active)
+                durations = {}
+                for rid, selected in group:
+                    work_points[index, rid] = (work_setup, work_start, work_end)
+                    setup_sizes[index, rid] = setup_size
+                    if not fixed:
+                        value = resource_duration_map.get(rid, resource_duration_map.get(str(resource_info[rid].get('c_resource_code'))))
+                        try:
+                            minutes = max(1, int(value)) if value is not None else duration
+                        except (TypeError, ValueError):
+                            minutes = duration
+                        durations.setdefault(minutes, []).append(selected)
+                for minutes, selections in durations.items():
+                    if len(selections) == len(group):
+                        model.add(work_end == work_start + minutes).only_enforce_if(active)
+                    else:
+                        for selected in selections:
+                            model.add(work_end == work_start + minutes).only_enforce_if(selected)
             internal_selection = sum(flag for _, flag in choices[index])
             if not choices[index] and external is None:
                 conflicts.append({'code': 'RESOURCE_CAPABILITY_MISMATCH', 'taskId': task.task_id, 'processCode': operation.get('process_code'), 'message': '没有具备该工序能力的可用设备'})
@@ -388,6 +558,7 @@ class UnifiedCPSATSolver:
                             tool_device_options[index].setdefault(str(instance), set()).add(rid)
             selection_groups = []
             instance_flags = {}
+            instance_choices[index] = instance_flags
             for group in [{tool} for tool in sorted(required)] + groups:
                 flags = []
                 for instance in sorted({i for tool in group for i in operation_tool_instances.get(tool, ())}):
@@ -417,7 +588,8 @@ class UnifiedCPSATSolver:
                 earliest = task.earliest_start
                 if earliest.tzinfo is None:
                     earliest = earliest.replace(tzinfo=timezone.utc)
-                model.add(starts[index] >= max(0, ceil((earliest - self.started).total_seconds() / 60)))
+                seed_releases[index] = max(0, ceil((earliest - self.started).total_seconds() / 60))
+                model.add(starts[index] >= seed_releases[index])
             if task.latest_finish:
                 latest = task.latest_finish
                 if latest.tzinfo is None:
@@ -432,12 +604,28 @@ class UnifiedCPSATSolver:
                 else:
                     model.add(sum(flag for resource, flag in choices[index] if resource == fixed_resource) == 1)
 
+        # A movable in-house task needs at least one working minute. Building
+        # machine sequencing circuits cannot recover a calendar with no open interval.
+        if missing_work_calendars:
+            return SolverResult(status='infeasible', solver_status='infeasible',
+                                conflicts=missing_work_calendars + conflicts + warnings, warnings=warnings,
+                                input_snapshot_id=snapshot.snapshot_id, rule_version_id=snapshot.rule_version_id)
         vendor_capacity.bind()
         self.service.bind_no_overlap(model, intervals_by_resource)
         self.service.bind_no_overlap(model, tool_intervals)
 
-        # Keep process edges across the movable/inherited boundary, including
-        # predecessors on another device and successors already frozen in place.
+        # Each route edge constrains production start. Machine preparation may
+        # overlap the elapsed handoff, while external successors use plain precedence.
+        for index, options in choices.items():
+            process_waits = waits_by_process.get(operations[index].get('process_code'), {})
+            wait_by_choice[index] = {rid: process_waits.get(rid, default_wait) for rid, _ in options}
+        # Waits larger than the entire representable date range are infeasible
+        # on every edge; bound the coefficient before passing it to CP-SAT.
+        max_wait = (datetime.max.date() - datetime.min.date()).days * 1440 + 1440
+        wait_expr = {
+            index: sum(min(max_wait, wait_by_choice[index][rid]) * flag for rid, flag in options)
+            for index, options in choices.items()
+        }
         by_order={}
         for index,task in enumerate(snapshot.tasks):
             sequence=self._operation(task).get('sequence',0)
@@ -451,9 +639,15 @@ class UnifiedCPSATSolver:
             for previous, following in zip(groups, groups[1:]):
                 for left, right in product(previous, following):
                     _,li,lf=left;_,ri,rf=right
-                    if li is not None and ri is not None:model.add(starts[ri]>=ends[li])
-                    elif li is not None:model.add(ends[li]<=floor((rf['start']-self.started).total_seconds()/60))
-                    elif ri is not None:model.add(starts[ri]>=ceil((lf['release']-self.started).total_seconds()/60))
+                    if li is not None and ri is not None:
+                        seed_edges.append((li,ri))
+                    elif li is not None:
+                        wait = 0 if li in fixed_indices else rf['process_wait']
+                        deadline = floor((rf['start']-self.started).total_seconds()/60) - min(max_wait, wait)
+                        model.add(ends[li] <= deadline)
+                    elif ri is not None:
+                        released = ceil((lf['release']-self.started).total_seconds()/60)
+                        fixed_handoffs[ri] = max(fixed_handoffs.get(ri, released), released)
 
         explicit_edges,missing_predecessors=predecessor_edges(snapshot.tasks)
         formal_by_id={f['task_id']:f for f in formal_facts}
@@ -461,11 +655,23 @@ class UnifiedCPSATSolver:
         for missing in missing_predecessors:
             external=formal_by_id.get(missing['predecessorTaskId'])
             if external and external['release']:
-                model.add(starts[task_indices[missing['taskId']]]>=ceil((external['release']-self.started).total_seconds()/60))
+                ri = task_indices[missing['taskId']]
+                released = ceil((external['release']-self.started).total_seconds()/60)
+                fixed_handoffs[ri] = max(fixed_handoffs.get(ri, released), released)
             else:
                 conflicts.append({'code':'PREDECESSOR_TASK_NOT_FOUND',**missing,'message':'任务显式前置任务不存在，禁止忽略依赖关系'})
                 model.add(False)
-        for left,right in explicit_edges:model.add(starts[right]>=ends[left])
+        for index, operation in operations.items():
+            handoff = timestamp(operation.get('route_handoff_at'))
+            if handoff:
+                released = ceil((handoff - self.started).total_seconds() / 60)
+                fixed_handoffs[index] = max(fixed_handoffs.get(index, released), released)
+        for left, right in set(seed_edges + explicit_edges):
+            wait = 0 if left in fixed_indices and right in fixed_indices else wait_expr[right]
+            model.add(starts[right] >= ends[left] + wait)
+        for index, released in fixed_handoffs.items():
+            wait = 0 if index in fixed_indices else wait_expr[index]
+            model.add(starts[index] >= released + wait)
 
         # Immutable tasks are circuit boundaries too: a new task must use the
         # actual previous product/tooling when calculating its preparation.
@@ -476,6 +682,8 @@ class UnifiedCPSATSolver:
         entry_tools = {}
         initial_fixed_indices = set()
         fixed_offsets = {}
+        fixed_preparation = {}
+        fixed_openings = set()
         formal_by_resource = {}
         for row,facts in zip(formal_rows,formal_facts):
             if facts['resource_id'] in resource_info and facts['setup_start'] and facts['end']:
@@ -498,8 +706,10 @@ class UnifiedCPSATSolver:
                 fixed_offsets[index]=((first['setup_start']-self.started).total_seconds()/60,(last['end']-self.started).total_seconds()/60)
                 def operation(row):
                     facts_details = as_constraints(row.get('j_schedule_details'))
+                    process_bindings = bindings.get(row.get('c_process_code'), ())
                     return {'product_id':row.get('c_product_id'), 'process_code':row.get('c_process_code'),
                             'reprepare_tooling':facts_details.get('toolingReprepared', False),
+                            'resource_changeover_minutes': device_changeovers(process_bindings),
                             'constraints':{**as_constraints(facts_details.get('routeConstraints', row.get('j_process_constraints') or row.get('_constraints'))),
                                            **(facts_details.get('routeTiming') or {})}}
                 operations[index]=operation(last_row)
@@ -524,14 +734,76 @@ class UnifiedCPSATSolver:
                 prep_span=max(1,ceil((first['start']-first['setup_start']).total_seconds()/60))
                 prep_service=ConstraintService(self.db,first['setup_start'],prep_span)
                 prep_windows=working_windows(prep_service.calendar_blocks(resource_info[rid]),prep_span)
-                setup_sizes[index,rid]=model.new_constant(floor(working_minute(prep_windows,
-                    (first['start']-first['setup_start']).total_seconds()/60)))
+                if 0 in prep_service.shift_openings(resource_info[rid]):
+                    fixed_openings.add(index)
+                fixed_preparation[index] = floor(working_minute(prep_windows,
+                    (first['start']-first['setup_start']).total_seconds()/60))
+                setup_sizes[index,rid]=model.new_constant(fixed_preparation[index])
 
+        if any(choices.values()):
+            tool_keys = {key for collection in (tool_options, entry_tools)
+                         for options in collection.values() for tools, _ in options for key in tools}
+            self.service.prepare_transitions(tool_keys)
         # A circuit describes the *adjacent* tasks on each machine. Applying
         # a transition to every pair incorrectly charges non-adjacent changes.
+        chronological_assignments = {}
+        opening_flags = {}
         for resource_id in resource_ids:
             assigned = {i: flag for i, options in choices.items() for rid, flag in options if rid == resource_id}
             if not assigned:
+                continue
+            resource_code = resource_info[resource_id].get('c_resource_code')
+            openings = openings_by_resource[resource_id]
+            opening_work = tuple(working_minute(windows_by_resource[resource_id], opening) for opening in openings)
+            transitions = MachineTransitions(self.service, resource_code, assigned, operations, entry_operations,
+                                             tool_options, entry_tools, bool(openings or fixed_openings.intersection(assigned)))
+
+            def bind_gap(index, gaps, conditions):
+                regular, opening = gaps
+                size = setup_sizes[index, resource_id]
+                if index in fixed_indices:
+                    required = opening if index in fixed_openings else regular
+                    model.add(size >= required).only_enforce_if(conditions)
+                elif not openings or regular == opening:
+                    model.add(size == regular).only_enforce_if(conditions)
+                else:
+                    _, work_start, _ = work_points[index, resource_id]
+                    key = (index, resource_calendars[resource_id], opening_work, opening)
+                    at_opening = opening_flags.get(key)
+                    if at_opening is None:
+                        at_opening = model.new_bool_var(f'at_opening_{index}_{resource_id}')
+                        # If the production point can use opening preparation,
+                        # reserve it at opening rather than charging work on the prior shift.
+                        domain = cp_model.Domain.from_values([point + opening for point in opening_work])
+                        model.add_linear_expression_in_domain(work_start, domain).only_enforce_if(at_opening)
+                        model.add_linear_expression_in_domain(work_start, domain.complement()).only_enforce_if(at_opening.Not())
+                        opening_flags[key] = at_opening
+                    model.add(size == regular + (opening - regular) * at_opening).only_enforce_if(conditions)
+            independent = set()
+            for index, selected in assigned.items():
+                if index in fixed_offsets and fixed_offsets[index][1] <= 0:
+                    # This immutable boundary can only precede new work.
+                    independent.add(index)
+                    continue
+                target_options = [(transitions.independent(profile),flags) for profile,flags in transitions.entry[index]]
+                if any(gap is None for gap,_ in target_options):
+                    continue
+                if index in fixed_indices:
+                    required = max(gap[index in fixed_openings] for gap,_ in target_options)
+                    if index in initial_fixed_indices:
+                        required = max(required, transition_minutes({}, entry_operations[index], resource_code,
+                                                                    opening=index in fixed_openings))
+                    if fixed_preparation.get(index,0) >= required:
+                        independent.add(index)
+                else:
+                    for gap,flags in target_options:
+                        bind_gap(index, gap, [selected,*flags])
+                    independent.add(index)
+            if len(independent) == len(assigned):
+                # NoOverlap already orders the positive-length machine intervals.
+                # No predecessor-specific gap remains. Recover the adjacent selected
+                # predecessor from their chronological order after solving.
+                chronological_assignments[resource_id] = assigned
                 continue
             immutable_order=sorted((i for i in assigned if i in fixed_offsets),key=lambda i:fixed_offsets[i][0])
             immutable_next=dict(zip(immutable_order,immutable_order[1:]))
@@ -545,15 +817,13 @@ class UnifiedCPSATSolver:
                 first = model.new_bool_var(f'first_{index}_{resource_id}')
                 last = model.new_bool_var(f'last_{index}_{resource_id}')
                 arcs.extend([(node, node, flag.Not()), (0, node, first), (node, 0, last)])
-                if index not in fixed_indices:
-                    operation = operations[index]
-                    # Initial preparation uses the maintained target rule.
-                    for tools, flags in tool_options[index]:
-                        initial = transition_minutes({}, {**operation, 'selectedToolInstances': list(tools)}, resource_code)
-                        model.add(setup_sizes[index, resource_id] == initial).only_enforce_if([first, *flags])
-                elif index in initial_fixed_indices:
-                    initial=transition_minutes({},entry_operations[index],resource_code)
-                    model.add(setup_sizes[index,resource_id]>=initial).only_enforce_if(first)
+                if index not in independent and index not in fixed_indices:
+                    for profile, flags in transitions.entry[index]:
+                        initial = transitions.gap(0, profile)
+                        bind_gap(index, initial, [first, *flags])
+                elif index not in independent and index in initial_fixed_indices:
+                    for profile, flags in transitions.entry[index]:
+                        bind_gap(index, transitions.gap(0, profile), [first, *flags])
                 selected_arcs[None, index, resource_id] = first
             for left in assigned:
                 for right in assigned:
@@ -571,21 +841,17 @@ class UnifiedCPSATSolver:
                     arcs.append((left + 1, right + 1, arc))
                     selected_arcs[left, right, resource_id] = arc
                     model.add(busy_starts[right] >= ends[left]).only_enforce_if(arc)
-                    if left in fixed_indices and right in fixed_indices:
+                    if right in independent or (left in fixed_indices and right in fixed_indices):
                         continue
-                    for left_tools, left_flags in tool_options[left]:
-                        for right_tools, right_flags in entry_tools.get(right,tool_options[right]):
-                            previous = {**operations[left], 'selectedToolInstances': list(left_tools)}
-                            current = {**entry_operations[right], 'selectedToolInstances': list(right_tools)}
-                            gap = transition_minutes(previous, current, resource_code)
-                            conditions = [arc, *left_flags, *right_flags]
-                            if right in fixed_indices:
-                                model.add(setup_sizes[right, resource_id] >= gap).only_enforce_if(conditions)
-                                continue
-                            model.add(setup_sizes[right, resource_id] == gap).only_enforce_if(conditions)
-                            model.add(work_points[right, resource_id][0] >= work_points[left, resource_id][2]).only_enforce_if(conditions)
-                            if gap == 0:
-                                model.add(busy_starts[right] == starts[right]).only_enforce_if(conditions)
+                    for right_profile, right_flags in transitions.entry[right]:
+                        constant = transitions.independent(right_profile)
+                        by_left = ([(constant, ())] if constant is not None else
+                                   [(transitions.gap(left_profile,right_profile), left_flags)
+                                    for left_profile,left_flags in transitions.exit[left]])
+                        if all(gap == by_left[0][0] for gap,_ in by_left):
+                            by_left = [(by_left[0][0], ())]
+                        for gap, left_flags in by_left:
+                            bind_gap(right, gap, [arc, *left_flags, *right_flags])
             model.add_circuit(arcs)
 
         makespan = model.new_int_var(0, self.horizon, 'unified_makespan')
@@ -607,6 +873,7 @@ class UnifiedCPSATSolver:
                 if due.tzinfo is None:
                     due = due.replace(tzinfo=timezone.utc)
                 due_minute = max(0, int((due - self.started).total_seconds() / 60))
+                seed_deadlines[index] = due_minute
                 late = model.new_int_var(0, self.horizon, f'unified_late_{index}')
                 model.add(late >= ends[index] - due_minute)
                 model.add(late >= 0)
@@ -639,11 +906,34 @@ class UnifiedCPSATSolver:
                 order_late = model.new_int_var(0, self.horizon, f'order_late_{order_id}')
                 model.add_max_equality(order_late, late_tasks)
                 order_lateness.append(order_late)
+        deadline = monotonic() + self.max_time_seconds
+        seed_solver = None
+        if (policy.mode == 'primary' and len(snapshot.tasks) >= 24 and not conflicts
+                and fixed_indices == set(fixed_offsets)):
+            seed_deadline = monotonic() + min(8, self.max_time_seconds * .2)
+            placements = primary_placements(tasks=snapshot.tasks, operations=operations, choices=choices,
+                resources=resource_info, windows=windows_by_resource, openings=openings_by_resource, tool_options=tool_options,
+                tool_devices=tool_device_options, resource_blocks=fixed_resource_blocks, tool_blocks=fixed_tool_blocks,
+                fixed_offsets=fixed_offsets, edges=seed_edges + explicit_edges, releases=seed_releases,
+                deadlines=seed_deadlines, transition=transition_minutes, external_lots=external_lots,
+                supplier=vendor_capacity, horizon=self.horizon, stop_at=seed_deadline,
+                fixed_handoffs=fixed_handoffs, wait_by_choice=wait_by_choice)
+            seed_solver = verify_placements(model, cp_model, placements, choices, instance_choices, external_choices,
+                busy_starts, starts, ends, selected_arcs, fixed_offsets, seed_deadline)
+        remaining = max(.001, deadline - monotonic())
+        if discretionary_choices:
             solver, result = self._choose_outsourcing(model, sum(order_lateness), discretionary_choices,
-                                                       scheduling_objective, warnings)
+                                                       scheduling_objective, warnings, remaining)
         else:
-            solver = self._new_solver(self.max_time_seconds)
+            solver = self._new_solver(remaining)
             result = solver.solve(model)
+        if seed_solver is not None:
+            if result == cp_model.UNKNOWN:
+                solver, result = seed_solver, cp_model.FEASIBLE
+                warnings.append({'code':'SOLVER_VERIFIED_INCUMBENT', 'message':'优化达到时限，采用已通过完整约束验证的可行排程'})
+            elif (not discretionary_choices and result == cp_model.FEASIBLE
+                    and seed_solver.value(scheduling_objective) < solver.value(scheduling_objective)):
+                solver = seed_solver
         status_map = {
             cp_model.OPTIMAL: 'optimal',
             cp_model.FEASIBLE: 'feasible',
@@ -663,6 +953,13 @@ class UnifiedCPSATSolver:
             return SolverResult(status=status, solver_status=status, objective_value=None, conflicts=conflicts + warnings,
                                 input_snapshot_id=snapshot.snapshot_id, rule_version_id=snapshot.rule_version_id)
 
+        predecessor_by_assignment = {(right,rid):left for (left,right,rid),arc in selected_arcs.items()
+                                     if left is not None and solver.value(arc)}
+        for rid, assigned in chronological_assignments.items():
+            sequence = sorted((i for i,selected in assigned.items() if solver.value(selected)),
+                              key=lambda i: (solver.value(busy_starts[i]),solver.value(ends[i]),i))
+            for before,after in zip(sequence,sequence[1:]):
+                predecessor_by_assignment[after,rid] = before
         solved = []
         for index, task in enumerate(snapshot.tasks):
             operation = operations[index]
@@ -670,6 +967,7 @@ class UnifiedCPSATSolver:
             end = self.started + timedelta(minutes=solver.value(ends[index]))
             if index in external_choices and solver.value(external_choices[index]):
                 solved.append({'route_snapshot': operation.get('route_snapshot') or {},
+                               'route_handoff_at': operation.get('route_handoff_at'),
                                'task_id': task.task_id, 'order_id': task.order_id, 'process_id': task.process_id,
                                'processing_mode': 'outsource', 'outsource_rule': outsource_rules[index],
                                'workshop_code': None, 'resource_id': None, 'quantity': task.remaining_quantity,
@@ -688,10 +986,11 @@ class UnifiedCPSATSolver:
                          'end': self.started + timedelta(minutes=min(b, solver.value(ends[index])))}
                         for a, b in windows_by_resource[resource_id]
                         if min(b, solver.value(ends[index])) > max(a, solver.value(starts[index]))]
-            predecessor = next((left for (left, right, rid), arc in selected_arcs.items()
-                                if right == index and rid == resource_id and solver.value(arc)), None)
+            predecessor = predecessor_by_assignment.get((index,resource_id))
             solved_duration = (operation.get('resource_duration_minutes') or {}).get(str(resource_id), (operation.get('resource_duration_minutes') or {}).get(str(resource_info[resource_id].get('c_resource_code')), task.duration_minutes))
             solved.append({'timing_constraints': operation['constraints'], 'route_snapshot': operation.get('route_snapshot') or {},
+                           'route_handoff_at': operation.get('route_handoff_at'),
+                           'process_wait_minutes': wait_by_choice[index][resource_id],
                            'reprepare_tooling':bool(operation.get('reprepare_tooling') and selected_tools),
                            'task_id': task.task_id, 'order_id': task.order_id, 'process_id': task.process_id, 'workshop_code': resource_info[resource_id].get('c_workshop_code'), 'resource_id': resource_id,
                            'processing_mode':'inhouse', 'start': start, 'end': end, 'quantity': task.remaining_quantity, 'tool_instance_ids': selected_tools,
@@ -714,14 +1013,15 @@ class UnifiedCPSATSolver:
         solver.parameters.num_search_workers = self.workers
         return solver
 
-    def _choose_outsourcing(self, model, lateness, optional, scheduling_objective, warnings):
-        deadline = monotonic() + self.max_time_seconds
+    def _choose_outsourcing(self, model, lateness, optional, scheduling_objective, warnings, seconds=None):
+        seconds = self.max_time_seconds if seconds is None else seconds
+        deadline = monotonic() + seconds
         count = sum(optional)
         # First establish whether the factory can meet the due dates with all
         # discretionary work kept in-house. Mandatory external lots stay active.
         model.add_assumptions([flag.Not() for flag in optional])
         model.minimize(lateness)
-        baseline = self._new_solver(self.max_time_seconds * .4)
+        baseline = self._new_solver(seconds * .4)
         baseline_status = baseline.solve(model)
         model.clear_assumptions()
         feasible = (cp_model.OPTIMAL, cp_model.FEASIBLE)
