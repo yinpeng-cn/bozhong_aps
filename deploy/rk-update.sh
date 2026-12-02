@@ -57,7 +57,8 @@ import sys
 
 live, before, after, output = (Path(path) for path in sys.argv[1:5])
 installed = Path(sys.argv[5]) if sys.argv[5] else None
-managed = ('aps-source-request', 'aps-source-retry-router', 'aps-normalize', 'aps-aps-retry-router', 'k3-prepare')
+managed = ('aps-source-request', 'aps-source-retry-router', 'aps-normalize', 'aps-aps-retry-router',
+           'k3-source-config', 'k3-prepare', 'k3-next')
 
 def read(path):
     document = json.loads(path.read_text(encoding="utf-8"))

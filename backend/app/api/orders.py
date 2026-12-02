@@ -266,7 +266,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') as c_customer_grade_snapshot,
             o.c_material_ready_status,o.d_expected_arrival_time,o.b_locked,o.n_expected_version,o.n_plan_sequence,o.b_urgent,
             o.c_sales_order_no,
-            nullif(concat_ws('；','金蝶状态：'||nullif(o.j_route_snapshot->>'erpBusinessStatus',''),
+            nullif(concat_ws('；',nullif(o.j_route_snapshot->>'erpBusinessStatus',''),
                              nullif(o.c_order_remark,'')),'') as c_order_remark,
             o.c_order_type,o.d_erp_plan_start_time,o.d_erp_plan_finish_time,
             o.c_erp_bill_type_code,o.c_erp_bill_type_name,o.c_route_id,o.c_route_code,

@@ -359,21 +359,12 @@
 
   let erpSyncPromise = null;
   const sleep = ms => new Promise(resolve => window.setTimeout(resolve, ms));
-  const syncTime = value => {
-    const time = value ? new Date(value).getTime() : NaN;
-    return Number.isFinite(time) ? time : 0;
-  };
-  // A real K3 snapshot reads routes/BOMs as well as orders and can take a few
-  // minutes on a busy tenant. The backend records a running row immediately,
-  // then turns it into failed/timeout when the bounded source budget expires.
-  async function waitForErpSync(previousRequestTime, timeoutMs = 480000, expectedBatchId = '') {
-    const started = Date.now();
-    const previous = syncTime(previousRequestTime);
-    while (Date.now() - started < timeoutMs) {
-      const status = await api().erpSyncStatus();
-      const requestTime = syncTime(status.requestTime);
-      const sameBatch = expectedBatchId ? String(status.batchId || '') === String(expectedBatchId) : requestTime > previous;
-      if (sameBatch) {
+  async function waitForErpSync(batchId, timeoutSeconds) {
+    const deadline = Date.now() + ((Number(timeoutSeconds) || 1260) + 45) * 1000;
+    const path = `/integration/erp/sync-status?batch_id=${encodeURIComponent(batchId)}`;
+    while (Date.now() < deadline) {
+      const status = await api().request(path);
+      if (status.batchId === batchId) {
         if (status.status === 'success') return status;
         if (status.status === 'failed' || status.status === 'partial' || status.status === 'timeout') {
           throw new Error(status.errorMessage || 'ERP 订单同步失败');
@@ -381,15 +372,15 @@
       }
       await sleep(1200);
     }
-    throw new Error('ERP 订单同步超过 8 分钟仍未完成，已停止等待，请检查金蝶云星空连接和同步日志');
+    throw new Error('等待 ERP 订单同步结果超时，可再次点击同步查看该批次的状态');
   }
   async function syncErpForPool() {
     if (erpSyncPromise) return erpSyncPromise;
     erpSyncPromise = (async () => {
-      const before = await api().erpSyncStatus();
       notify('正在从金蝶云星空刷新生产计划池…');
       const trigger = await api().triggerK3FullSync();
-      const status = await waitForErpSync(before.requestTime, 480000, trigger.batchId);
+      if (!trigger.batchId) throw new Error('ERP 全量同步未返回批次号');
+      const status = await waitForErpSync(trigger.batchId, trigger.timeoutSeconds);
       notify(`生产计划池已同步：${Number(status.eligibleOrders ?? 0).toLocaleString()} 条可用订单`);
       return status;
     })().finally(() => { erpSyncPromise = null; });

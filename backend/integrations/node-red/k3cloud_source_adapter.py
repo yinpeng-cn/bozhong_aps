@@ -91,7 +91,7 @@ def _plan_time(value: Any, field: str, *, required: bool = False) -> str | None:
 
 
 class K3Client:
-    def __init__(self) -> None:
+    def __init__(self, *, full_snapshot: bool = False) -> None:
         # K3 credentials are injected into the Node-RED/adapter runtime only.
         # Never read them from project documents or accept them from APS/the
         # browser.  An empty base URL is intentional: a missing deployment
@@ -108,9 +108,8 @@ class K3Client:
         self.timeout = float(os.getenv("K3_TIMEOUT_SECONDS", "120"))
         self.retries = max(0, int(os.getenv("K3_REQUEST_RETRIES", "2")))
         self.retry_backoff = max(0.0, float(os.getenv("K3_RETRY_BACKOFF_SECONDS", "1.5")))
-        self.deadline = time.monotonic() + max(
-            30.0, float(os.getenv("K3_FULL_SYNC_DEADLINE_SECONDS", "450"))
-        )
+        minimum = 720.0 if full_snapshot else 30.0
+        self.deadline = time.monotonic() + max(minimum, float(os.getenv("K3_FULL_SYNC_DEADLINE_SECONDS", "450")))
         self.session = requests.Session()
         self.sid = ""
         self.source_updated_at = datetime.now(timezone.utc).isoformat()
@@ -694,7 +693,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
     started = datetime.now(ZoneInfo('Asia/Shanghai'))
     order_from = started.date() - timedelta(days=K3_MO_WINDOW_DAYS - 1)
     order_until = started.date() + timedelta(days=1)
-    client = K3Client()
+    client = K3Client(full_snapshot=not include_terminal_orders)
     max_rows = int(os.getenv("K3_MAX_ORDER_ROWS", "20"))
     now = started.astimezone(timezone.utc).isoformat()
     order_rows = production_order_rows(

@@ -135,11 +135,23 @@ def _payload_hash(payload: dict) -> str:
 
 
 def _erp_sync_timeout_seconds() -> int:
-    """Maximum wall-clock time for one K3 full snapshot."""
-    try:
-        return max(60, int(os.getenv('ERP_SYNC_TIMEOUT_SECONDS', '480')))
-    except (TypeError, ValueError):
-        return 480
+    """Cover the Node-RED source and merge requests, plus polling/dispatch time."""
+    def configured(name, default):
+        try:
+            return int(os.getenv(name, str(default)))
+        except (TypeError, ValueError):
+            return default
+
+    source_ms = max(750_000, configured('K3_FULL_SYNC_TIMEOUT_MS', 750_000),
+                    (configured('K3_FULL_SYNC_DEADLINE_SECONDS', 720) + 30) * 1000)
+    merge_ms = max(450_000, configured('K3_APS_WRITE_TIMEOUT_MS', 450_000))
+    return max(configured('ERP_SYNC_TIMEOUT_SECONDS', 1260), (source_ms + merge_ms + 999) // 1000 + 60)
+
+
+def _can_expire_erp_sync(db) -> bool:
+    # The full merge holds this lock until it commits. A status poll or an
+    # overlapping trigger must not mark a still-writing batch as timed out.
+    return bool(db.execute(text("select pg_try_advisory_xact_lock(hashtext('aps:erp-full-sync'))")).scalar())
 
 
 def _finish_erp_sync_log(
@@ -401,14 +413,14 @@ def trigger_k3_full_sync(db: Session = Depends(get_db), user=Depends(require_per
         if started and started.tzinfo is None:
             started = started.replace(tzinfo=timezone.utc)
         elapsed = (datetime.now(timezone.utc) - started).total_seconds() if started else 0
-        if elapsed < timeout_seconds:
+        if elapsed < timeout_seconds or not _can_expire_erp_sync(db):
             db.rollback()
-            raise HTTPException(409, detail={
-                'code': 'ERP_SYNC_RUNNING',
-                'message': 'ERP 全量同步正在进行，请勿重复点击',
+            return {
+                'accepted': True,
+                'joined': True,
                 'batchId': running['c_business_batch_id'],
-                'elapsedSeconds': max(0, int(elapsed)),
-            })
+                'timeoutSeconds': timeout_seconds,
+            }
         _finish_erp_sync_log(
             db, str(running['c_business_batch_id']), status='timeout', http_status=504,
             error_code='ERP_SYNC_TIMEOUT', error_message=f'全量同步超过 {timeout_seconds} 秒',
@@ -447,23 +459,30 @@ def trigger_k3_full_sync(db: Session = Depends(get_db), user=Depends(require_per
         accepted = response.json()
     except ValueError:
         accepted = {'accepted': True}
-    return {'accepted': True, 'transport': 'node-red', 'batchId': batch_id, 'trigger': accepted}
+    return {'accepted': True, 'transport': 'node-red', 'batchId': batch_id,
+            'timeoutSeconds': timeout_seconds, 'trigger': accepted}
 
 
 @router.post('/erp/k3/full-sync/{batch_id}/failure')
 def report_k3_full_sync_failure(batch_id: str, payload: dict | None = None, db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
-    """Record a source-side failure immediately instead of waiting for polling timeout."""
-    message = str((payload or {}).get('message') or '金蝶全量读取失败')[:500]
+    """Record a source or merge failure while preserving an active merge."""
+    payload = payload or {}
+    merge = payload.get('phase') == 'merge'
+    if merge and not _can_expire_erp_sync(db):
+        db.rollback()
+        return {'batchId': batch_id, 'status': 'running', 'updated': False}
+    message = str(payload.get('message') or ('APS 全量写入失败' if merge else '金蝶全量读取失败'))[:500]
     updated = _finish_erp_sync_log(
         db, batch_id, status='failed', http_status=502,
-        error_code='ERP_SOURCE_SYNC_FAILED', error_message=message,
+        error_code='ERP_FULL_SYNC_FAILED' if merge else 'ERP_SOURCE_SYNC_FAILED', error_message=message,
     )
     db.commit()
     return {'batchId': batch_id, 'status': 'failed', 'updated': bool(updated), 'errorMessage': message}
 
 
 @router.get('/erp/sync-status')
-def erp_sync_status(db: Session = Depends(get_db), user=Depends(require_permission('INTERFACE_LOG_VIEW', action='read'))):
+def erp_sync_status(db: Session = Depends(get_db), user=Depends(require_permission('INTERFACE_LOG_VIEW', action='read')),
+                    batch_id: str | None = None):
     """Return the latest completed K3 full-sync outcome.
 
     The K3 trigger is intentionally asynchronous: Node-RED acknowledges the
@@ -471,39 +490,38 @@ def erp_sync_status(db: Session = Depends(get_db), user=Depends(require_permissi
     The pool UI uses this endpoint to wait for the new snapshot instead of
     guessing that a fixed delay was long enough.
     """
-    row = db.execute(text('''
+    status_sql = text('''
         select c_business_batch_id,c_request_status,n_http_status,c_error_code,
                c_error_message,d_request_time,d_response_time,
                j_request_summary,j_response_summary
         from t_int_log_interface_log
         where c_interface_no='IF-ERP-FULL'
+          and (cast(:batch as text) is null or c_business_batch_id=:batch)
         order by d_request_time desc,n_record_seq desc
         limit 1
-    ''')).mappings().first()
+    ''')
+    params = {'batch': batch_id}
+    row = db.execute(status_sql, params).mappings().first()
     if not row:
         return {'status': 'never', 'requestTime': None, 'responseTime': None,
                 'batchId': None, 'sourceUpdatedAt': None}
+    timeout_seconds = _erp_sync_timeout_seconds()
     if row['c_request_status'] == 'running':
         started = row['d_request_time']
         if started and started.tzinfo is None:
             started = started.replace(tzinfo=timezone.utc)
         elapsed = (datetime.now(timezone.utc) - started).total_seconds() if started else 0
-        if elapsed >= _erp_sync_timeout_seconds():
-            _finish_erp_sync_log(
-                db, str(row['c_business_batch_id']), status='timeout', http_status=504,
-                error_code='ERP_SYNC_TIMEOUT',
-                error_message=f'ERP 全量同步超过 {_erp_sync_timeout_seconds()} 秒',
-            )
+        if elapsed >= timeout_seconds:
+            if _can_expire_erp_sync(db):
+                _finish_erp_sync_log(
+                    db, str(row['c_business_batch_id']), status='timeout', http_status=504,
+                    error_code='ERP_SYNC_TIMEOUT',
+                    error_message=f'ERP 全量同步超过 {timeout_seconds} 秒',
+                )
+            # Release any transaction lock even when the batch completed in
+            # another connection between the first read and this check.
             db.commit()
-            row = db.execute(text('''
-                select c_business_batch_id,c_request_status,n_http_status,c_error_code,
-                       c_error_message,d_request_time,d_response_time,
-                       j_request_summary,j_response_summary
-                  from t_int_log_interface_log
-                 where c_interface_no='IF-ERP-FULL'
-                 order by d_request_time desc,n_record_seq desc
-                 limit 1
-            ''')).mappings().first()
+            row = db.execute(status_sql, params).mappings().first()
     request = row['j_request_summary'] if isinstance(row['j_request_summary'], dict) else {}
     response = row['j_response_summary'] if isinstance(row['j_response_summary'], dict) else {}
     elapsed_seconds = None
@@ -528,6 +546,7 @@ def erp_sync_status(db: Session = Depends(get_db), user=Depends(require_permissi
         'eligibleOrders': response.get('eligibleOrders'),
         'poolMembershipChanged': response.get('poolMembershipChanged'),
         'elapsedSeconds': elapsed_seconds,
+        'timeoutSeconds': timeout_seconds,
     }
 
 
