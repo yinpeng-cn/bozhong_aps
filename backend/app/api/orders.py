@@ -265,7 +265,10 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             (o.b_locked and ({PREVIEWED_ORDER_SQL})) as b_has_candidate_preview,
             coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') as c_customer_grade_snapshot,
             o.c_material_ready_status,o.d_expected_arrival_time,o.b_locked,o.n_expected_version,o.n_plan_sequence,o.b_urgent,
-            o.c_sales_order_no,o.c_order_remark,o.c_order_type,o.d_erp_plan_start_time,o.d_erp_plan_finish_time,
+            o.c_sales_order_no,
+            nullif(concat_ws('；','金蝶状态：'||nullif(o.j_route_snapshot->>'erpBusinessStatus',''),
+                             nullif(o.c_order_remark,'')),'') as c_order_remark,
+            o.c_order_type,o.d_erp_plan_start_time,o.d_erp_plan_finish_time,
             o.c_erp_bill_type_code,o.c_erp_bill_type_name,o.c_route_id,o.c_route_code,
             o.c_specification,o.c_material_code,p.c_specification as _product_specification,
             p.c_material_code as _product_material_code

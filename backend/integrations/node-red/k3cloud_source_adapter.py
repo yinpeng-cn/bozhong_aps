@@ -13,6 +13,8 @@ import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -494,10 +496,47 @@ K3_MO_BILL_TYPES = {'SCDD03_SYS': '直接入库-半成品普通生产', 'SCDD031
 K3_MO_WINDOW_DAYS = 180
 K3_MO_TYPE_QUANTITY_FILTER = "FBillType.FNumber IN ('SCDD03_SYS','SCDD031_SYS') AND FQty >= 500"
 K3_MO_ORDER_FILTER = f"{K3_MO_TYPE_QUANTITY_FILTER} AND FStatus NOT IN ('5','6','7')"
+K3_MO_ORDER_FIELDS = (
+    "FID,FBillNo,FDate,FDocumentStatus,FMaterialId.FNumber,FMaterialId.FName,FQty,FPlanStartDate,"
+    "FPlanFinishDate,FPrdOrgId.FNumber,FCustId.FNumber,FCustId.FName,FSaleOrderNo,"
+    "FMaterialId.FSpecification,FStatus,FBillType.FNumber,FBillType.FName,FTreeEntity_FEntryId"
+)
+K3_MO_ORDER_SORT = "FID DESC,FTreeEntity_FEntryId ASC"
 
 
 def _mo_status(value) -> str:
     return str(value if value is not None else '').strip()
+
+
+def production_order_rows(client: K3Client, order_from, order_until, *, page_size: int, complete: bool) -> list:
+    """Read the active window to exhaustion before emitting a full snapshot."""
+    filters = f"{K3_MO_ORDER_FILTER} AND FDate >= '{order_from}' AND FDate < '{order_until}'"
+    form = os.getenv("K3_FORM_MO", "PRD_MO")
+    order_rows = []
+    previous = None
+    while True:
+        # Cursor paging keeps an entry moving out of the active window during
+        # the read from shifting later rows past a numeric offset.
+        page_filter = filters
+        if previous:
+            fid, entry = previous
+            page_filter += f" AND (FID < {fid} OR (FID = {fid} AND FTreeEntity_FEntryId > {entry}))"
+        page = client.query(form, K3_MO_ORDER_FIELDS, page_filter, limit=page_size, order_by=K3_MO_ORDER_SORT)
+        if not page:
+            return order_rows
+        for row in page:
+            if not isinstance(row, list) or len(row) != 18 or not row[0] or not row[17]:
+                raise K3Error('生产订单分页缺少明细 ID，未更新计划池')
+            try:
+                key = (int(row[0]), int(row[17]))
+            except (TypeError, ValueError) as exc:
+                raise K3Error('生产订单分页明细 ID 无效，未更新计划池') from exc
+            if previous and (-key[0], key[1]) <= (-previous[0], previous[1]):
+                raise K3Error('生产订单分页顺序异常或返回重复明细，未更新计划池')
+            previous = key
+        order_rows.extend(page)
+        if not complete:
+            return order_rows
 
 
 def terminal_order_updates(client: K3Client, order_from, order_until, source_time: str,
@@ -548,6 +587,109 @@ def terminal_order_updates(client: K3Client, order_from, order_until, source_tim
     return updates
 
 
+BOM_LOOKUP_FIELDS = "FID,FNumber,FMaterialId.FNumber"
+
+
+def _bom_index(client, product_codes):
+    """Find the latest BOMs in batches using the same descending FID order."""
+    codes = list(product_codes)
+    index = {}
+    for offset in range(0, len(codes), 150):
+        group = codes[offset:offset + 150]
+        numbers = ",".join("'" + code.replace("'", "''") + "'" for code in group)
+        filters = f"FMaterialId.FNumber IN ({numbers})"
+        group_index = {}
+        group_codes = set(group)
+        start_row = 0
+        previous_fid = None
+        try:
+            while True:
+                rows = client.query("ENG_BOM", BOM_LOOKUP_FIELDS, filters, limit=1000, start_row=start_row)
+                if not rows:
+                    break
+                for fid, number, product in rows:
+                    current_fid = int(fid)
+                    if previous_fid is not None and current_fid >= previous_fid:
+                        raise K3Error('BOM 分页顺序异常')
+                    previous_fid = current_fid
+                    if str(product) in group_codes:
+                        group_index.setdefault(str(product), (fid, number))
+                start_row += len(rows)
+                if len(group_index) >= len(group):
+                    break
+        except K3SyncDeadlineExceeded:
+            raise
+        except (K3Error, requests.RequestException, TypeError, ValueError):
+            # Older K3 APIs can reject IN on a joined field. Preserve the
+            # existing exact product lookup for any affected group.
+            continue
+        index.update({code: group_index.get(code) for code in group})
+    return index
+
+
+def _product_catalog(client, product_code, route_form, route_candidates, bom_index):
+    bom = {}
+    bom_key = None
+    errors = []
+    key = bom_index.get(product_code)
+    if product_code not in bom_index:
+        try:
+            rows = client.query(
+                "ENG_BOM", BOM_LOOKUP_FIELDS,
+                [{"Left":"(", "FieldName":"FMaterialId.FNumber", "Compare":"67",
+                  "Value":product_code, "Right":")", "Logic":"0"}], limit=1,
+            )
+            key = tuple(rows[0][:2]) if rows else None
+        except K3SyncDeadlineExceeded:
+            raise
+        except Exception as exc:
+            errors.append({'productCode':product_code, 'stage':'query', 'error':str(exc)[:240]})
+    if key:
+        try:
+            bom = client.view("ENG_BOM", {"Id":str(key[0])})
+            bom_key = key
+        except K3SyncDeadlineExceeded:
+            raise
+        except Exception as exc:
+            errors.append({'productCode':product_code, 'stage':'view', 'error':str(exc)[:240]})
+
+    for route_row in route_candidates:
+        try:
+            route_view = client.view(route_form, {"Id":str(route_row[0])})
+            processes, resources = _route_processes(route_view)
+        except K3SyncDeadlineExceeded:
+            raise
+        except Exception:
+            continue
+        if processes:
+            route_key = f"{route_view.get('Id') or route_row[0]}-{product_code}"
+            return bom, bom_key, errors, route_view, _normalize_processes(processes, route_key), resources
+    return bom, bom_key, errors, {}, [], []
+
+
+def _read_product_catalogs(client, product_codes, route_form, route_by_product, bom_index):
+    """Use a few independent HTTP connections within the same K3 login and deadline."""
+    state = threading.local()
+    sessions = []
+
+    def init_worker():
+        worker = copy(client)
+        worker.session = requests.Session()
+        worker.session.cookies.update(client.session.cookies)
+        sessions.append(worker.session)
+        state.client = worker
+
+    def read(code):
+        return _product_catalog(state.client, code, route_form, route_by_product.get(code, ()), bom_index)
+
+    try:
+        with ThreadPoolExecutor(max_workers=6, initializer=init_worker) as pool:
+            yield from pool.map(read, product_codes)
+    finally:
+        for session in sessions:
+            session.close()
+
+
 def build_payload(*, include_terminal_orders: bool = False) -> dict:
     started = datetime.now(ZoneInfo('Asia/Shanghai'))
     order_from = started.date() - timedelta(days=K3_MO_WINDOW_DAYS - 1)
@@ -555,11 +697,10 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
     client = K3Client()
     max_rows = int(os.getenv("K3_MAX_ORDER_ROWS", "20"))
     now = started.astimezone(timezone.utc).isoformat()
-    order_rows = client.query(
-        os.getenv("K3_FORM_MO", "PRD_MO"),
-        "FID,FBillNo,FDate,FDocumentStatus,FMaterialId.FNumber,FMaterialId.FName,FQty,FPlanStartDate,FPlanFinishDate,FPrdOrgId.FNumber,FCustId.FNumber,FCustId.FName,FSaleOrderNo,FMaterialId.FSpecification,FStatus,FBillType.FNumber,FBillType.FName",
-        filters=f"{K3_MO_ORDER_FILTER} AND FDate >= '{order_from}' AND FDate < '{order_until}'",
-        limit=max_rows,
+    order_rows = production_order_rows(
+        client, order_from, order_until,
+        page_size=max(1, max_rows) if include_terminal_orders else max(1, min(max_rows, 1000)),
+        complete=not include_terminal_orders,
     )
     dated_orders = []
     for row in order_rows:
@@ -584,6 +725,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
     # human-facing order number, material and process fields below.
     order_id_occurrences: dict[str, int] = {}
     unmapped_customer_orders: list[str] = []
+    unmapped_lines: list[tuple[str, dict]] = []
     excluded_status_counts: dict[str, int] = {}
     excluded_bill_type_count = 0
     excluded_quantity_count = 0
@@ -612,6 +754,8 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
             excluded_quantity_count += 1
             continue
         if not product_code:
+            if not include_terminal_orders:
+                raise K3Error(f'生产订单 {order_no} 缺少物料编码，未更新计划池')
             continue
         product_code = str(product_code)
         specification = str(row[13] or "").strip() if len(row) > 13 else ""
@@ -626,8 +770,17 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
         if not customer_code and sales_demand_no in sales_demand_customers:
             customer_code, customer_name = sales_demand_customers[sales_demand_no]
         customer_id = customer_code
+        base_order_id = f"{fid}-{product_code}"
         if not customer_id:
             unmapped_customer_orders.append(str(order_no))
+            if not include_terminal_orders:
+                # A missing customer prevents importing new rows. Existing
+                # lines still count as present in the complete ERP window.
+                unmapped_lines.append((base_order_id, {
+                    "orderTime": order_time, "orderQuantity": float(source_quantity),
+                    "billTypeCode": _mo_status(row[15]), "businessStatus": business_status,
+                    "membershipOnly": True, "sourceUpdateTime": now,
+                }))
             continue
         plan_start = _plan_time(row[7], 'FPlanStartDate')
         plan_finish = _plan_time(row[8], 'FPlanFinishDate', required=True)
@@ -638,7 +791,6 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
             "customerGrade": "C",
             "sourceUpdateTime": now,
         })
-        base_order_id = f"{fid}-{product_code}"
         occurrence = order_id_occurrences.get(base_order_id, 0)
         order_id_occurrences[base_order_id] = occurrence + 1
         order_id = base_order_id if occurrence == 0 else f"{base_order_id}-{occurrence + 1}"
@@ -673,6 +825,13 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
             "sourceUpdateTime": now,
         })
 
+    membership_only = []
+    for base_order_id, line in unmapped_lines:
+        occurrence = order_id_occurrences.get(base_order_id, 0)
+        order_id_occurrences[base_order_id] = occurrence + 1
+        line["orderId"] = base_order_id if occurrence == 0 else f"{base_order_id}-{occurrence + 1}"
+        membership_only.append(line)
+
     terminal_updates = terminal_order_updates(
         client, order_from, order_until, now, {row['orderId'] for row in orders}
     ) if include_terminal_orders else []
@@ -696,66 +855,37 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
         if material_code:
             route_by_product.setdefault(material_code, []).append(row)
 
-    for product_code, product in products.items():
-        # A malformed or unavailable BOM for one product must not invalidate
-        # the complete ERP snapshot.  K3 installations occasionally return a
-        # parser error for particular material numbers; retain the product so
-        # APS can show the missing-data gate and let the other orders sync.
-        bom_rows = []
-        try:
-            bom_rows = client.query("ENG_BOM", "FID,FNumber,FName,FMaterialId.FNumber,FMaterialId.FName,FDocumentStatus", [{"Left": "(", "FieldName": "FMaterialId.FNumber", "Compare": "67", "Value": product_code, "Right": ")", "Logic": "0"}], limit=1)
-        except K3SyncDeadlineExceeded:
-            raise
-        except Exception as exc:
-            bom_sync_errors.append({'productCode': product_code, 'stage': 'query', 'error': str(exc)[:240]})
-        if bom_rows:
-            try:
-                bom_id, bom_no = bom_rows[0][0], bom_rows[0][1]
-                bom = client.view("ENG_BOM", {"Id": str(bom_id)})
-                source_time = _iso(bom.get("ModifyDate"), now)
-                product["sourceUpdateTime"] = source_time
-                product["bomVersion"] = str(bom_no)
-                items = [_bom_item(row) for row in (bom.get("TreeEntity") or []) if isinstance(row, dict) and (row.get("MATERIALIDCHILD") or row.get("MATERIALIDCHILD_Id"))]
-                product["bom"] = {"items": items}
-                for item in items:
-                    material_rows[item["materialCode"]] = {"materialId": item["materialId"], "materialCode": item["materialCode"], "materialName": item["materialName"], "availableQuantity": item["availableQuantity"], "unit": item["unit"], "sourceUpdateTime": source_time}
-            except K3SyncDeadlineExceeded:
-                raise
-            except Exception as exc:
-                bom_sync_errors.append({'productCode': product_code, 'stage': 'view', 'error': str(exc)[:240]})
-                bom_rows = []
-        if not bom_rows:
-            # Keep the product in the synchronized snapshot even when K3 has
-            # no BOM for it; the route/quality gate will block scheduling.
-            bom = {}
-            bom_id, bom_no = product_code, product_code
-
-        processes: list[dict] = []
+    order_nos_by_product: dict[str, list[str]] = {}
+    for order in orders:
+        order_nos_by_product.setdefault(order["productId"], []).append(order["orderNo"])
+    bom_index = _bom_index(client, products)
+    catalogs = _read_product_catalogs(client, products, route_form, route_by_product, bom_index)
+    for product_code, (bom, bom_key, errors, route_view, processes, resources) in zip(products, catalogs):
+        product = products[product_code]
+        bom_sync_errors.extend(errors)
+        bom_id, bom_no = bom_key or (product_code, product_code)
+        if bom_key:
+            source_time = _iso(bom.get("ModifyDate"), now)
+            product["sourceUpdateTime"] = source_time
+            product["bomVersion"] = str(bom_no)
+            items = [_bom_item(row) for row in bom.get("TreeEntity") or []
+                     if isinstance(row, dict) and (row.get("MATERIALIDCHILD") or row.get("MATERIALIDCHILD_Id"))]
+            product["bom"] = {"items": items}
+            for item in items:
+                material_rows[item["materialCode"]] = {
+                    "materialId": item["materialId"], "materialCode": item["materialCode"],
+                    "materialName": item["materialName"], "availableQuantity": item["availableQuantity"],
+                    "unit": item["unit"], "sourceUpdateTime": source_time,
+                }
         route_source = ""
-        route_row_candidates = route_by_product.get(product_code) or []
-        if route_row_candidates:
-            # Prefer the first enabled/current route.  If a route View is not
-            # readable, the BOM custom route below remains the audited fallback.
-            for route_row in route_row_candidates:
-                try:
-                    route_view = client.view(route_form, {"Id": str(route_row[0])})
-                    candidate_processes, candidate_resources = _route_processes(route_view)
-                    if candidate_processes:
-                        route_key = f"{route_view.get('Id') or route_row[0]}-{product_code}"
-                        candidate_processes = _normalize_processes(candidate_processes, route_key)
-                        processes = candidate_processes
-                        route_views[product_code] = route_view
-                        for resource in candidate_resources:
-                            for process in candidate_processes:
-                                if resource.get("resourceCode") in (process.get("resourceCandidates") or []):
-                                    _merge_resource(resource_rows, resource, product_code, process.get("processCode", ""))
-                        route_source = "K3_ENG_Route"
-                        break
-                except K3SyncDeadlineExceeded:
-                    raise
-                except Exception:
-                    continue
-        if not processes:
+        if processes:
+            route_source = "K3_ENG_Route"
+            route_views[product_code] = route_view
+            for resource in resources:
+                for process in processes:
+                    if resource.get("resourceCode") in (process.get("resourceCandidates") or []):
+                        _merge_resource(resource_rows, resource, product_code, process.get("processCode", ""))
+        else:
             for process in bom.get("T_ENG_BOMgxmx") or []:
                 operation = process.get("F_ywzc_gxid") or {}
                 code = str(operation.get("Number") or "").strip()
@@ -767,7 +897,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
                 processes.append({"processId": f"{bom_id}-{code}", "processCode": code, "processName": _first(operation.get("Name")) or code, "sequenceNo": int(process.get("Seq") or len(processes) + 1), "required": True, "standardDuration": 0, "durationUnit": "minute", "constraints": {"durationSource": "K3_STANDARD_TIME_MISSING", "sourceOperationId": operation.get("Id")}})
             processes = _normalize_processes(processes, f"{bom_id}-{product_code}")
             route_source = "K3_ENG_BOM.T_ENG_BOMgxmx" if processes else ""
-        if processes or bom_rows:
+        if processes or bom_key:
             route_row = (route_by_product.get(product_code) or [None])[0]
             source_route_id = str((route_views.get(product_code) or {}).get("Id") or (route_row[0] if route_row else bom_id))
             source_route_code = str((route_row[1] if route_row and len(route_row) > 1 else None) or bom_no)
@@ -781,7 +911,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
             # APS route rows are product-scoped, so include the product in the
             # stable key to avoid merging their operation sets.
             route_id = f"{source_route_id}-{product_code}"
-            routes.append({"routeId": route_id, "routeCode": route_code, "routeVersion": "1", "productId": product_code, "sourceUpdateTime": source_time, "name": str((route_views.get(product_code) or {}).get("Name") or route_code), "category": "K3Cloud", "products": [product_code], "orders": [str(x["orderNo"]) for x in orders if x["productId"] == product_code], "structure": [x["processName"] for x in processes], "processes": processes, "source": route_source, **_bom_route_metadata(bom)})
+            routes.append({"routeId": route_id, "routeCode": route_code, "routeVersion": "1", "productId": product_code, "sourceUpdateTime": source_time, "name": str((route_views.get(product_code) or {}).get("Name") or route_code), "category": "K3Cloud", "products": [product_code], "orders": order_nos_by_product.get(product_code, []), "structure": [x["processName"] for x in processes], "processes": processes, "source": route_source, **_bom_route_metadata(bom)})
     inventory = []
     try:
         inv_rows = client.query("STK_Inventory", "FMATERIALID.FNumber,FMATERIALID.FName,FSTOCKID.FNumber,FLOT.FNumber,FBASEUNITID.FNumber,FBASEQTY", limit=int(os.getenv("K3_MAX_INVENTORY_ROWS", "500")))
@@ -879,7 +1009,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
     # orders in this batch and expose the skipped source documents in the
     # diagnostics so Node-RED/APS can report the data-quality gap.
     process_count = sum(len(route.get("processes") or []) for route in routes)
-    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders + terminal_updates, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders), "terminalUpdates": len(terminal_updates)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
+    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders + membership_only + terminal_updates, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders), "terminalUpdates": len(terminal_updates)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
 
 
 class Handler(BaseHTTPRequestHandler):

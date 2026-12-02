@@ -185,6 +185,17 @@ def _status_text(value) -> str:
     return str(value or '').strip().lower().replace(' ', '').replace('_', '').replace('-', '')
 
 
+def _erp_order_business_status(item: dict) -> str | None:
+    labels = {'1':'计划','2':'计划确认','3':'下达','4':'开工','5':'完工','6':'结案','7':'结算'}
+    for field in ('businessStatus', 'businessStatusName', 'FStatus', '生产订单状态', '业务状态'):
+        value = _status_text(item.get(field))
+        if value in labels:
+            return labels[value]
+        if value in labels.values():
+            return value
+    return None
+
+
 def _order_sync_gate(item: dict, *, window=None) -> tuple[bool, str | None]:
     """Check the active ERP order window, business state and line quantity.
 
@@ -322,7 +333,14 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
                 d_expected_arrival_time=:arrival where c_order_id=:id'''),
                 [{'id':row['c_order_id'],'status':row['c_material_ready_status'],'arrival':row['d_expected_arrival_time']} for row in materials])
         window = erp_order_window(source)
-        eligible=[key for key,item in zip(order_ids,entities['orders']) if _order_sync_gate(item, window=window)[0]]
+        eligible = []
+        membership_only = []
+        for key, item in zip(order_ids, entities['orders']):
+            if _order_sync_gate(item, window=window)[0]:
+                (membership_only if item.get('membershipOnly') is True else eligible).append(key)
+        if membership_only:
+            eligible.extend(db.execute(text('select c_order_id from t_ord_base_production_order where c_order_id=any(:ids)'),
+                                       {'ids':membership_only}).scalars())
         # Absence changes membership only; keep all execution records and states.
         membership=db.execute(text('''update t_ord_base_production_order
             set b_source_excluded=not (c_order_id=any(:ids)),d_update_time=now()
