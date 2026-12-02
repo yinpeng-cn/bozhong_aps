@@ -63,6 +63,7 @@
       const order=source.c_order_no||source.order_no||source.order||id;
       const displayOrder=source.c_order_display_no||source.displayOrder||source.order_display_no||order;
       const quantity=Number(source.qty??source.quantity??source.n_order_quantity??source.n_plan_quantity??0);
+      const material=String(source.c_material_ready_status||source.material||'').trim();
       const current=byId.get(id);
       if(current){
         // 输入快照只保存生产行 ID，任务/订单主档才带可读的生产订单号。
@@ -76,7 +77,10 @@
         if(quantity>0)current.qty=quantity;
         if(due){current.due=String(due).slice(5,10);current.dueFull=String(due).slice(0,10)}
         if(source.c_customer_grade_snapshot)current.grade=source.c_customer_grade_snapshot;
-        if(source.c_material_ready_status)current.material=source.c_material_ready_status,current.materialComplete=['READY','齐套','已齐套'].includes(String(source.c_material_ready_status));
+        if(material){
+          current.material=material;
+          current.materialComplete=scheduleMaterialReady(material);
+        }
         return;
       }
       const row={
@@ -88,8 +92,8 @@
         grade:source.grade||source.c_customer_grade_snapshot||'—',product:source.product||source.c_product_id||'—',
         spec:source.spec||source.c_specification||'—',qty:quantity,
         due:due?String(due).slice(5,10):'—',dueFull:due?String(due).slice(0,10):'',
-        urgent:(source.urgent==='是'||source.urgent===true||source.b_urgent===true)?'是':'否',material:source.material||source.c_material_ready_status||'—',
-        materialComplete:['READY','齐套','已齐套'].includes(String(source.material||source.c_material_ready_status||''))
+        urgent:(source.urgent==='是'||source.urgent===true||source.b_urgent===true)?'是':'否',
+        material:material||'—',materialComplete:material?scheduleMaterialReady(material):null
       };
       rows.push(row);byId.set(id,row);
     };
@@ -138,9 +142,16 @@
   function materialEligible(order){
     if(order?.materialComplete===true||order?.materialExceptionAuthorized===true)return true;
     if(order?.materialComplete===false)return false;
-    const live=window.BZPoolState?.getMaterialDecision?.(order?.order);
+    const live=window.BZPoolState?.getMaterialDecision?.(engineOrderKey(order));
     if(live)return !!(live.complete||live.authorized);
     return String(order?.material||'').includes('已齐套');
+  }
+  function materialLabel(order, eligible, reviewingVersion){
+    if(eligible)return reviewingVersion?'已齐套':'已齐套 / 可排产';
+    const status=String(order.material||'').trim().toUpperCase();
+    const shortage=status==='SHORTAGE'||status==='未齐套'||status.startsWith('缺料');
+    const label=shortage?'缺料':'物料待核实';
+    return reviewingVersion?label:`${label} · 暂不可排`;
   }
   function candidateLockedOrders(){
     if(loadedBaseline?.orders?.length)return loadedBaseline.orders.map(order=>({...order}));
@@ -389,7 +400,7 @@
   function openEngineOperationLog(){engineOpPage=1;engineOpKeyword='';engineOperationLogs.splice(0,engineOperationLogs.length);renderEngineOperationLog();$('#engineOpMask').classList.add('show');$('#engineOpDrawer').classList.add('show');const input=$('#engineOpSearch');if(input){input.value='';input.oninput=e=>{engineOpPage=1;renderEngineOperationLog(e.target.value)}};hydrateEngineOperationLogs()}
   function closeEngineOperationLog(){$('#engineOpMask').classList.remove('show');$('#engineOpDrawer').classList.remove('show')}
   function refresh(){
-    const rows=orderedLockedOrders();
+    const rows=orderedLockedOrders(),reviewingVersion=Boolean(loadedBaseline&&loadedBaseline.type!=='initial');
     if(records.length===1&&!records[0].backendVersionId&&!records[0].orders.length)records[0].orders=rows.slice(0,2).map(order=>({...order}));
     const summary=$('#engineOrderSummary'),count=$('#engineOrderCount'),returnBtn=$('#engineReturnCurrent');
     const pending=candidateLockedOrders().length,removed=pending-rows.length;
@@ -402,10 +413,10 @@
     }
     const countText=lockedOrdersLoading?'正在同步已锁订单…':lockedOrdersError?'已锁订单加载失败':
       backendCurrentLockedOrders===null?'待排产 — · 可排产 —':`待排产 ${pending} · 可排产 ${lockedOrders().length}`;
-    if(summary)summary.textContent=loadedBaseline?`已加载 ${loadedBaseline.sourceVersion} · 按原批次重排`:activeBatch?`上次同批 ${activeBatch.orderCount} 单 · 已安排 ${activeBatch.orderCount-activeBatch.pendingCount} 单 · 待处理 ${activeBatch.pendingCount} 单`:engineEditMode||lockedOrdersLoading||lockedOrdersError?'':`当前 ${rows.length} 条订单等待排产${blockedMaterial?` · ${blockedMaterial} 条缺料订单暂不可排产`:''}`;
+    if(summary)summary.textContent=loadedBaseline?`已加载 ${loadedBaseline.sourceVersion} · ${reviewingVersion?'版本任务复核':'按原批次重排'}`:activeBatch?`上次同批 ${activeBatch.orderCount} 单 · 已安排 ${activeBatch.orderCount-activeBatch.pendingCount} 单 · 待处理 ${activeBatch.pendingCount} 单`:engineEditMode||lockedOrdersLoading||lockedOrdersError?'':`当前 ${rows.length} 条订单等待排产${blockedMaterial?` · ${blockedMaterial} 条订单物料待处理`:''}`;
     if(count)count.textContent=loadedBaseline?`已加载 ${rows.length}`:activeBatch?`本批待处理 ${activeBatch.pendingCount} 单`:countText;
     if(returnBtn)returnBtn.classList.toggle('hide',!loadedBaseline&&!activeBatch);
-    $('#engineOrderBody').innerHTML=rows.length?rows.map((o,i)=>{const key=engineOrderKey(o),urgent=engineEditMode?(engineDraftUrgent[o.order]||'否'):(o.urgent||'否'),blocked=!materialEligible(o),displaySales=engineDisplaySales(o),seqCell=engineEditMode&&!blocked?`<span class="engine-seq-edit"><i class="engine-drag-handle" title="按住拖动调整生产顺序">⋮⋮</i><em>${i+1}</em></span>`:`${i+1}`,urgentCell=engineEditMode&&!blocked?`<select class="engine-urgent-edit ${urgent==='是'?'is-urgent':''}" data-order="${esc(o.order)}"><option value="否" ${urgent==='是'?'':'selected'}>否</option><option value="是" ${urgent==='是'?'selected':''}>是</option></select>`:`<span class="urgent-chip ${urgent==='是'?'yes':'no'}">${urgent}</span>`,materialCell=`<span class="engine-material-status ${blocked?'shortage':'ready'}">${blocked?'缺料 · 暂不可排':'已齐套 / 可排产'}</span>`,predict=o.predicted?`<span class="engine-predict ${o.dueFull&&o.predicted.slice(0,10)>o.dueFull?'late':'ontime'}" title="${esc(o.predicted)}">${esc(o.predicted.slice(5))}</span>`:'<span class="engine-predict empty">—</span>';return `<tr data-order="${esc(key)}" class="${blocked?'engine-material-blocked':''} ${engineEditMode&&!blocked?'engine-drag-row':''}" ${engineEditMode&&!blocked?'draggable="true"':''}><td>${seqCell}</td><td tabindex="0"><b>${esc(o.order||'—')}</b></td><td>${esc(displaySales)}</td><td>${esc(o.customer)}</td><td><span class="grade-chip ${esc(o.grade.toLowerCase())}">${esc(o.grade)}</span></td><td>${esc(o.product)}</td><td>${esc(o.spec)}</td><td>${esc(o.qty)}</td><td><b>${esc(o.due)}</b></td><td>${urgentCell}</td><td>${materialCell}</td><td>${predict}</td><td><button class="op engine-remove" data-order="${esc(key)}" ${engineEditMode?'disabled':''}>移出</button></td></tr>`}).join(''):`<tr><td colspan="13" class="engine-empty">${lockedOrdersLoading?'正在读取待排产订单…':lockedOrdersError?'待排产订单读取失败':'暂无待排产订单'}</td></tr>`;
+    $('#engineOrderBody').innerHTML=rows.length?rows.map((o,i)=>{const key=engineOrderKey(o),urgent=engineEditMode?(engineDraftUrgent[o.order]||'否'):(o.urgent||'否'),blocked=!materialEligible(o),displaySales=engineDisplaySales(o),seqCell=engineEditMode&&!blocked?`<span class="engine-seq-edit"><i class="engine-drag-handle" title="按住拖动调整生产顺序">⋮⋮</i><em>${i+1}</em></span>`:`${i+1}`,urgentCell=engineEditMode&&!blocked?`<select class="engine-urgent-edit ${urgent==='是'?'is-urgent':''}" data-order="${esc(o.order)}"><option value="否" ${urgent==='是'?'':'selected'}>否</option><option value="是" ${urgent==='是'?'selected':''}>是</option></select>`:`<span class="urgent-chip ${urgent==='是'?'yes':'no'}">${urgent}</span>`,materialCell=`<span class="engine-material-status ${blocked?'shortage':'ready'}">${materialLabel(o,!blocked,reviewingVersion)}</span>`,predict=o.predicted?`<span class="engine-predict ${o.dueFull&&o.predicted.slice(0,10)>o.dueFull?'late':'ontime'}" title="${esc(o.predicted)}">${esc(o.predicted.slice(5))}</span>`:'<span class="engine-predict empty">—</span>';return `<tr data-order="${esc(key)}" class="${blocked?'engine-material-blocked':''} ${engineEditMode&&!blocked?'engine-drag-row':''}" ${engineEditMode&&!blocked?'draggable="true"':''}><td>${seqCell}</td><td tabindex="0"><b>${esc(o.order||'—')}</b></td><td>${esc(displaySales)}</td><td>${esc(o.customer)}</td><td><span class="grade-chip ${esc(o.grade.toLowerCase())}">${esc(o.grade)}</span></td><td>${esc(o.product)}</td><td>${esc(o.spec)}</td><td>${esc(o.qty)}</td><td><b>${esc(o.due)}</b></td><td>${urgentCell}</td><td>${materialCell}</td><td>${predict}</td><td><button class="op engine-remove" data-order="${esc(key)}" ${engineEditMode?'disabled':''}>移出</button></td></tr>`}).join(''):`<tr><td colspan="13" class="engine-empty">${lockedOrdersLoading?'正在读取待排产订单…':lockedOrdersError?'待排产订单读取失败':'暂无待排产订单'}</td></tr>`;
     $$('.engine-urgent-edit').forEach(sel=>sel.onchange=()=>{engineDraftUrgent[sel.dataset.order]=sel.value;sel.classList.toggle('is-urgent',sel.value==='是')});
     if(engineEditMode){$$('#engineOrderBody .engine-drag-row').forEach(row=>{row.ondragstart=e=>{engineDragId=row.dataset.order;row.classList.add('dragging');if(e.dataTransfer){e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',engineDragId)}};row.ondragend=()=>{row.classList.remove('dragging');$$('#engineOrderBody .drag-over').forEach(x=>x.classList.remove('drag-over'));engineDragId=''};row.ondragover=e=>{e.preventDefault();if(row.dataset.order!==engineDragId){$$('#engineOrderBody .drag-over').forEach(x=>x.classList.remove('drag-over'));row.classList.add('drag-over')}};row.ondragleave=()=>row.classList.remove('drag-over');row.ondrop=e=>{e.preventDefault();const source=engineDragId||(e.dataTransfer&&e.dataTransfer.getData('text/plain')),target=row.dataset.order;row.classList.remove('drag-over');if(source&&target&&source!==target){moveEngineOrderBefore(source,target);refresh()}}})}
     $$('.engine-remove').forEach(b=>b.onclick=()=>{if(engineEditMode)return;const id=b.dataset.order;if(engineExcludedOrders.has(id))return;const row=candidateLockedOrders().find(order=>engineOrderKey(order)===id),label=engineDisplayOrder(row)||id;engineExcludedOrders.add(id);logEngineOrder(label,'移出工单','参与本次排程','已移出本次排程范围',engineAuditBatch('REMOVE'));refresh();window.promiseUI?.notify(`${label} 已从本次排程范围移出，不影响生产计划池锁定状态`)});

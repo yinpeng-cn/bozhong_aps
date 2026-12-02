@@ -361,11 +361,11 @@ def schedule_results(db: Session = Depends(get_db), user=Depends(require_permiss
 
 @router.get('/schedule-versions/{version_id}/tasks')
 def tasks(version_id: str, db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_VERSION_VIEW', action='read'))):
-    """Return saved tasks with the material name synced from the production order."""
+    """Return saved tasks with current production-order details."""
     rows=db.execute(text('''select t.*,mes.c_status as c_mes_dispatch_status,mes.c_first_batch_id as c_mes_first_batch_id,
         o.c_order_no,o.c_product_id,product.c_product_name,o.c_route_id,o.c_route_code,o.c_sales_order_no,o.c_customer_id,
         coalesce(cu.c_customer_name,o.c_customer_id) as c_customer_name,o.d_customer_due_time,
-        o.c_specification,o.n_order_quantity,op.n_sequence_no,p.c_process_name,p.c_process_code,
+        o.c_specification,o.n_order_quantity,o.c_material_ready_status,op.n_sequence_no,p.c_process_name,p.c_process_code,
         p.n_standard_duration,p.c_duration_unit,p.j_process_constraints,resource.c_resource_code,resource.c_resource_name,
         coalesce(nullif(t.j_schedule_details->>'workshopCode',''),resource.c_workshop_code) as c_workshop_code,
         resource.b_enabled as resource_enabled,
