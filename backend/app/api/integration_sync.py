@@ -158,7 +158,7 @@ def _finish_erp_sync_log(
         update t_int_log_interface_log
            set c_request_status=:status,
                n_http_status=:http_status,
-               j_request_summary=case when :request_summary is null then j_request_summary else cast(:request_summary as jsonb) end,
+               j_request_summary=coalesce(cast(:request_summary as jsonb),j_request_summary),
                j_response_summary=cast(:response as jsonb),
                c_error_code=:error_code,
                c_error_message=:error_message,
