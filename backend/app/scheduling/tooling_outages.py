@@ -1,7 +1,7 @@
 """Match active tooling outages against saved preparation and production times."""
 from sqlalchemy import text
 
-from .constraint_model import AVAILABLE_TOOL_SQL, TOOL_BINDINGS_SQL, tooling_requirements
+from .constraint_model import AVAILABLE_TOOL_MASTER_SQL, AVAILABLE_TOOL_SQL, TOOL_BINDINGS_SQL, tooling_requirements
 
 
 def tooling_outage_impacts(db, *, tool_id=None, proposed=None, version_id=None, task_ids=None):
@@ -30,6 +30,8 @@ def tooling_outage_impacts(db, *, tool_id=None, proposed=None, version_id=None, 
     rows = db.execute(text(f"""
         with periods as ({periods}), bindings as ({TOOL_BINDINGS_SQL})
         select u.c_unavailable_id, r.c_tool_id,r.c_tool_code,i.c_tool_instance_id,i.c_instance_code,
+            to_char(u.d_start_time at time zone 'Asia/Shanghai','YYYY-MM-DD HH24:MI') as period_start,
+            to_char(u.d_end_time at time zone 'Asia/Shanghai','YYYY-MM-DD HH24:MI') as period_end,
             t.c_task_id,t.c_task_status,o.c_order_no,p.c_process_name,p.j_process_constraints,
             v.c_schedule_version_no,v.c_schedule_status,
             jsonb_exists(t.j_schedule_details->'toolInstanceIds',i.c_tool_instance_id) as assigned,
@@ -47,6 +49,9 @@ def tooling_outage_impacts(db, *, tool_id=None, proposed=None, version_id=None, 
         where {' and '.join(filters)}
             and (jsonb_exists(t.j_schedule_details->'toolInstanceIds',i.c_tool_instance_id)
             or (coalesce(t.j_schedule_details->'toolInstanceIds','[]'::jsonb)='[]'::jsonb
+                and not jsonb_exists(coalesce(t.j_schedule_details,'{{}}'::jsonb),'routeConstraints')
+                and coalesce(p.j_process_constraints->>'explicitTooling','false') <> 'true'
+                and coalesce(p.j_process_constraints->>'toolingOptional','false') <> 'true'
                 and (i.c_resource_code is null or i.c_resource_code in (m.c_resource_code,m.c_resource_id))
                 and (r.c_workshop_code=m.c_workshop_code or (r.c_workshop_code='全厂共享'
                     and jsonb_exists(r.j_extra_data->'allowedWorkshops',m.c_workshop_code)))
@@ -69,15 +74,18 @@ def tooling_outage_impacts(db, *, tool_id=None, proposed=None, version_id=None, 
             impacts[key] = {'unavailableId':key[0], 'taskId':key[1], 'orderNo':row['c_order_no'],
                             'processName':row['c_process_name'], 'versionNo':row['c_schedule_version_no'],
                             'versionStatus':row['c_schedule_status'], 'taskStatus':row['c_task_status'],
-                            'toolCode':row['c_tool_code'], 'possible':not row['assigned']}
+                            'toolCode':row['c_tool_code'], 'toolId':row['c_tool_id'], 'possible':not row['assigned'],
+                            'periodStart': row['period_start'], 'periodEnd': row['period_end']}
     return list(impacts.values())
 
-def saved_tooling_blocks(db, task_ids):
-    """Check the tooling for an existing assignment before reusing or releasing it."""
+def saved_tooling_conflicts(db, task_ids):
+    """Identify every incompatible instance or outage on an existing assignment."""
     if not task_ids:
-        return {}
+        return []
     rows = db.execute(text(f"""
-        select t.c_task_id,coalesce(i.c_instance_code,used.id) as instance
+        select t.c_task_id,used.id as instance_id,coalesce(i.c_instance_code,used.id) as instance,
+            (({AVAILABLE_TOOL_SQL}) is true) as available,
+            (({AVAILABLE_TOOL_MASTER_SQL}) is true) as master_available
         from t_aps_task_schedule_task t
         cross join lateral jsonb_array_elements_text(case when jsonb_typeof(t.j_schedule_details->'toolInstanceIds')='array'
             then t.j_schedule_details->'toolInstanceIds' else '[]'::jsonb end) used(id)
@@ -86,8 +94,21 @@ def saved_tooling_blocks(db, task_ids):
         where t.c_task_id=any(:tasks) and t.c_resource_id is not null
           and (({AVAILABLE_TOOL_SQL}) is not true or i.d_calibration_due_time<t.d_plan_end_time)
         """), {'tasks':list(task_ids)}).mappings()
-    blocked = {r['c_task_id']:f"工装实例 {r['instance']} 已不可排或在任务完成前到达校准期限，请重新排程" for r in rows}
+    blocked = []
+    for row in rows:
+        reason = '在正式任务完成前到达校准期限' if row['available'] else '当前状态不可排产'
+        blocked.append({'taskId': row['c_task_id'], 'toolIds': [row['instance_id']],
+                        'tab': 'quantity' if row['master_available'] else 'basic',
+                        'message': f"工装实例 {row['instance']} {reason}"})
     for item in tooling_outage_impacts(db, task_ids=task_ids):
         reason = '旧计划缺少工装实例记录，可能与停用时段冲突' if item['possible'] else '与工装不可用时段重叠'
-        blocked[item['taskId']] = f"工装 {item['toolCode']} · {reason}，请调整或重新排程"
+        period = f"{item['periodStart']} 至 {item['periodEnd']}"
+        blocked.append({'taskId': item['taskId'], 'toolIds': [item['toolId']], 'tab': 'availability',
+                        'unavailableId': item['unavailableId'],
+                        'message': f"工装 {item['toolCode']} · {reason}（{period}）"})
     return blocked
+
+
+def saved_tooling_blocks(db, task_ids):
+    """Return the existing task-to-message contract used by dispatch and version validation."""
+    return {issue['taskId']: issue['message'] for issue in saved_tooling_conflicts(db, task_ids)}

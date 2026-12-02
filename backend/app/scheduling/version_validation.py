@@ -7,7 +7,7 @@ from math import ceil, isfinite
 from sqlalchemy import text
 
 from .constraint_model import (ConstraintService, as_constraints, eligible_tool_instances, load_tool_instances,
-                               load_tool_process_bindings, possible_bound_tool_instances, tooling_requirements)
+                               load_tool_process_bindings, matched_tool_groups, optional_route_tooling, possible_bound_tool_instances, tooling_requirements)
 from .constraint_validator import validate_plan
 from .outsource_inputs import (load_order_policies, effective_order_steps, process_policy, committed_parts,
                                route_snapshot, device_bindings, device_changeovers, device_times)
@@ -224,7 +224,7 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
         constraints, fact = process_policy(policy, row.get('c_process_name'), row.get('c_process_code'),
                                            row.get('j_process_constraints'), stored)
         if task not in changed_ids:
-            constraints = dict(stored.get('routeConstraints', constraints))
+            constraints = {**stored.get('routeConstraints', constraints), 'toolingOptional': True}
             constraints.update(stored.get('routeTiming') or {})
         if (task not in changed_ids or policy.get('locked')) and 'routeStandardMinutes' in stored:
             row['n_standard_duration'] = stored['routeStandardMinutes']
@@ -279,6 +279,8 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
             row.get('c_process_code'), {}).get(row.get('c_resource_id'))
         if row['c_task_id'] not in changed_ids and not facts['tool_instance_ids'] and row['c_task_status']!='cancelled':
             operation=_operation(row)
+            if optional_route_tooling(operation['constraints']):
+                continue
             required,groups=tooling_requirements(operation)
             if facts['start'] and facts['end'] and any(facts['setup_start']<other['end'] and facts['end']>other['setup_start'] for other in changed_facts):
                 if required or groups:
@@ -374,13 +376,23 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
             scoped={**operation,'workshop_code':resource['c_workshop_code'],'resource_code':resource['c_resource_code'],'resource_id':resource_id}
             requested={tool:tool_instances[tool] for tool in required_tools.union(*or_groups) if tool in tool_instances}
             eligible=eligible_tool_instances(db,requested,scoped)
-            allowed_groups=[set(eligible.get(tool,[])) for tool in sorted(required_tools)]
-            allowed_groups += [set(i for tool in group for i in eligible.get(tool,[])) for group in or_groups]
+            allowed_groups = matched_tool_groups(required_tools, or_groups, eligible)
+            optional = optional_route_tooling(operation['constraints'])
+            if optional:
+                allowed_groups = [group for group in allowed_groups if group]
             existing=facts['tool_instance_ids']
             if rebuild:
-                options=[tuple(dict.fromkeys(x)) for x in product(*[sorted(g,key=lambda t:(t not in existing,t)) for g in allowed_groups])] if allowed_groups and all(allowed_groups) else ([tuple()] if not allowed_groups else [])
+                choices = [sorted(group, key=lambda tool:(tool not in existing,tool)) + ([None] if optional else [])
+                           for group in allowed_groups]
+                combinations = product(*choices)
+                if optional:
+                    combinations = sorted(combinations, key=lambda tools:tools.count(None))
+                options = [tuple(dict.fromkeys(tool for tool in selected if tool is not None)) for selected in combinations]
             else:
-                options=[tuple(existing)] if all(set(existing)&g for g in allowed_groups) and set(existing)<=set().union(*allowed_groups) else []
+                valid = set(existing) <= set().union(*allowed_groups)
+                if not optional:
+                    valid = valid and all(set(existing) & group for group in allowed_groups)
+                options = [tuple(existing)] if valid else []
             if not options:
                 error('TOOLING_UNAVAILABLE',row,'工序缺少符合设备、产品和工序要求的物理工装实例');previous=row;continue
             chosen=None

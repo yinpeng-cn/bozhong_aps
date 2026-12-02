@@ -19,6 +19,7 @@
   };
   const buttonPermissions = {
     '#batchEvaluate': {code:'EVALUATION_USE', action:'write'}, '#poolEdit': {code:'ORDER_LOCK', action:'write'}, '#poolSaveEdit': {code:'ORDER_LOCK', action:'write'},
+    '#poolLockSelected, #poolForceMaterial': {code:'ORDER_LOCK', action:'write'},
     '#poolOperationLog': 'AUDIT', '#pushMesBtn': {code:'MES_PUSH', action:'write'}, '.mes-push-entry': {code:'MES_PUSH', action:'write'}, '#exportResultBtn': 'SCHEDULE_VERSION_VIEW', '#exportRiskBtn': 'AUDIT',
     '#run': {code:'SCHEDULE_RUN', action:'write'}, '#engineEdit': {code:'ORDER_LOCK', action:'write'}, '#engineSaveEdit': {code:'ORDER_LOCK', action:'write'},
     '#buildRollingBtn': {code:'SCHEDULE_RUN', action:'write'}, '#saveSettingsRule': {code:'RULE_PUBLISH', action:'write'}, '#savePriority': {code:'MASTER_DATA_WRITE', action:'write'},

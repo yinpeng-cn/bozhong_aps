@@ -50,7 +50,7 @@ class Placement:
     end: int
 
 
-def primary_placements(*, tasks, operations, choices, resources, windows, openings, tool_options, tool_devices,
+def primary_placements(*, tasks, operations, choices, resources, windows, openings, tool_options, profile_machines,
                        resource_blocks, tool_blocks, fixed_offsets, edges, releases, deadlines,
                        transition, external_lots, supplier, horizon, stop_at, fixed_handoffs, wait_by_choice):
     clocks = {rid: WorkingClock(shifts, openings[rid]) for rid, shifts in windows.items()}
@@ -103,7 +103,7 @@ def primary_placements(*, tasks, operations, choices, resources, windows, openin
                 except (TypeError, ValueError):
                     duration = max(1, int(tasks[index].duration_minutes))
                 for instances, _ in tool_options[index]:
-                    if any(rid not in tool_devices[index].get(str(inst), ()) for inst in instances):
+                    if index in profile_machines and rid not in profile_machines[index][instances]:
                         continue
                     prior = previous.get(rid, {})
                     target = {**operation,'selectedToolInstances':list(instances)}

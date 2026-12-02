@@ -360,7 +360,7 @@ th.sortable{cursor:pointer;color:#2459a8;user-select:none}th.sortable:hover{back
 @media(max-width:1280px){.settings-grid{grid-template-columns:205px minmax(0,1fr)}}
 
 /* V1.9.39：生产计划池内联维护、急单标识、拖拽生产顺序 */
-.pool-maintain-actions{display:flex!important;align-items:center;gap:8px!important}.pool-edit-hint{font-size:12px;color:#6f7f95;padding-right:4px}.pool-sequence-mode{padding-left:4px;color:#7b8798!important}.pool-urgent-cell{min-width:82px}.urgent-chip{display:inline-block;min-width:0;border:0;border-radius:0;background:transparent;font-size:12px;font-weight:600;color:#7b8798}.urgent-chip.yes{color:#cc4050}.urgent-edit{width:66px;height:29px;border:1px solid #d6dee8;border-radius:5px;background:#fff;padding:0 7px;color:#5d6d82;outline:0}.urgent-edit.is-urgent{border-color:#efb1b9;background:#fff5f6;color:#c93649;font-weight:600}.pool-select-seq.editing{gap:7px}.pool-drag-handle{display:inline-grid;place-items:center;width:24px;height:24px;border:1px solid #d7dfeb;border-radius:5px;background:#f7f9fc;color:#7c899b;font-style:normal;letter-spacing:-2px;cursor:grab;user-select:none}.pool-drag-row{cursor:grab}.pool-drag-row.dragging{opacity:.45;background:#edf4ff}.pool-drag-row.drag-over{box-shadow:inset 0 2px 0 #2877df}.pool-editing .tablebox tbody tr{transition:background .12s ease,box-shadow .12s ease}.pool-editing .tablebox tbody tr:hover{background:#f2f7ff}.pool-editing th.sortable{cursor:not-allowed;color:#9aa5b3}.pool-editing .pool-select-seq em{color:#245bb6;font-weight:600}
+.pool-maintain-actions{display:flex!important;align-items:center;gap:8px!important}.pool-edit-hint{font-size:12px;color:#6f7f95;padding-right:4px}.pool-sequence-mode{padding-left:4px;color:#7b8798!important}.pool-urgent-cell{min-width:82px}.urgent-chip{display:inline-block;min-width:0;border:0;border-radius:0;background:transparent;font-size:12px;font-weight:600;color:#7b8798}.urgent-chip.yes{color:#cc4050}.urgent-edit{width:66px;height:29px;border:1px solid #d6dee8;border-radius:5px;background:#fff;padding:0 7px;color:#5d6d82;outline:0}.urgent-edit.is-urgent{border-color:#efb1b9;background:#fff5f6;color:#c93649;font-weight:600}.pool-select-seq.editing{gap:7px}.pool-drag-row{cursor:grab}.pool-drag-row.dragging{opacity:.45;background:#edf4ff}#pool .pool-drag-row.drop-before>td{box-shadow:inset 0 2px 0 #2877df}#pool .pool-drag-row.drop-after>td{box-shadow:inset 0 -2px 0 #2877df}.pool-editing .tablebox tbody tr{transition:background .12s ease,box-shadow .12s ease}.pool-editing .tablebox tbody tr:hover{background:#f2f7ff}.pool-editing th.sortable{cursor:not-allowed;color:#9aa5b3}.pool-editing .pool-select-seq em{color:#245bb6;font-weight:600}
 
 /* V1.9.40：生产计划池操作记录 */
 #poolOperationLog{white-space:nowrap}.pool-audit-detail{display:block!important}.pool-audit-head{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;margin-bottom:14px}.pool-audit-head h3{margin:0 0 5px}.pool-audit-head p{margin:0;color:#78879a;font-size:12px}.pool-audit-head label{display:flex;align-items:center;gap:6px;min-width:290px;height:34px;padding:0 10px;border:1px solid #dce3ed;border-radius:6px;background:#fff;color:#8a97a8}.pool-audit-head input{border:0;outline:0;width:100%;font-size:12px}.pool-audit-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px}.pool-audit-summary span{padding:10px 12px;border:1px solid #e5eaf1;border-radius:7px;background:#f8fafc}.pool-audit-summary small{display:block;color:#8a97a8;font-size:11px;margin-bottom:3px}.pool-audit-summary b{font-size:13px;color:#34465d}.pool-audit-table{max-height:480px;overflow:auto}.pool-audit-table table{min-width:950px}.pool-audit-table thead th{position:sticky;top:0;z-index:2;background:#f7f9fc}.pool-audit-table td,.pool-audit-table th{vertical-align:middle}.pool-audit-after b{color:#245bb6}
@@ -396,7 +396,7 @@ th.sortable{cursor:pointer;color:#2459a8;user-select:none}th.sortable:hover{back
 #poolGradeHeader{width:80px}
 #poolProductHeader{width:160px}
 #poolRouteHeader{width:240px}
-#pool .pool-route-cell .process-structure{min-width:0;max-width:none}
+#pool .pool-route-line{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#4b617c;font-weight:600}
 #poolSpecHeader{width:136px}
 #poolQtyHeader{width:100px}
 #poolDueHeader{width:112px}
@@ -3075,7 +3075,16 @@ body.table-column-resizing,body.table-column-resizing *{cursor:col-resize!import
 #pool .pool-grade-edit{width:54px;max-width:100%;height:28px;box-sizing:border-box;border:1px solid #d6dee8;border-radius:5px;background:#fff;color:#405570;padding:0 3px;font:inherit;cursor:pointer}
 #pool .pool-select-seq.editing{gap:3px}
 #pool .pool-select-seq.editing em{min-width:0}
-#pool .pool-drag-handle{width:19px;flex-shrink:0}
+#pool .pool-selection-actions:not(.hide){display:flex;align-items:center;gap:8px;margin-left:auto;flex:none}
+#pool .filters>#materialFilter{margin-left:auto;flex:none;height:32px}
+#pool .filters>#materialFilter:not([hidden])+.pool-selection-actions{margin-left:0}
+#pool .pool-selection-actions button{height:32px;padding:0 10px;white-space:nowrap}
+#pool .pool-selection-actions button:disabled{opacity:.45;cursor:not-allowed}
+#pool :is(.pool-order-select,#poolSelectPage){width:15px;height:15px;margin:0;accent-color:var(--blue);cursor:pointer;flex:none}
+#pool #poolSelectPage{position:absolute;left:10px;top:50%;transform:translateY(-50%)}
+#pool.pool-editing #poolSeqHeader .table-column-label{margin-left:19px}
+#pool .pool-row-selected>td{background:#edf5ff}
+#pool .pool-drag-row:active{cursor:grabbing}
 
 
 #settings .settings-required-label::after {

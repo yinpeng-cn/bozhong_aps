@@ -20,6 +20,7 @@ router = APIRouter(prefix='/aps/orders', tags=['orders'])
 
 _PENDING_LOCKED_ORDER = """o.b_locked and o.c_order_status not in
     ('scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded')"""
+_EXECUTION_ORDER_STATUSES = ('scheduled', 'dispatched', 'partially_dispatched', 'running', 'completed', 'cancelled')
 
 def _material_readiness_for_product(product_id: str, quantity: float, db: Session, route_code: str | None = None):
     product = db.execute(text('select j_bom_data from t_mst_product_product where c_product_id=:id or c_product_code=:id or c_product_name=:id limit 1'), {'id': product_id}).mappings().first()
@@ -60,7 +61,8 @@ def _active_route_code(product_id: str, db: Session) -> str | None:
     return route['c_route_code'] if route else None
 
 
-def _order_scope_allowed(db: Session, user_id: str, order: dict, *, permission_code: str = 'ORDER_POOL_VIEW') -> bool:
+def _order_scope_allowed(db: Session, user_id: str, order: dict, *, permission_code: str = 'ORDER_POOL_VIEW',
+                         action: str = 'read') -> bool:
     """Resolve the caller's ACL against one production order.
 
     Order detail and material-readiness endpoints must perform the same scope
@@ -68,21 +70,28 @@ def _order_scope_allowed(db: Session, user_id: str, order: dict, *, permission_c
     authorization boundary: self-scoped users need an explicit owner mapping,
     while customer-scoped users need a matching customer binding.
     """
-    if scope_allows(db, user_id, permission_code, action='read', scope_type='business'):
+    if scope_allows(db, user_id, permission_code, action=action, scope_type='business'):
         return True
-    if scope_allows(db, user_id, permission_code, action='read', scope_type='customer',
+    if scope_allows(db, user_id, permission_code, action=action, scope_type='customer',
                     scope_value=str(order.get('c_customer_id') or '')):
         return True
     owner = db.execute(text("""select 1 from t_ord_order_business_owner
         where c_order_id=:order_id and c_user_id=:user_id and coalesce(b_enabled,true)=true
         limit 1"""), {'order_id': order.get('c_order_id'), 'user_id': user_id}).scalar()
-    return bool(owner) and scope_allows(db, user_id, permission_code, action='read',
+    return bool(owner) and scope_allows(db, user_id, permission_code, action=action,
                                         scope_type='self', owner_id=user_id)
 
 
-def _require_order_scope(db: Session, user_id: str, order: dict, *, permission_code: str = 'ORDER_POOL_VIEW') -> None:
-    if not _order_scope_allowed(db, user_id, order, permission_code=permission_code):
+def _require_order_scope(db: Session, user_id: str, order: dict, *, permission_code: str = 'ORDER_POOL_VIEW',
+                         action: str = 'read') -> None:
+    if not _order_scope_allowed(db, user_id, order, permission_code=permission_code, action=action):
         raise HTTPException(status_code=403, detail={'code': 'DATA_SCOPE_DENIED', 'message': '当前用户无权访问该订单'})
+
+
+def _require_material_exception_scope(db: Session, user_id: str, order: dict) -> None:
+    _require_order_scope(db, user_id, order)
+    _require_order_scope(db, user_id, order, permission_code='ORDER_LOCK', action='write')
+
 
 @router.get('/material-readiness/preview', dependencies=[Depends(lock_plan_writer)])
 def material_readiness_preview(product_id: str, quantity: float = Query(..., gt=0), route_code: str | None = None,
@@ -121,7 +130,10 @@ def material_readiness(order_id: str, db: Session = Depends(get_db), user=Depend
     items=readiness['items']; current=order['c_material_ready_status']
     status=current if current in ('READY','齐套','已齐套') else readiness['status'] if items else current
     if status != order['c_material_ready_status']:
-        db.execute(text('update t_ord_base_production_order set c_material_ready_status=:status,d_update_time=now() where c_order_id=:id'), {'status':status,'id':order['c_order_id']}); db.commit()
+        db.execute(text("""update t_ord_base_production_order set c_material_ready_status=:status,d_update_time=now()
+            where c_order_id=:id and c_material_ready_status is not distinct from :previous"""),
+            {'status':status,'id':order['c_order_id'],'previous':current})
+        db.commit()
     return {'orderId':order['c_order_id'],'status':status,'items':items,'arrivalDate':readiness.get('arrivalDate'),'expectedArrivalTime':order.get('d_expected_arrival_time'),'routeCode':route_code,'source':'BOM_INVENTORY'}
 
 @router.get('')
@@ -391,13 +403,15 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             if readiness['items'] and (current in ('UNKNOWN','UNVERIFIED') or (current=='SHORTAGE' and readiness['status']=='READY')):
                 item['c_material_ready_status']=readiness['status']
                 if item['c_material_ready_status'] != current:
-                    status_updates.append((item['c_order_id'],readiness['status']))
+                    status_updates.append((item['c_order_id'],readiness['status'],current))
         if material_status and item['c_material_ready_status'] != material_status:
             continue
         items.append(item)
     if status_updates:
-        for order_id,status in status_updates:
-            db.execute(text('update t_ord_base_production_order set c_material_ready_status=:status,d_update_time=now() where c_order_id=:id'), {'status':status,'id':order_id})
+        for order_id,status,previous in sorted(status_updates):
+            db.execute(text("""update t_ord_base_production_order set c_material_ready_status=:status,d_update_time=now()
+                where c_order_id=:id and upper(coalesce(c_material_ready_status,'UNKNOWN'))=:previous"""),
+                {'status':status,'id':order_id,'previous':previous})
         db.commit()
     total=filtered_total if sql_paged and filtered_total is not None else len(items)
     # The sidebar badge represents actionable, unlocked orders rather than the
@@ -500,6 +514,15 @@ def replace_business_owners(order_id: str, payload: dict, db: Session = Depends(
     db.commit()
     return {'orderId': order, 'userIds': sorted(set(user_ids))}
 
+def _audit_order_lock(db: Session, user_id: str, order_id: str, before: dict, locked: bool, status: str) -> None:
+    db.execute(text("""insert into t_aud_log_operation_log
+        (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status)
+        values (:log,:user,:action,'production_order',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"""),
+        {'log': new_id('audit'), 'user': user_id, 'action': 'ORDER_LOCK' if locked else 'ORDER_UNLOCK',
+         'id': order_id, 'before': json.dumps(before),
+         'after': json.dumps({'b_locked': locked, 'c_order_status': status})})
+
+
 @router.post('/{order_id}/lock', dependencies=[Depends(lock_plan_writer)])
 def lock_order(order_id: str, locked: bool | None = None, db: Session = Depends(get_db),
                user=Depends(require_permission('ORDER_LOCK')), payload: dict | None = None):
@@ -509,22 +532,19 @@ def lock_order(order_id: str, locked: bool | None = None, db: Session = Depends(
             raise HTTPException(422, detail={'code':'ORDER_LOCK_VALUE_INVALID','message':'锁定状态必须为是或否'})
     before=db.execute(text('select c_order_id,b_locked,c_order_status from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1'), {'id':order_id}).mappings().first()
     if not before: raise HTTPException(404, detail={'code':'ORDER_NOT_FOUND','message':'订单不存在'})
-    protected=['scheduled','dispatched','partially_dispatched','running','completed','cancelled']
     changed=db.execute(text("""update t_ord_base_production_order set b_locked=:locked,
         c_order_status=case when c_order_status=any(:protected) then c_order_status
             when :locked then 'locked' else 'pending_schedule' end,
         n_expected_version=n_expected_version+1,d_update_time=now()
         where c_order_id=:id and (:locked or not(c_order_status=any(:protected)))
-        returning c_order_status"""), {'locked':locked,'id':before['c_order_id'],'protected':protected}).scalar()
+        returning c_order_status"""), {'locked':locked,'id':before['c_order_id'],'protected':list(_EXECUTION_ORDER_STATUSES)}).scalar()
     if changed is None:
         raise HTTPException(409, detail={'code':'ORDER_STATE_LOCKED','message':'已排产或进入执行的订单不能直接解锁'})
-    db.execute(text("insert into t_aud_log_operation_log (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values (:log,:user,:action,'production_order',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'action':'ORDER_LOCK' if locked else 'ORDER_UNLOCK','id':order_id,'before':json.dumps(dict(before),default=str),'after':json.dumps({'b_locked':locked,'c_order_status':changed})})
+    _audit_order_lock(db, user['sub'], order_id, dict(before), locked, changed)
     db.commit(); return {'orderId':order_id,'locked':locked}
 
-@router.post('/{order_id}/material-exception', dependencies=[Depends(lock_plan_writer)])
-def material_exception(order_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('ORDER_LOCK'))):
-    enabled=bool(payload.get('enabled',True)); reason=str(payload.get('reason') or '').strip()
-    lock_after_exception=bool(payload.get('lockAfterException', False)) and enabled
+def _material_exception_inputs(payload, enabled):
+    reason=str(payload.get('reason') or '').strip()
     if enabled and not reason: raise HTTPException(422,detail={'code':'MATERIAL_EXCEPTION_REASON_REQUIRED','message':'缺料例外放行必须填写原因'})
     arrival=None
     if enabled:
@@ -536,26 +556,109 @@ def material_exception(order_id: str, payload: dict, db: Session=Depends(get_db)
             if arrival.tzinfo is None or arrival.utcoffset() is None: raise ValueError('timezone required')
         except (ValueError,TypeError) as exc:
             raise HTTPException(422,detail={'code':'MATERIAL_EXPECTED_ARRIVAL_INVALID','message':'预计到料时间必须是带时区的有效日期和时间'}) from exc
-    row=db.execute(text('select c_order_id,c_material_ready_status,d_expected_arrival_time from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1'),{'id':order_id}).mappings().first()
-    if not row: raise HTTPException(404,detail={'code':'ORDER_NOT_FOUND','message':'订单不存在'})
+    return reason, arrival
+
+
+def _save_material_exception(db, user_id, row, *, status, reason, arrival, lock_after=False, batch_id=None):
     before=dict(row)
-    status='READY' if enabled else 'SHORTAGE'
     db.execute(text("""update t_ord_base_production_order
         set c_material_ready_status=:status,
             d_expected_arrival_time=:arrival,
             b_locked=case when :lock_after then true else b_locked end,
             c_order_status=case when :lock_after and c_order_status not in ('scheduled','dispatched','partially_dispatched','running','completed','cancelled') then 'locked' else c_order_status end,
             n_expected_version=n_expected_version+1,d_update_time=now()
-        where c_order_id=:id"""),{'id':row['c_order_id'],'status':status,'arrival':arrival,'lock_after':lock_after_exception})
-    db.execute(text("insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values(:log,:user,'MATERIAL_EXCEPTION','production_order',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"),{'log':new_id('audit'),'user':user['sub'],'id':row['c_order_id'],'before':json.dumps(before,default=str),'after':json.dumps({'enabled':enabled,'reason':reason,'materialReadyStatus':status,'expectedArrivalTime':arrival.isoformat() if arrival else None,'locked':lock_after_exception},ensure_ascii=False)})
+        where c_order_id=:id"""),{'id':row['c_order_id'],'status':status,'arrival':arrival,'lock_after':lock_after})
+    after = {'enabled':status=='READY','reason':reason,'materialReadyStatus':status,
+             'expectedArrivalTime':arrival.isoformat() if arrival else None,'locked':lock_after or row['b_locked']}
+    if batch_id:
+        after['batchId'] = batch_id
+    db.execute(text("""insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,
+        c_business_id,j_before_data,j_after_data,c_result_status)
+        values(:log,:user,'MATERIAL_EXCEPTION','production_order',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"""),
+        {'log':new_id('audit'),'user':user_id,'id':row['c_order_id'],'before':json.dumps(before,default=str),
+         'after':json.dumps(after,ensure_ascii=False)})
+
+
+@router.post('/{order_id}/material-exception', dependencies=[Depends(lock_plan_writer)])
+def material_exception(order_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('ORDER_LOCK'))):
+    enabled=bool(payload.get('enabled',True))
+    reason, arrival = _material_exception_inputs(payload, enabled)
+    row=db.execute(text("""select c_order_id,c_customer_id,c_material_ready_status,d_expected_arrival_time,b_locked
+        from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1 for update"""),{'id':order_id}).mappings().first()
+    if not row: raise HTTPException(404,detail={'code':'ORDER_NOT_FOUND','message':'订单不存在'})
+    _require_material_exception_scope(db, user['sub'], dict(row))
+    status='READY' if enabled else 'SHORTAGE'
+    _save_material_exception(db, user['sub'], row, status=status, reason=reason, arrival=arrival,
+                             lock_after=enabled and bool(payload.get('lockAfterException', False)))
     db.commit(); return {'orderId':row['c_order_id'],'enabled':enabled,'materialReadyStatus':status,'expectedArrivalTime':arrival,'reason':reason}
+
+
+@router.post('/material-exceptions/batch', dependencies=[Depends(lock_plan_writer)])
+def batch_material_exception(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('ORDER_LOCK'))):
+    requested = payload.get('orderIds')
+    if not isinstance(requested, list) or not requested or any(not isinstance(oid, str) or not oid.strip() for oid in requested):
+        raise HTTPException(422, detail={'code':'ORDER_IDS_REQUIRED','message':'请选择要强制齐套的已锁订单'})
+    order_ids = list(dict.fromkeys(oid.strip() for oid in requested))
+    reason, arrival = _material_exception_inputs(payload, True)
+    rows = db.execute(text("""select c_order_id,c_customer_id,c_order_status,c_material_ready_status,
+        d_expected_arrival_time,b_locked,b_source_excluded
+        from t_ord_base_production_order where c_order_id=any(:ids) order by c_order_id for update"""),
+        {'ids':order_ids}).mappings().all()
+    if len(rows) != len(order_ids):
+        raise HTTPException(404, detail={'code':'ORDER_NOT_FOUND','message':'选中订单中有记录不存在，请刷新计划池'})
+    for order in rows:
+        _require_material_exception_scope(db, user['sub'], dict(order))
+        if (not order['b_locked'] or order['b_source_excluded']
+                or order['c_order_status'] in ('source_excluded','completed','cancelled')):
+            raise HTTPException(409, detail={'code':'ORDER_STATE_BLOCKED','message':'选中订单已解锁、已结束或已退出计划池，请刷新后重试',
+                                             'orderId':order['c_order_id']})
+    batch_id = new_id('material')
+    updated, skipped = [], []
+    for row in rows:
+        if str(row['c_material_ready_status'] or '').strip().upper() in ('100%', 'READY', '齐套', '已齐套'):
+            skipped.append(row['c_order_id'])
+            continue
+        _save_material_exception(db, user['sub'], row, status='READY', reason=reason, arrival=arrival, batch_id=batch_id)
+        updated.append(row['c_order_id'])
+    db.commit()
+    return {'batchId':batch_id,'updatedOrderIds':updated,'alreadyReadyOrderIds':skipped}
+
+def _lock_pool_selection(db: Session, user_id: str, order_ids: list[str]) -> list[str]:
+    selection = db.execute(text('''select c_order_id,c_customer_id,c_order_status,b_locked,b_source_excluded
+        from t_ord_base_production_order where c_order_id=any(:ids) order by c_order_id for update'''),
+        {'ids': order_ids}).mappings().all()
+    if len(selection) != len(order_ids):
+        raise HTTPException(404, detail={'code': 'ORDER_NOT_FOUND', 'message': '选中订单中有记录不存在，请刷新计划池'})
+    for order in selection:
+        _require_order_scope(db, user_id, dict(order))
+        if (order['b_source_excluded'] or order['c_order_status'] == 'source_excluded' or
+                order['c_order_status'] in _EXECUTION_ORDER_STATUSES):
+            raise HTTPException(409, detail={'code': 'ORDER_STATE_LOCKED', 'message': '部分选中订单已退出计划池或进入执行，请刷新后重试'})
+    pending = [row for row in selection if not row['b_locked']]
+    if not pending:
+        return []
+    locked_ids = [row['c_order_id'] for row in pending]
+    db.execute(text("""update t_ord_base_production_order set b_locked=true,c_order_status='locked',
+        n_expected_version=n_expected_version+1,d_update_time=now() where c_order_id=any(:ids)"""), {'ids': locked_ids})
+    for order in pending:
+        order_id = order['c_order_id']
+        before = {'c_order_id': order_id, 'b_locked': False, 'c_order_status': order['c_order_status']}
+        _audit_order_lock(db, user_id, order_id, before, True, 'locked')
+    return locked_ids
+
 
 @router.post('/pool-edit', dependencies=[Depends(lock_plan_writer)])
 def edit_pool(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('ORDER_LOCK'))):
     items=payload.get('items') or []
     grades = payload.get('customerGrades') or []
-    if not items and not grades:
-        raise HTTPException(422, detail={'code':'POOL_ITEMS_REQUIRED','message':'至少提供一条计划池维护记录'})
+    lock_order_ids = payload.get('lockOrderIds', [])
+    if not isinstance(lock_order_ids, list) or any(
+        not isinstance(order_id, str) or not order_id.strip() for order_id in lock_order_ids
+    ):
+        raise HTTPException(422, detail={'code': 'ORDER_LOCK_IDS_INVALID', 'message': '批量锁定必须提供有效的订单 ID'})
+    lock_order_ids = list(dict.fromkeys(order_id.strip() for order_id in lock_order_ids))
+    if not items and not grades and not lock_order_ids:
+        raise HTTPException(422, detail={'code':'POOL_ITEMS_REQUIRED','message':'至少提供一条计划池维护记录或勾选待锁定订单'})
     if grades:
         if not has_permission(db, user['sub'], 'MASTER_DATA_WRITE'):
             raise HTTPException(403, detail={'code':'PERMISSION_DENIED','message':'没有维护客户等级的权限'})
@@ -587,7 +690,8 @@ def edit_pool(payload: dict, db: Session=Depends(get_db), user=Depends(require_p
         changed += result.rowcount
         if result.rowcount:
             db.execute(text("insert into t_aud_log_operation_log (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_after_data,c_result_status) values (:log,:user,'POOL_EDIT','production_order',:id,cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':order_id,'after':json.dumps({'sequence':item.get('sequence',index),'urgent':bool(item.get('urgent',False))})})
-    db.commit(); return {'updated':changed,'total':len(items),'status':'saved'}
+    locked_ids = _lock_pool_selection(db, user['sub'], lock_order_ids) if lock_order_ids else []
+    db.commit(); return {'updated':changed,'total':len(items),'status':'saved','lockedOrderIds':locked_ids}
 
 def _normalize_specification(value: str | None) -> str | None:
     if value in (None, ''): return None

@@ -148,7 +148,6 @@
 @media(max-width:1100px){.engine-toolbar-actions{width:100%;margin-left:0;justify-content:flex-start}.engine-op-toolbar{grid-template-columns:1fr}.engine-op-toolbar>label{width:100%}}
 
 /* Route readiness action: let planners jump directly to the missing takt. */
-.engine-route-fix{position:fixed;inset:0;z-index:91;display:grid;place-items:center;background:#10223f70;opacity:0;visibility:hidden;transition:.2s}.engine-route-fix.show{opacity:1;visibility:visible}.engine-route-fix>section{width:min(560px,calc(100vw - 32px));background:#fff;border-radius:10px;box-shadow:0 22px 60px #0a1b3a35;overflow:hidden}.engine-route-fix header{display:flex;align-items:flex-start;gap:12px;padding:20px 22px 15px;border-bottom:1px solid var(--line)}.engine-route-fix header>div{flex:1}.engine-route-fix h3,.engine-route-fix p{margin:0}.engine-route-fix header p{margin-top:6px;color:var(--muted);line-height:1.5}.engine-route-fix header>button{border:0;background:transparent;color:#718097;font-size:23px;line-height:1;cursor:pointer}.engine-route-fix-body{padding:16px 22px 20px}.engine-route-fix-order{padding:10px 12px;border:1px solid #d9e5f5;border-radius:6px;background:#f5f9ff;color:#285ea8;font-size:12px;font-weight:600;word-break:break-all}.engine-route-fix ul{list-style:none;margin:12px 0 0;padding:0;border:1px solid var(--line);border-radius:6px;max-height:230px;overflow:auto}.engine-route-fix li{display:flex;align-items:center;gap:12px;padding:10px 12px;border-bottom:1px solid var(--line)}.engine-route-fix li:last-child{border-bottom:0}.engine-route-fix li b{min-width:110px}.engine-route-fix li span{color:#77869a;font-size:12px}.engine-route-fix-note{margin-top:12px!important;color:#65758d;font-size:12px;line-height:1.6}.engine-route-fix footer{display:flex;justify-content:flex-end;gap:9px;padding:14px 22px;border-top:1px solid var(--line)}
 
 /* 订单字段随可用宽度调整，交期、状态和操作列保留可读宽度。 */
 .app:has(#engine.show){min-width:0}
@@ -332,3 +331,29 @@
 .engine-run-card header #engineRunClose { margin-inline-start: auto; flex-shrink: 0; }
 .engine-run-card header #engineRunClose[hidden] { display: none; }
 .engine-run-card li.error { height: auto; min-height: 49px; padding-block: 8px; }
+.engine-run-card { max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); overflow-y: auto; }
+#engineIssueEntry[hidden], #engineIssueTracker[hidden] { display:none; }
+#engineIssueEntry { margin-inline-start:8px; }
+#engineIssueDialog { width:min(640px, calc(100vw - 32px)); max-height:min(78vh, 780px); padding:0; border:1px solid var(--line); border-radius:10px; color:var(--text); background:white; box-shadow:0 20px 64px #142b4838; }
+#engineIssueDialog[open] { display:flex; flex-direction:column; }
+#engineIssueDialog::backdrop { background:#10223f70; }
+#engineIssueDialog header, #engineIssueDialog footer { display:flex; align-items:center; gap:10px; padding:16px 20px; }
+#engineIssueDialog header { justify-content:space-between; border-bottom:1px solid var(--line); }
+#engineIssueDialog h2, #engineIssueDialog h3, #engineIssueDialog p { margin:0; }
+#engineIssueDialog h2 { font-size:17px; }
+#engineIssueDialog p, .engine-issue-context { margin-top:5px; font-size:13px; color:var(--muted); }
+.engine-issue-close { border:0; background:transparent; font-size:23px; cursor:pointer; }
+#engineIssueList { overflow:auto; min-height:0; padding-inline:20px; }
+#engineIssueList article { padding:14px 0; overflow-wrap:anywhere; }
+#engineIssueList article + article, #engineIssueDialog footer { border-top:1px solid var(--line); }
+#engineIssueList h3 { font-size:14px; line-height:1.5; }
+#engineIssueList small { display:block; margin-top:4px; color:#92611f; }
+.engine-issue-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:9px; }
+.engine-issue-actions button { white-space:normal; height:auto; min-height:28px; text-align:left; }
+#engineIssueDialog footer { flex-wrap:wrap; justify-content:flex-end; }
+#engineIssueStatus { margin-right:auto; font-size:12px; color:#8b5424; }
+#engineIssueTracker { position:fixed; left:12px; bottom:14px; z-index:260; max-width:min(390px,calc(100vw - 24px)); padding:10px 12px; display:flex; align-items:center; gap:12px; border:1px solid #abc8ed; border-radius:8px; background:white; box-shadow:0 3px 18px #233b6026; }
+#engineIssueTracker div { min-width:0; }
+#engineIssueTracker b, #engineIssueTracker small { display:block; font-size:13px; }
+#engineIssueTracker small { color:var(--muted); margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#engineIssueTracker button { flex-shrink:0; }

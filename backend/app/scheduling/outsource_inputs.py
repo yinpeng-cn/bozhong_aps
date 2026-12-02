@@ -13,7 +13,7 @@ OUTSIDE_MODES = ('可委外', '必须委外')
 RECEIVED = ('已回厂验收', '已完成')
 
 
-def load_order_policies(db, order_ids):
+def load_order_policies(db, order_ids, *, lock_routes=True):
     if not order_ids:
         return {}
     # Variants and older outsourcing records use the plan pool's display number.
@@ -39,7 +39,7 @@ def load_order_policies(db, order_ids):
             else r.c_route_status='active' and (r.c_product_id=o.c_product_id or exists (
                 select 1 from t_mst_product_product p where o.c_product_id in (p.c_product_id,p.c_product_code)
                 and r.c_product_id in (p.c_product_id,p.c_product_code))) end
-        order by r.c_route_version desc,r.c_route_id limit 1 for share of r
+        order by r.c_route_version desc,r.c_route_id limit 1 {"for share of r" if lock_routes else ""}
       ) r on true where o.c_order_id=any(:ids)"""), {'ids': list(order_ids)}).mappings()
     policies = {}
     aliases = {}
@@ -142,8 +142,8 @@ def process_policy(policy, name, code, original=None, saved_route=None):
     policy = policy or {}
     fact = policy.get('commitments', {}).get(name) or policy.get('commitments', {}).get(code)
     if policy.get('locked') and isinstance(saved_route, dict) and 'routeConstraints' in saved_route:
-        return dict(saved_route['routeConstraints']), fact
-    constraints = dict(original or {})
+        return {**saved_route['routeConstraints'], 'toolingOptional': True}, fact
+    constraints = {**(original or {}), 'toolingOptional': True}
     takt = policy.get('takt', {})
     constraints.update(route_step_timing(takt.get(code, takt.get(name))))
     if 'processPrepMinutes' not in constraints and (constraints.get('ratePerHour') or constraints.get('setupMinutes')):
@@ -166,10 +166,13 @@ def process_policy(policy, name, code, original=None, saved_route=None):
         if str(devices.get('preferred') or '').strip():
             constraints['preferredResource'] = str(devices['preferred']).strip().split()[0]
     tools = configured('tools')
-    if isinstance(tools, list):
-        for key in ('toolCodes','tool_ids','toolGroups','tool_groups'):
+    if isinstance(tools, (list, dict)):
+        for key in ('toolIds','toolCodes','tool_ids','toolGroups','tool_groups'):
             constraints.pop(key, None)
-        constraints.update(toolIds=list(dict.fromkeys(tools)), explicitTooling=True)
+        keys = tools if isinstance(tools, list) else tools.get('toolIds') or []
+        constraints.update(toolIds=list(dict.fromkeys(keys)), explicitTooling=True)
+        if isinstance(tools, dict) and tools.get('toolGroups'):
+            constraints['toolGroups'] = tools['toolGroups']
     rule = configured('rules') or constraints.get('outsourceRule')
     if rule:
         rule = dict(rule)

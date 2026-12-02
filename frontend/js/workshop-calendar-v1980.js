@@ -462,5 +462,13 @@
   window.addEventListener('bz:login-success',loadBackendCalendar);
   window.addEventListener('bz:backend-refresh',loadBackendCalendar);
   if(window.localStorage.getItem('bz.accessToken')) loadBackendCalendar();
-  window.BZCalendarPage=Object.freeze({setPanel,render:renderCurrent,applyAdjustmentOvertime,syncAdjustmentCalendarFromRuntime,addAdjustmentCalendarLog});
+  async function openWorkshop(code){
+    if(code && !workshops.includes(code))await loadBackendCalendar();
+    if(!$('calendar')?.classList.contains('show'))return false;
+    if(code && !workshops.includes(code))throw new Error('未找到该车间日历，请重新校验');
+    if(code){state.workshop=code;state.selected.clear();$('calendarWorkshopFilter').value=code;}
+    setPanel('calendar');
+    return true;
+  }
+  window.BZCalendarPage=Object.freeze({setPanel,openWorkshop,render:renderCurrent,applyAdjustmentOvertime,syncAdjustmentCalendarFromRuntime,addAdjustmentCalendarLog});
 })();

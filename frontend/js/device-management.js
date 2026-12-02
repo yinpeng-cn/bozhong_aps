@@ -116,7 +116,7 @@ document.addEventListener('keydown', function(e){
           const processes=bindings.length?bindings.map(binding=>binding.processName||binding.processCode):processCodes.map(processNameForCode);
           const processPriorities={...(cap.processPriorities||{})};
           bindings.forEach(binding=>{processPriorities[binding.processCode]=Number(binding.priority)||0});
-          return {code:row.c_resource_code||row.c_resource_id,name:row.c_resource_name,status:row.c_resource_status==='offline'?'关机':row.c_resource_status==='maintenance'?'维修':'开机',line:row.c_workshop_code||'',processes,processCodes,processPriorities,routeProcessAliases:cap.routeProcessAliases,processBindings:bindings.map(binding=>({...binding,bindingData:binding.bindingData||binding.j_binding_data||{}})),workshopBindingStatus:row.workshopBindingStatus,workArea:cap.workArea||'',concurrentAllowed:cap.concurrentAllowed!==false,compatibleDevices:cap.compatibleDevices||[],shop:row.c_workshop_code||'',range:cap.range||'',capacity:cap.capacity||'',changeover:cap.changeover||0,dimensionRange:cap.dimensionRange||cap.sizeRange||{},load:cap.load||0,sourceSystem:cap.simulated?'APS模拟资源':(row.sourceSystem||'APS本地配置'),sourceUpdateTime:row.sourceUpdateTime||row.d_source_update_time||null};
+          return {id:row.c_resource_id,code:row.c_resource_code||row.c_resource_id,name:row.c_resource_name,status:row.c_resource_status==='offline'?'关机':row.c_resource_status==='maintenance'?'维修':'开机',line:row.c_workshop_code||'',processes,processCodes,processPriorities,routeProcessAliases:cap.routeProcessAliases,processBindings:bindings.map(binding=>({...binding,bindingData:binding.bindingData||binding.j_binding_data||{}})),workshopBindingStatus:row.workshopBindingStatus,workArea:cap.workArea||'',concurrentAllowed:cap.concurrentAllowed!==false,compatibleDevices:cap.compatibleDevices||[],shop:row.c_workshop_code||'',range:cap.range||'',capacity:cap.capacity||'',changeover:cap.changeover||0,dimensionRange:cap.dimensionRange||cap.sizeRange||{},load:cap.load||0,sourceSystem:cap.simulated?'APS模拟资源':(row.sourceSystem||'APS本地配置'),sourceUpdateTime:row.sourceUpdateTime||row.d_source_update_time||null};
         });
         if(rows.length){
           devices.splice(0,devices.length,...rows);
@@ -1215,6 +1215,43 @@ document.addEventListener('keydown', function(e){
       setTimeout(()=>$('#bindingStandardTakt')?.focus(),0);
     }
 
+    async function openDeviceConfiguration(target) {
+      await hydrateBackendDevices(true);
+      if (!$('#device.show')) return false;
+      const code = target.processCode;
+      const openBinding = item => {
+        const bindingCode = target.bindingProcessCode || bindingCodeForRoute(item, code) || code;
+        openProcessBindingDrawer(item, processNameForCode(bindingCode), bindingCode);
+      };
+      if (target.id || target.code) {
+        const item = devices.find(item => item.id === target.id || item.code === (target.code || target.id));
+        if (!item) throw new Error('该机台已移出设备台账，请重新校验');
+        if (target.tab === 'takt' && code) openBinding(item);
+        else openSingleEditDrawer(item);
+      } else {
+        if (!code) throw new Error('缺少工序编码，无法绑定机台');
+        currentDrawerMode = 'select-process-device';
+        currentEditCodes = [];
+        $('#deviceDrawer').classList.add('full-width');
+        $('#drawerContent').className = 'drawer-form-card';
+        $('#drawerContent').innerHTML = `<div class="drawer-field full"><label class="drawer-label" for="repairProcessDevice">为 ${escapeHtml(target.processName || code)} 选择机台</label>
+          <select class="drawer-select" id="repairProcessDevice"><option value="">请选择机台</option>${devices.map(item => `<option value="${escapeHtml(item.code)}">${escapeHtml(item.name)} · ${escapeHtml(item.code)}</option>`).join('')}</select></div>
+          <button type="button" class="outline" id="repairAddDevice">新增设备</button>`;
+        $('#repairProcessDevice').onchange = event => {
+          const item = devices.find(device => device.code === event.target.value);
+          if (item) openBinding(item);
+        };
+        $('#repairAddDevice').onclick = () => {
+          openAddDrawer();
+          const option = $$('#drawerProcesses input[type="checkbox"]').find(input => input.value === code);
+          if (option && !option.checked) option.click();
+        };
+        openDrawerPanel('配置工序机台', false);
+      }
+      return true;
+    }
+    window.BZDevicePage = {openConfiguration: openDeviceConfiguration};
+
     function getNextDeviceCode() {
       const maxNo = devices.reduce((max, item) => {
         const match = String(item.code || '').match(/^EQ(\d+)$/);
@@ -1391,8 +1428,8 @@ document.addEventListener('keydown', function(e){
           const binding=(item.processBindings||[]).find(x=>x.processCode===currentProcessBindingEdit.processCode);
           if(binding)Object.assign(binding,{standardTakt:result.standardTakt??payload.standardTakt,taktUnit:result.taktUnit||payload.taktUnit,prepMinutes:result.prepMinutes??payload.prepMinutes});
           if(binding)binding.bindingData={...binding.bindingData,processWaitHours:result.processWaitHours??waitHours};
-          await hydrateBackendDevices(true);
-          showToast('设备工艺参数已保存','success');closeDrawer();
+          closeDrawer();showToast('设备工艺参数已保存','success');
+          await hydrateBackendDevices();
         }catch(error){showToast(error.message||'设备工艺参数保存失败','warn')}
         return;
       }

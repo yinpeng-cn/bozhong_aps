@@ -194,10 +194,11 @@ class K3Client:
     def headers(self) -> dict:
         return {"Content-Type": "text/json", "kdservice-sessionid": self.sid}
 
-    def query(self, form_id: str, fields: str, filters: list | str | None = None, limit: int = 100) -> list:
+    def query(self, form_id: str, fields: str, filters: list | str | None = None, limit: int = 100,
+              *, start_row: int = 0, order_by: str = "FID DESC") -> list:
         if not self.sid:
             self.login()
-        payload = {"FormId": form_id, "FieldKeys": fields, "FilterString": filters or [], "OrderString": "FID DESC", "TopRowCount": 0, "StartRow": 0, "Limit": limit}
+        payload = {"FormId": form_id, "FieldKeys": fields, "FilterString": filters or [], "OrderString": order_by, "TopRowCount": 0, "StartRow": start_row, "Limit": limit}
         result = self._post(
             "Kingdee.BOS.WebApi.ServicesStub.DynamicFormService.ExecuteBillQuery.common.kdsvc",
             {"ap0": json.dumps(payload, ensure_ascii=False), "ap1": "", "ap2": "", "ap3": ""},
@@ -210,7 +211,9 @@ class K3Client:
         if isinstance(result, list) and result and isinstance(result[0], dict) and "Result" in result[0]:
             status = result[0].get("Result", {}).get("ResponseStatus", {})
             raise K3Error(status.get("Errors", [{}])[0].get("Message", "K3 查询失败"))
-        return result if isinstance(result, list) else []
+        if not isinstance(result, list):
+            raise K3Error(f"K3 表单 {form_id} 返回无效的查询结果")
+        return result
 
     def view(self, form_id: str, params: dict) -> dict:
         if not self.sid:
@@ -485,23 +488,73 @@ def _bom_item(row: dict) -> dict:
 
 # PRD_MO 明细 FStatus 是业务状态；FDocumentStatus 只是单据审核状态。
 K3_MO_BUSINESS_STATUSES = {'1': '计划', '2': '计划确认', '3': '下达', '4': '开工', '5': '完工', '6': '结案', '7': '结算'}
-K3_MO_EXCLUDED_STATUSES = frozenset({'5', '6', '7', '完工', '已完工', '结案', '已结案', '结算', '已结算'})
+K3_MO_EXCLUDED_STATUSES = frozenset({'5', '6', '7', '完工', '已完工', '完成', '已完成', '结案', '已结案', '结算', '已结算'})
 # 以源单据类型编码筛选；编号及名称已用生产订单只读查询核对。
 K3_MO_BILL_TYPES = {'SCDD03_SYS': '直接入库-半成品普通生产', 'SCDD031_SYS': '直接入库-包装普通生产'}
 K3_MO_WINDOW_DAYS = 180
-K3_MO_ORDER_FILTER = "FBillType.FNumber IN ('SCDD03_SYS','SCDD031_SYS') AND FStatus NOT IN ('5','6','7') AND FQty >= 500"
+K3_MO_TYPE_QUANTITY_FILTER = "FBillType.FNumber IN ('SCDD03_SYS','SCDD031_SYS') AND FQty >= 500"
+K3_MO_ORDER_FILTER = f"{K3_MO_TYPE_QUANTITY_FILTER} AND FStatus NOT IN ('5','6','7')"
 
 
 def _mo_status(value) -> str:
     return str(value if value is not None else '').strip()
 
 
-def build_payload() -> dict:
+def terminal_order_updates(client: K3Client, order_from, order_until, source_time: str,
+                           active_order_ids: set[str] | None = None) -> list[dict]:
+    """Return status-only updates for rows removed by the active K3 filter."""
+    filters = f"{K3_MO_TYPE_QUANTITY_FILTER} AND FDate >= '{order_from}' AND FDate < '{order_until}'"
+    groups = {}
+    entry_ids = set()
+    page_size = 1000
+    start_row = 0
+    while True:
+        rows = client.query(
+            os.getenv("K3_FORM_MO", "PRD_MO"), "FID,FTreeEntity_FEntryId,FMaterialId.FNumber,FStatus",
+            filters, limit=page_size, start_row=start_row, order_by="FID DESC,FTreeEntity_FEntryId DESC",
+        )
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 4 or not row[0] or not row[1] or not _mo_status(row[3]):
+                raise K3Error('生产订单状态查询缺少明细 ID 或业务状态 FStatus')
+            entry_id = (str(row[0]), str(row[1]))
+            if entry_id in entry_ids:
+                raise K3Error('生产订单状态分页返回重复明细，保留现有计划池')
+            entry_ids.add(entry_id)
+            if row[2]:
+                groups.setdefault(f'{row[0]}-{row[2]}', []).append(_mo_status(row[3]))
+        if not rows:
+            break
+        start_row += len(rows)
+
+    # Repeated products share a legacy APS ID prefix. Only retire the terminal
+    # suffixes when the same batch includes every active sibling to refresh.
+    active_order_ids = active_order_ids or set()
+    updates = []
+    for order_id, statuses in groups.items():
+        terminal = [status for status in statuses if status in K3_MO_EXCLUDED_STATUSES]
+        if not terminal:
+            continue
+        active_count = len(statuses) - len(terminal)
+        if active_count and (order_id not in active_order_ids or any(
+            f'{order_id}-{number}' not in active_order_ids for number in range(2, active_count + 1)
+        )):
+            continue
+        for number, status in enumerate(terminal, start=active_count + 1):
+            updates.append({
+                'orderId': order_id if number == 1 else f'{order_id}-{number}',
+                'businessStatus': status,
+                'sourceUpdateTime': source_time,
+            })
+    return updates
+
+
+def build_payload(*, include_terminal_orders: bool = False) -> dict:
     started = datetime.now(ZoneInfo('Asia/Shanghai'))
     order_from = started.date() - timedelta(days=K3_MO_WINDOW_DAYS - 1)
     order_until = started.date() + timedelta(days=1)
     client = K3Client()
     max_rows = int(os.getenv("K3_MAX_ORDER_ROWS", "20"))
+    now = started.astimezone(timezone.utc).isoformat()
     order_rows = client.query(
         os.getenv("K3_FORM_MO", "PRD_MO"),
         "FID,FBillNo,FDate,FDocumentStatus,FMaterialId.FNumber,FMaterialId.FName,FQty,FPlanStartDate,FPlanFinishDate,FPrdOrgId.FNumber,FCustId.FNumber,FCustId.FName,FSaleOrderNo,FMaterialId.FSpecification,FStatus,FBillType.FNumber,FBillType.FName",
@@ -534,7 +587,6 @@ def build_payload() -> dict:
     excluded_status_counts: dict[str, int] = {}
     excluded_bill_type_count = 0
     excluded_quantity_count = 0
-    now = started.astimezone(timezone.utc).isoformat()
     for row, order_time in dated_orders:
         if len(row) < 15 or not _mo_status(row[14]):
             raise K3Error('生产订单缺少业务状态 FStatus，不能执行状态筛选')
@@ -620,6 +672,10 @@ def build_payload() -> dict:
             "materialReadyStatus": "UNKNOWN",
             "sourceUpdateTime": now,
         })
+
+    terminal_updates = terminal_order_updates(
+        client, order_from, order_until, now, {row['orderId'] for row in orders}
+    ) if include_terminal_orders else []
 
     # ENG_Route is the K3 manufacturing route master.  Query it once and
     # load the detailed route only for products represented by current orders.
@@ -823,12 +879,13 @@ def build_payload() -> dict:
     # orders in this batch and expose the skipped source documents in the
     # diagnostics so Node-RED/APS can report the data-quality gap.
     process_count = sum(len(route.get("processes") or []) for route in routes)
-    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
+    return {"sourceUpdatedAt": now, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders + terminal_updates, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders), "terminalUpdates": len(terminal_updates)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        if urlparse(self.path).path not in {"/api/aps/production/full", "/api/aps/production/incremental"}:
+        path = urlparse(self.path).path
+        if path not in {"/api/aps/production/full", "/api/aps/production/incremental"}:
             self.send_error(404)
             return
         if not _source_request_authorized(self.headers.get("Authorization")):
@@ -844,7 +901,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         try:
-            payload = build_payload()
+            payload = build_payload(include_terminal_orders=path.endswith("/incremental"))
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")

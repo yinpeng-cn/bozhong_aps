@@ -156,3 +156,9 @@
 .route-process-editor button:disabled{opacity:.35;cursor:default}
 #routeProcessAdd{margin-top:10px}
 .variant-order-picker{max-height:300px;overflow:auto}
+
+.optional-tool-table{min-width:580px}
+.optional-tool-table th:nth-child(3){width:auto}
+.optional-tool-table th:nth-child(6){width:86px}
+.optional-tool-table select[multiple]{height:auto;min-height:60px}
+.process-tool-multiselect-help{display:block;margin-top:3px;color:#617187}

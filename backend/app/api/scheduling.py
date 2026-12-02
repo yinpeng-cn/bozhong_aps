@@ -20,7 +20,9 @@ from app.services.ids import new_id
 from app.services.adoption_baseline import current_adoption_baseline, save_adoption_baseline, lock_adoption_state, require_current_baseline, lock_plan_writer
 from app.services.customer_grade import current_customer_grade
 from app.scheduling.work_details import schedule_details, valid_schedule_details
-from app.scheduling.constraint_model import ConstraintService, default_tool_changeover_minutes, resolve_transition_minutes, load_tool_instances, eligible_tool_instances, tooling_requirements
+from app.scheduling.constraint_model import ConstraintService, default_tool_changeover_minutes, resolve_transition_minutes, describe_tooling_conflicts
+from app.scheduling.configuration_diagnostics import ConfigurationDiagnostics, formal_tooling_issues, missing_route_issue, process_target, tooling_issue
+from app.scheduling.outsource_capacity import assess_outsource
 from app.scheduling.transition_lookup import TransitionLookup
 from app.scheduling.snapshot_builder import build_planning_snapshot
 from app.scheduling.planning_models import scenario_policy
@@ -155,6 +157,7 @@ def schedule_readiness(
     order_ids: list[str] = Query(..., min_length=1),
     db: Session = Depends(get_db),
     user=Depends(require_permission('SCHEDULE_RUN', action='read')),
+    formal_task_ids: Annotated[list[str] | None, Query()] = None,
 ):
     """Validate the cheap, deterministic prerequisites before starting CP-SAT.
 
@@ -170,19 +173,23 @@ def schedule_readiness(
         raise HTTPException(422, detail={'code': 'ORDER_IDS_REQUIRED', 'message': '至少选择一条待排产订单'})
 
     policy_ids = db.execute(text('select c_order_id from t_ord_base_production_order where c_order_id=any(:ids) or c_order_no=any(:ids)'), {'ids':requested}).scalars().all()
-    policies = load_order_policies(db, policy_ids)
-    bindings = device_bindings(db)
+    policies = load_order_policies(db, policy_ids, lock_routes=False)
+    progress_rows = db.execute(text("""select coalesce(e.c_order_id,t.c_order_id) as order_id,
+            coalesce(e.c_order_process_id,t.c_order_process_id) as process_id,sum(e.n_report_quantity) as actual
+        from t_mes_actual_execution e left join t_aps_task_schedule_task t on t.c_task_id=e.c_task_id
+        where coalesce(e.c_order_id,t.c_order_id)=any(:ids) and e.c_event_type in ('report','completed')
+        group by 1,2"""), {'ids': policy_ids}).mappings()
+    progress = {(r['order_id'], r['process_id']): r['actual'] or 0 for r in progress_rows}
+    max_lead = ((datetime.max.date() - datetime.now(timezone.utc).date()).days - 2) * 1440
+    diagnostics = None
     items = []
-    available_resources = None
-    tool_instances = None
-    capacity = ConstraintService(db, datetime.now(timezone.utc), 1)
     for order_id in requested:
         order = db.execute(text('''select c_order_id,c_order_no,c_route_id,c_route_code,c_product_id,c_specification,
-                n_order_quantity,c_material_ready_status,b_locked,c_order_status
+                n_order_quantity,c_material_ready_status,b_locked,c_order_status,b_source_excluded
             from t_ord_base_production_order
             where c_order_id=:id or c_order_no=:id
             limit 1'''), {'id': order_id}).mappings().first()
-        item = {'orderId': order_id, 'ready': False, 'missingProcesses': []}
+        item = {'orderId': order_id, 'ready': False, 'missingProcesses': [], 'configIssues': []}
         if not order:
             item.update({'reasonCode': 'ORDER_NOT_FOUND', 'reason': '订单不存在'})
             items.append(item)
@@ -192,14 +199,14 @@ def schedule_readiness(
             'routeVariant':policy.get('variant'), 'effectiveRouteId':policy.get('effectiveRoute'),
             'orderId': order['c_order_id'],
             'orderNo': order['c_order_no'],
-            'routeId': order.get('c_route_id'),
-            'routeCode': order.get('c_route_code'),
+            'routeId': policy.get('route') or order.get('c_route_id'),
+            'routeCode': order.get('c_route_code'), 'productId': order.get('c_product_id'),
         })
         if not order['b_locked']:
             item.update({'reasonCode': 'ORDER_NOT_LOCKED', 'reason': '订单尚未锁定'})
             items.append(item)
             continue
-        if str(order.get('c_order_status') or '').lower() in {'scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded'}:
+        if order['b_source_excluded'] or str(order.get('c_order_status') or '').lower() in {'scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded'}:
             item.update({'reasonCode': 'ORDER_STATE_BLOCKED', 'reason': '订单已进入执行链路，不能重复排产'})
             items.append(item)
             continue
@@ -214,75 +221,64 @@ def schedule_readiness(
 
         process_rows = effective_order_steps(db, order['c_order_id'], policies.get(order['c_order_id']))
         if not process_rows:
-            item.update({'reasonCode': 'ROUTE_DATA_MISSING', 'reason': '没有完整工艺路线，不能排产'})
+            issue = missing_route_issue(policy.get('route'))
+            item.update(reasonCode=issue['code'], reason=issue['message'], configIssues=[issue])
             items.append(item)
             continue
-        missing, unavailable = [], []
+        if diagnostics is None:
+            diagnostics = ConfigurationDiagnostics(db)
         for row in process_rows:
-            code = row.get('c_process_code')
             saved = row.get('saved_route') or {}
-            constraints, commitment = process_policy(policies.get(order['c_order_id']), row.get('c_process_name'),
-                                                     code, row.get('j_process_constraints'), saved)
-            if outside_allowed(constraints) or commitment:
+            code, name = row.get('c_process_code'), row.get('c_process_name')
+            constraints, commitment = process_policy(policy, name, code, row.get('j_process_constraints'), saved)
+            planned = float(row.get('n_planned_quantity') or order['n_order_quantity'])
+            key = (order['c_order_id'], row.get('c_order_process_id'))
+            remaining = remaining_to_schedule(planned, progress.get(key, 0), key in progress)
+            if remaining <= 0:
                 continue
-            needs_device_takt = not (float(saved.get('routeStandardMinutes', row.get('n_standard_duration')) or 0) > 0
-                                     or constraints.get('ratePerHour'))
-            has_tool_rule = constraints.get('explicitTooling') and bool(constraints.get('toolIds'))
-            if not (needs_device_takt or constraints.get('resourceListRequired') or
-                    constraints.get('excludedResources') or has_tool_rule):
-                continue
-            if available_resources is None:
-                available_resources = capacity.resources()
-            operation = {'process_code':code, 'process_name':row.get('c_process_name'),
-                         'specification':order.get('c_specification'), 'constraints':constraints}
-            candidates = capacity.candidate_resources(operation, order.get('c_product_id'), available_resources)
-            if not candidates:
-                unavailable.append(('RESOURCE_CAPABILITY_MISMATCH', row, '没有符合设备规则的可用设备'))
-                continue
-            if needs_device_takt:
-                device_minutes, _ = device_times(bindings.get(code, []), 1, constraints)
-                candidates = [device for device in candidates if
-                              device['c_resource_id'] in device_minutes or device['c_resource_code'] in device_minutes]
-                if not candidates:
-                    missing.append({'processId':row.get('c_order_process_id') or row.get('c_process_id'),
-                                    'processCode':code,'processName':row.get('c_process_name')})
+            standard = saved.get('routeStandardMinutes', row.get('n_standard_duration'))
+            for quantity, part in committed_parts(remaining, constraints, commitment):
+                rule = part.get('outsourceRule') or {}
+                lot, error = assess_outsource(rule, {'process_code': code}, quantity, max_lead)
+                if lot:
                     continue
-            if has_tool_rule:
-                if tool_instances is None:
-                    tool_instances = load_tool_instances(db)
-                required, _ = tooling_requirements(operation)
-                tools = {key:tool_instances[key] for key in required if key in tool_instances}
-                for device in candidates:
-                    scoped = eligible_tool_instances(db, tools, {**operation, 'product_id':order.get('c_product_id'),
-                        'workshop_code':device['c_workshop_code'],'resource_code':device['c_resource_code'],
-                        'resource_id':device['c_resource_id']})
-                    if all(scoped.get(key) for key in required):
-                        break
-                else:
-                    unavailable.append(('TOOLING_UNAVAILABLE', row, '没有可同时满足该工序指定工装的设备与实例'))
-        if missing:
-            labels = '、'.join(f"{row.get('processName') or row.get('processCode') or '未命名'}（{row.get('processCode') or '无编码'}）" for row in missing)
-            item.update({
-                'reasonCode': 'ROUTE_DURATION_MISSING',
-                'reason': f'工艺路线缺少有效标准工时：{labels}',
-                'missingProcesses': missing,
-            })
-        elif unavailable:
-            reason, row, label = unavailable[0]
-            item.update(reasonCode=reason, reason=f"{row['c_process_name'] or row['c_process_code']}：{label}",
-                        missingProcesses=[{'processCode':r['c_process_code'],'processName':r['c_process_name']}
-                                          for _,r,_ in unavailable])
-        else:
-            item['ready'] = True
+                if error and rule.get('mode') != '可委外':
+                    process = {'processId': row.get('c_process_id'), 'processCode': code, 'processName': name}
+                    item['configIssues'].append({**process, 'code': error[0], 'message': error[1],
+                                                 'targets': [process_target(process, 'outsource')]})
+                    continue
+                issues, tools = diagnostics.process_issues(row, order, part, standard)
+                item['configIssues'].extend(issues)
+                if tools:
+                    for tool in tools:
+                        tool.update(orderId=item['orderId'], orderNo=item['orderNo'], productId=item['productId'])
+                    item.setdefault('toolingConflicts', []).extend(tools)
         items.append(item)
 
+    describe_tooling_conflicts(db, [issue for item in items for issue in item.get('toolingConflicts', [])])
+    for item in items:
+        if item.get('reasonCode'):
+            continue
+        issues = item['configIssues']
+        issues.extend(tooling_issue(tool) for tool in item.get('toolingConflicts', []))
+        blocking = [issue for issue in issues if issue.get('required', True)]
+        item['ready'] = not blocking
+        if blocking:
+            first = blocking[0]
+            label = first.get('processName') or first.get('processCode')
+            item.update(reasonCode=first['code'], reason=f"{label}：{first['message']}" if label else first['message'])
+            by_step = {(v.get('processId'), v.get('processCode')): v for v in blocking}
+            item['missingProcesses'] = [{key: v.get(key) for key in ('processId', 'processCode', 'processName')}
+                                        for v in by_step.values()]
     blocked = [item for item in items if not item.get('ready')]
-    return {'ready': not blocked, 'items': items, 'blocked': blocked}
+    formal_issues = formal_tooling_issues(db, list(dict.fromkeys(formal_task_ids or [])))
+    return {'ready': not blocked and not formal_issues, 'items': items, 'blocked': blocked,
+            'formalToolingIssues': formal_issues}
 
 @router.post('/schedule-runs')
 def schedule(body: ScheduleRunRequest, db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_RUN'))):
     return run_schedule(db,body.order_ids,body.rule_version_id,body.algorithm_mode,user['sub'],
-                        pending_only=body.pending_only)
+                        pending_only=body.pending_only,source_version_id=body.source_version_id)
 
 @router.get('/schedule-versions')
 def versions(

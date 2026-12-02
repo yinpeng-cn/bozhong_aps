@@ -10,7 +10,6 @@ from app.api.scheduling import router as scheduling_router
 from app.api.risk import router as risk_router
 from app.api.integration import router as integration_router
 from app.api.master import router as master_router
-from app.api.evaluations import router as evaluations_router
 from app.api.adjustments import router as adjustments_router
 from app.api.tooling import router as tooling_router
 from app.api.integration_sync import router as integration_sync_router
@@ -39,7 +38,6 @@ app.include_router(scheduling_router, prefix=settings.api_prefix)
 app.include_router(risk_router, prefix=settings.api_prefix)
 app.include_router(integration_router, prefix=settings.api_prefix)
 app.include_router(master_router, prefix=settings.api_prefix)
-app.include_router(evaluations_router, prefix=settings.api_prefix)
 app.include_router(adjustments_router, prefix=settings.api_prefix)
 app.include_router(tooling_router, prefix=settings.api_prefix)
 app.include_router(integration_sync_router, prefix=settings.api_prefix)

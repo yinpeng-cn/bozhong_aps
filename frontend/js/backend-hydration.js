@@ -175,8 +175,9 @@
     return code === expected || label === expected || aliases.some(alias => code.includes(permissionNorm(alias)) || label.includes(permissionNorm(alias)));
   };
   const permissionColumns = catalog => {
-    const source = permissionList(catalog, ['permissions','catalog','columns']);
-    const columns = defaultPermissionColumns.map(defaultColumn => {
+    const source = permissionList(catalog, ['permissions','catalog','columns'])
+      .filter(item => window.promiseUI?.run || !/^(evaluation_|promise_rule$)/i.test(permissionCode(item)));
+    const columns = defaultPermissionColumns.filter(column => window.promiseUI?.run || column.group !== 'promiserule').map(defaultColumn => {
       const matches = source.filter(item => permissionColumnMatches(defaultColumn, item));
       const found = matches[0];
       return found ? {...defaultColumn, code: permissionCode(found) || defaultColumn.code, label: defaultColumn.label, codes: matches.map(permissionCode).filter(Boolean)} : {...defaultColumn, codes:[defaultColumn.code]};
@@ -622,7 +623,7 @@
       }
       if (!document.querySelector('#risk.show')) await poolLoad;
       if (!isCurrent()) return;
-      const evaluationPromise = api().evaluations();
+      const evaluationPromise = window.promiseUI?.run ? api().evaluations() : Promise.resolve({items: []});
       const permissionDetailPromise = Promise.allSettled([
         typeof api().permissionCatalog === 'function' ? api().permissionCatalog() : Promise.resolve({}),
         typeof api().roles === 'function' ? api().roles({include_permissions:'true'}) : Promise.resolve({}),

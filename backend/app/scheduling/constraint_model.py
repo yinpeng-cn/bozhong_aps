@@ -25,18 +25,21 @@ def as_constraints(value):
             return {}
     return {}
 
+def optional_route_tooling(constraints):
+    """Older route-editor snapshots used explicitTooling for the same configured list."""
+    c = as_constraints(constraints)
+    return bool(c.get('toolingOptional') or c.get('explicitTooling'))
+
+
 def tooling_keys(operation):
     c = as_constraints(operation.get('constraints') or operation.get('_constraints'))
-    # 统一模型在完成 OR 工装选择后会把实际实例放到操作顶层；
-    # 兼容快照内嵌 constraints 的旧格式，确保矩阵按最终实例匹配。
-    selected = (
-        operation.get('selectedToolInstances')
-        or operation.get('selected_tool_instances')
-        or c.get('selectedToolInstances')
-        or c.get('selected_tool_instances')
-    )
+    selected = (operation.get('selectedToolInstances') or operation.get('selected_tool_instances')
+                or c.get('selectedToolInstances') or c.get('selected_tool_instances'))
     if selected:
         return {str(x) for x in selected}
+    # An unassigned optional tool does not incur a changeover.
+    if optional_route_tooling(c):
+        return set()
     values = c.get('toolIds') or c.get('toolCodes') or c.get('tool_ids') or []
     return {str(x) for x in values}
 
@@ -55,11 +58,60 @@ def tooling_requirements(operation, process_bindings=None):
                 groups.append(values)
         else:
             required.update(values)
-    if not required and not groups and process_bindings and not c.get('explicitTooling'):
+    if not required and not groups and process_bindings and not optional_route_tooling(c):
         process = operation.get('process_code') or operation.get('c_process_code')
         if bound_tools := process_bindings.get(str(process)):
             groups.append(bound_tools)
     return required, groups
+
+
+def matched_tool_groups(required, alternatives, eligible):
+    """Available physical instances for each individual tool or alternative group."""
+    groups = [{tool} for tool in sorted(required)] + list(alternatives)
+    return [{i for key in group for i in eligible.get(key, ())} for group in groups]
+
+
+def describe_tooling_conflicts(db, conflicts):
+    """Attach display names to tool keys, including unavailable master data."""
+    issues = [issue for issue in conflicts if issue.get('code') in ('TOOLING_UNAVAILABLE', 'FORMAL_TOOLING_FACTS_MISSING') and issue.get('toolIds')]
+    keys = sorted({key for issue in issues for key in issue['toolIds']})
+    if not keys:
+        return
+    rows = db.execute(text("""select r.c_tool_id,r.c_tool_code,r.c_tool_name,r.b_enabled,
+            null::text as c_tool_instance_id,null::text as c_instance_code
+        from t_mst_tooling_resource r where r.c_tool_id=any(:keys) or r.c_tool_code=any(:keys)
+        union all
+        select r.c_tool_id,r.c_tool_code,r.c_tool_name,r.b_enabled,i.c_tool_instance_id,i.c_instance_code
+        from t_mst_tooling_instance i join t_mst_tooling_resource r using (c_tool_id)
+        where i.c_tool_instance_id=any(:keys) or i.c_instance_code=any(:keys)"""), {'keys': keys}).mappings()
+    by_key = {}
+    for row in rows:
+        instance = row['c_instance_code']
+        detail = {'enabled': row.get('b_enabled'), 'toolId': row['c_tool_id'], 'name': row['c_tool_name'], 'code': row['c_tool_code'],
+                  'instanceId': row['c_tool_instance_id'], 'instanceCode': instance}
+        aliases = (row['c_tool_instance_id'], instance) if instance else (row['c_tool_id'], row['c_tool_code'])
+        for alias in aliases:
+            by_key[alias] = detail
+    for issue in issues:
+        details = [{'key': key, **by_key.get(key, {})} for key in issue['toolIds']]
+        labels = {}
+        for detail in details:
+            name, code = detail.get('name'), detail.get('code')
+            label = f'{name}（{code}）' if name and code and name != code else name or code or detail['key']
+            if detail.get('instanceCode'):
+                label += f" / 实例 {detail['instanceCode']}"
+            if detail.get('enabled') is False:
+                label += '（已停用，请在工艺中更换工装）'
+            detail['label'] = label
+            labels[detail['key']] = label
+        issue['toolDetails'] = details
+        if issue.get('toolGroups'):
+            groups = [list(dict.fromkeys(labels[key] for key in group)) for group in issue['toolGroups']]
+            description = '、'.join(f"（{' 或 '.join(group)}）" if len(group) > 1 else group[0] for group in groups)
+        else:
+            separator = ' 或 ' if issue.get('anyTool') else '、'
+            description = separator.join(dict.fromkeys(labels.values()))
+        issue['message'] += f'：{description}'
 
 
 # Older masters store the process list directly. Use the same fallback as the
@@ -114,9 +166,9 @@ def resource_dimension_matches(resource, operation):
     return True
 
 
-AVAILABLE_TOOL_SQL = """r.b_enabled=true and (r.j_extra_data->>'participatesInAps') is distinct from 'false'
-    and r.c_tool_status in ('available','ready','可用','正常','就绪','紧张')
-    and i.c_tool_status in ('available','ready','可用','正常','就绪')"""
+AVAILABLE_TOOL_MASTER_SQL = """r.b_enabled=true and (r.j_extra_data->>'participatesInAps') is distinct from 'false'
+    and r.c_tool_status in ('available','ready','可用','正常','就绪','紧张')"""
+AVAILABLE_TOOL_SQL = f"{AVAILABLE_TOOL_MASTER_SQL} and i.c_tool_status in ('available','ready','可用','正常','就绪')"
 
 
 def load_tool_instances(db, tooling_rows=None, started=None):
@@ -134,18 +186,25 @@ def load_tool_instances(db, tooling_rows=None, started=None):
     return result
 
 
-def eligible_tool_instances(db, tool_instances, operation):
-    """按实例级产品、工序和规格能力过滤工装候选。"""
-    ids = sorted({instance for values in tool_instances.values() for instance in values})
+def load_tool_eligibility_rows(db, ids):
     if not ids:
-        return {}
-    rows = db.execute(text("""select i.c_tool_instance_id,i.j_product_ids,i.j_process_codes,i.c_specification,
+        return []
+    return db.execute(text("""select i.c_tool_instance_id,i.j_product_ids,i.j_process_codes,i.c_specification,
         i.c_workshop_code,i.c_resource_code,r.c_workshop_code as master_workshop,r.j_extra_data,r.j_processes,
         coalesce((select jsonb_agg(b.c_process_code) from t_mst_tooling_process_binding b
           where b.c_tool_id=r.c_tool_id and b.c_status='active'),'[]'::jsonb) as bound_processes
         from t_mst_tooling_instance i join t_mst_tooling_resource r on r.c_tool_id=i.c_tool_id
         where i.c_tool_instance_id=any(:ids) and r.b_enabled=true
           and (r.j_extra_data->>'participatesInAps') is distinct from 'false'"""), {'ids': ids}).mappings().all()
+
+
+def eligible_tool_instances(db, tool_instances, operation, *, eligibility_rows=None):
+    """按实例级产品、工序和规格能力过滤工装候选。"""
+    if not tool_instances:
+        return {}
+    rows = eligibility_rows
+    if rows is None:
+        rows = load_tool_eligibility_rows(db, sorted({i for values in tool_instances.values() for i in values}))
     constraints = as_constraints(operation.get('constraints') or operation.get('_constraints'))
     product = operation.get('product_id') or operation.get('c_product_id')
     process = operation.get('process_code') or operation.get('c_process_code')
@@ -191,7 +250,7 @@ def eligible_tool_instances(db, tool_instances, operation):
 
 def possible_bound_tool_instances(db, tool_instances, process_bindings, operation, resource=None):
     """Protect possible occupancy of an older formal task lacking instance facts."""
-    if as_constraints(operation.get('constraints') or operation.get('_constraints')).get('explicitTooling'):
+    if optional_route_tooling(operation.get('constraints') or operation.get('_constraints')):
         return set()
     process = operation.get('process_code') or operation.get('c_process_code')
     candidates = {tool: tool_instances[tool] for tool in process_bindings.get(str(process), ())
@@ -611,6 +670,18 @@ class ConstraintService:
             if resource_capability_matches(resource, operation, product):
                 result.append(resource)
         return result
+
+    def production_candidates(self, operation, product_id, resources, *, fixed=False):
+        constraints = as_constraints(operation.get('constraints'))
+        rule = constraints.get('outsourceRule')
+        if rule and constraints.get('outsourceRequired'):
+            operation = {**operation, 'constraints': {**constraints, 'outsourceRequired': False}}
+        candidates = self.candidate_resources(operation, product_id, resources)
+        # An older explicit outsource-only equipment rule can still select its external machine.
+        if fixed or (not rule and constraints.get('outsourceRequired')):
+            return candidates
+        return [r for r in candidates if not any(as_constraints(r.get('j_capability_data')).get(k)
+                for k in ('outsource', 'isOutsource', 'outsourceCapable'))]
 
     def _calendar_key(self, resource):
         return (resource.get('c_resource_id') or resource.get('c_resource_code'),

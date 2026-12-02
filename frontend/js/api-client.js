@@ -29,6 +29,12 @@
       error.status = response.status;
       throw error;
     }
+    // Revalidate an open scheduling checklist only after a configuration write commits.
+    const method=(options.method || 'GET').toUpperCase();
+    if (['POST','PUT','PATCH','DELETE'].includes(method) && !path.endsWith('/preview') &&
+        /^\/(aps\/(resources|process-workshops|routes|tooling)|integration\/(calendar|erp\/calendar))(\/|$)/.test(path)) {
+      window.dispatchEvent(new CustomEvent('bz:schedule-config-saved'));
+    }
     return body;
   }
   window.BZApi = {
@@ -53,10 +59,11 @@
       return {...first, items: [ ...(first.items || []), ...pages.flatMap(page => page.items || []) ]};
     },
     evaluations: () => request('/aps/evaluations'),
-    schedule: (orderIds, ruleVersionId='rule-default', {pendingOnly=false}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly})}),
-    scheduleReadiness: (orderIds=[]) => {
+    schedule: (orderIds, ruleVersionId='rule-default', {pendingOnly=false,sourceVersionId=null}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly,source_version_id:sourceVersionId})}),
+    scheduleReadiness: (orderIds=[],formalTaskIds=[]) => {
       const query = new URLSearchParams();
       orderIds.forEach(id => query.append('order_ids', id));
+      formalTaskIds.forEach(id => query.append('formal_task_ids', id));
       return request(`/aps/schedule-readiness?${query}`);
     },
     versions: () => request('/aps/schedule-versions'),

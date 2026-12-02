@@ -275,8 +275,22 @@ def update_instance(instance_id: str, payload: dict, db: Session = Depends(get_d
     if not before: raise HTTPException(404, detail={'code':'INSTANCE_NOT_FOUND','message':'工装实例不存在'})
     master=db.execute(text('select * from t_mst_tooling_resource where c_tool_id=:id'), {'id':before['c_tool_id']}).mappings().one()
     workshop,codes=_instance_scope(db, master, payload, before)
-    payload={**payload, 'workshop':workshop, 'processCodes':codes}
-    saved = db.execute(text('''update t_mst_tooling_instance set c_tool_status=coalesce(:status,c_tool_status),c_workshop_code=coalesce(:workshop,c_workshop_code),c_resource_code=coalesce(:resource,c_resource_code),j_product_ids=coalesce(cast(:products as jsonb),j_product_ids),j_process_codes=coalesce(cast(:processes as jsonb),j_process_codes),c_specification=coalesce(:spec,c_specification),d_calibration_due_time=coalesce(:calibration,d_calibration_due_time),d_update_time=now() where c_tool_instance_id=:id returning *'''), {'id':instance_id,'status':payload.get('status'),'workshop':payload.get('workshop'),'resource':payload.get('resourceCode'),'products':json.dumps(payload['productIds']) if 'productIds' in payload else None,'processes':json.dumps(payload['processCodes']) if 'processCodes' in payload else None,'spec':payload.get('specification'),'calibration':payload.get('calibrationDueTime')}).mappings().one()
+    saved = db.execute(text("""
+        update t_mst_tooling_instance set c_tool_status=coalesce(:status,c_tool_status),
+            c_workshop_code=:workshop,
+            c_resource_code=case when :set_resource then :resource else c_resource_code end,
+            j_product_ids=coalesce(cast(:products as jsonb),j_product_ids),
+            j_process_codes=cast(:processes as jsonb),c_specification=coalesce(:spec,c_specification),
+            d_calibration_due_time=case when :set_calibration then cast(:calibration as timestamptz) else d_calibration_due_time end,
+            d_update_time=now()
+        where c_tool_instance_id=:id returning *
+    """), {
+        'id': instance_id, 'status': payload.get('status'), 'workshop': workshop,
+        'resource': payload.get('resourceCode'), 'set_resource': 'resourceCode' in payload,
+        'products': json.dumps(payload['productIds']) if 'productIds' in payload else None,
+        'processes': json.dumps(codes), 'spec': payload.get('specification'),
+        'calibration': payload.get('calibrationDueTime'), 'set_calibration': 'calibrationDueTime' in payload,
+    }).mappings().one()
     record_tool_change(db,user,'TOOLING_INSTANCE_UPDATE',before['c_tool_id'],before=before,after=saved); db.commit(); return {'instanceId':instance_id,'status':'updated'}
 
 def _active_tool_bindings(db, tool_ids):

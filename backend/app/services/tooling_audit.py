@@ -197,9 +197,13 @@ def change_summary(action, before, after, business_id=''):
 def resolve_tool_ids(db, keys):
     if not keys:
         return {}
-    rows = db.execute(text("""select c_tool_id,c_tool_code from t_mst_tooling_resource
-        where c_tool_id=any(:keys) or c_tool_code=any(:keys)"""), {'keys': list(keys)}).all()
-    return {**{code: tid for tid, code in rows}, **{tid: tid for tid, _ in rows}}
+    rows = db.execute(text("""select distinct on (ref) ref,c_tool_id from (
+            select c_tool_id as ref,c_tool_id,1 as priority from t_mst_tooling_resource where c_tool_id=any(:keys)
+            union all select c_tool_code,c_tool_id,2 from t_mst_tooling_resource where c_tool_code=any(:keys)
+            union all select c_tool_instance_id,c_tool_id,3 from t_mst_tooling_instance where c_tool_instance_id=any(:keys)
+            union all select c_instance_code,c_tool_id,4 from t_mst_tooling_instance where c_instance_code=any(:keys)
+        ) aliases order by ref,priority"""), {'keys': list(keys)}).all()
+    return dict(rows)
 
 
 def stored_tool_steps(db, route_id):
@@ -219,25 +223,23 @@ def route_tool_assignments(data):
         config = variant.get('config')
         configured = config.get('tools') if isinstance(config, dict) else None
         configured = configured if isinstance(configured, dict) else {}
-        steps = variant.get('processes', data.get('processes')) or []
         # Legacy configurations sometimes only stored a map of step names.
+        steps = variant.get('processes', data.get('processes')) or [{'processName': name} for name in configured]
         for step in steps:
             if not isinstance(step, dict):
                 continue
             code, name = step.get('processCode'), step.get('processName')
             tools = configured.get(code, configured.get(name))
-            if not isinstance(tools, list):
-                required, groups = tooling_requirements(step)
-                tools = required.union(*groups)
-            for key in tools:
+            if isinstance(tools, list):
+                constraints = {'toolIds': tools}
+            elif isinstance(tools, dict):
+                constraints = tools
+            else:
+                constraints = step.get('constraints')
+            required, groups = tooling_requirements({'constraints': constraints})
+            for key in required.union(*groups):
                 if isinstance(key, str) and key:
                     result[key].add(f'{label} · {name or code}')
-        if not steps:
-            for step, tools in configured.items():
-                if isinstance(tools, list):
-                    for key in tools:
-                        if isinstance(key, str) and key:
-                            result[key].add(f'{label} · {step}')
     return result
 
 

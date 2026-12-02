@@ -15,7 +15,8 @@ from .constraint_model import (
     ConstraintService, TRANSITION_FIELDS, tooling_keys,
     merge_intervals,
     as_constraints,
-    eligible_tool_instances,
+    describe_tooling_conflicts,
+    eligible_tool_instances, matched_tool_groups, optional_route_tooling,
     load_tool_instances,
     load_tool_process_bindings,
     possible_bound_tool_instances,
@@ -225,6 +226,27 @@ class UnifiedCPSATSolver:
         return facts['resource_id'],bs,be,prefix
 
     def solve(self, snapshot: PlanningSnapshot, policy: ScenarioPolicy) -> SolverResult:
+        operations = (self._operation(task) for task in snapshot.tasks)
+        if not any(optional_route_tooling(op['constraints']) and any(tooling_requirements(op)) for op in operations):
+            return self._solve(snapshot, policy)
+        original_limit = self.max_time_seconds
+        deadline = monotonic() + original_limit
+        try:
+            # Keep the current matching behaviour whenever it yields a viable
+            # plan. Reserve time to try again without tools that prevent one.
+            self.max_time_seconds = original_limit * .8
+            result = self._solve(snapshot, policy)
+            blockers = {issue['code'] for issue in result.conflicts if issue not in result.warnings}
+            if blockers and blockers <= {'HARD_CONSTRAINT_INFEASIBLE','OUTSOURCE_PLAN_INFEASIBLE','SOLVER_TIMEOUT'}:
+                self.max_time_seconds = max(.001, deadline - monotonic())
+                fallback = self._solve(snapshot, policy, allow_tool_fallback=True)
+                if fallback.tasks or result.status == 'failed':
+                    return fallback
+            return result
+        finally:
+            self.max_time_seconds = original_limit
+
+    def _solve(self, snapshot: PlanningSnapshot, policy: ScenarioPolicy, *, allow_tool_fallback=False) -> SolverResult:
         started_at = datetime.now(timezone.utc)
         if not snapshot.tasks:
             return SolverResult(
@@ -335,7 +357,8 @@ class UnifiedCPSATSolver:
         tool_intervals = {}
         tool_options = {}
         instance_choices = {}
-        tool_device_options = {}
+        profile_machines = {}
+        tooling_preferences = []
         seed_edges = []
         seed_releases = [0] * len(snapshot.tasks)
         fixed_handoffs = {}
@@ -344,9 +367,6 @@ class UnifiedCPSATSolver:
         tooling = load_tool_instances(self.db, started=self.started)
         tool_bindings = load_tool_process_bindings(self.db)
         tool_requirements = [tooling_requirements(self._operation(task), tool_bindings) for task in snapshot.tasks]
-        def bind_instance_device(index, instance, flag):
-            allowed = tool_device_options.get(index, {}).get(str(instance), set())
-            model.add(flag <= sum(selected for rid,selected in choices[index] if rid in allowed))
         # Union fixed occupancy and outages: overlaps among immutable facts
         # must not make otherwise free capacity after recovery infeasible.
         fixed_resource_blocks={rid:list(self.service.unavailable_blocks(rid)) for rid in resource_ids}
@@ -387,10 +407,13 @@ class UnifiedCPSATSolver:
                         'constraints':facts['details'].get('routeConstraints', row.get('j_process_constraints') or row.get('_constraints')),
                     }
                     reserved_tools = facts['tool_instance_ids']
-                    if not reserved_tools:
+                    if (not reserved_tools and 'routeConstraints' not in facts['details']
+                            and not optional_route_tooling(formal_operation['constraints'])):
                         required, groups = tooling_requirements(formal_operation)
                         if required or groups:
                             conflicts.append({'code':'FORMAL_TOOLING_FACTS_MISSING','taskId':facts['task_id'],
+                                              'toolIds': sorted(required.union(*groups)),
+                                              'toolGroups': [[key] for key in sorted(required)] + [sorted(g) for g in groups],
                                               'message':'正式任务缺少物理工装占用记录，请确认工装并重新排程'})
                             model.add(False)
                         else:
@@ -402,8 +425,11 @@ class UnifiedCPSATSolver:
         for rid,blocks in fixed_resource_blocks.items():
             for number,(bs,be) in enumerate(merge_intervals(blocks)):
                 intervals_by_resource.setdefault(rid,[]).append(model.new_fixed_size_interval_var(bs,be-bs,f'fixed_resource_{rid}_{number}'))
+        unavailable_tools = set()
         for tool,blocks in fixed_tool_blocks.items():
             for number,(bs,be) in enumerate(merge_intervals(blocks)):
+                if bs <= 0 and be >= self.horizon:
+                    unavailable_tools.add(tool)
                 tool_intervals.setdefault(tool,[]).append(model.new_fixed_size_interval_var(bs,be-bs,f'fixed_tool_{tool}_{number}'))
 
         missing_work_calendars = []
@@ -463,15 +489,7 @@ class UnifiedCPSATSolver:
             if not fixed and (rule.get('mode') == '必须委外' or operation['constraints'].get('inhouseUnavailable')):
                 candidates = []
             else:
-                resource_operation = operation
-                if rule and operation['constraints'].get('outsourceRequired'):
-                    resource_operation = {**operation, 'constraints': {**operation['constraints'], 'outsourceRequired': False}}
-                candidates = self.service.candidate_resources(resource_operation, task.product_id, resources)
-                # Old explicit resource-only outsourcing requests keep their
-                # resource filter. A normal internal route uses plant resources.
-                if not fixed and not (not rule and operation['constraints'].get('outsourceRequired')):
-                    candidates = [r for r in candidates if not any(
-                        as_constraints(r.get('j_capability_data')).get(k) for k in ('outsource', 'isOutsource', 'outsourceCapable'))]
+                candidates = self.service.production_candidates(operation, task.product_id, resources, fixed=bool(fixed))
             candidates = [str(row['c_resource_id']) for row in candidates]
             if not fixed and candidates:
                 working_candidates = [rid for rid in candidates if windows_by_resource[rid]]
@@ -542,47 +560,80 @@ class UnifiedCPSATSolver:
                     'workshopCodes':sorted({str(resource_info[rid].get('c_workshop_code') or '') for rid in candidates}),'message':'候选设备所属车间在排程窗口内没有可用工作日历'})
 
             required, groups = tool_requirements[index]
-            # Tool eligibility depends on the device actually selected, not on
-            # a process default. Keep one global interval per physical instance.
-            operation_tool_instances = {}
-            tool_device_options[index] = {}
+            # Enumerate on the chosen machine: an optional row without matching
+            # instances there contributes neither an occupancy nor a changeover.
+            instance_choices[index] = {}
+            tool_options[index] = [((), ())]
             if required or groups:
-                requested = {tool: tooling[tool] for tool in required.union(*groups) if tool in tooling}
+                optional = optional_route_tooling(operation['constraints'])
+                requested = {key: tooling[key] for key in required.union(*groups) if key in tooling}
+                machines_by_profile = {}
+                matches_by_machine = {}
+                coverage_by_profile = {}
+                seen = set()
                 for rid in candidates:
                     resource = resource_info[rid]
                     scoped = {**operation, 'workshop_code':resource.get('c_workshop_code'),
                               'resource_code':resource.get('c_resource_code') or rid, 'resource_id':rid}
-                    for key, instances in eligible_tool_instances(self.db, requested, scoped).items():
-                        operation_tool_instances.setdefault(key, set()).update(instances)
-                        for instance in instances:
-                            tool_device_options[index].setdefault(str(instance), set()).add(rid)
-            selection_groups = []
-            instance_flags = {}
-            instance_choices[index] = instance_flags
-            for group in [{tool} for tool in sorted(required)] + groups:
-                flags = []
-                for instance in sorted({i for tool in group for i in operation_tool_instances.get(tool, ())}):
-                    if instance not in instance_flags:
-                        flag = model.new_bool_var(f'unified_tool_{index}_{instance}')
-                        instance_flags[instance] = flag
-                        tool_intervals.setdefault(instance, []).append(
-                            model.new_optional_interval_var(busy_starts[index], spans[index], ends[index], flag,
-                                                            f'unified_tool_interval_{index}_{instance}')
-                        )
-                        bind_instance_device(index, instance, flag)
-                    flags.append((instance, instance_flags[instance]))
-                if not flags and external is None:
-                    conflicts.append({'code': 'TOOLING_UNAVAILABLE', 'taskId': task.task_id,
-                                      'toolIds': sorted(group),
-                                      'message': '工序缺少与候选设备及车间匹配的可用工装实例'})
-                    model.add(False)
-                else:
-                    model.add(sum(flag for _, flag in flags) == internal_selection)
-                selection_groups.append(flags)
-            tool_options[index] = [
-                (tuple(dict.fromkeys(instance for instance, _ in selected)), tuple(flag for _, flag in selected))
-                for selected in product(*selection_groups)
-            ] if selection_groups and all(selection_groups) else [(tuple(), tuple())]
+                    eligible = eligible_tool_instances(self.db, requested, scoped)
+                    seen.update(key for key, instances in eligible.items() if instances)
+                    matches = matched_tool_groups(required, groups, eligible)
+                    if optional:
+                        matches = [group - unavailable_tools for group in matches if group - unavailable_tools]
+                    matches_by_machine[rid] = len(matches)
+                    skip_tools = optional and allow_tool_fallback
+                    for selection in product(*(sorted(group) + ([None] if skip_tools else []) for group in matches)):
+                        profile = tuple(sorted({item for item in selection if item is not None}))
+                        if not optional and any(len(set(profile) & group) > 1 for group in matches):
+                            continue
+                        machines_by_profile.setdefault(profile, set()).add(rid)
+                        if skip_tools:
+                            coverage_by_profile[profile, rid] = sum(bool(set(profile) & group) for group in matches)
+                if optional and matches_by_machine:
+                    best = max(matches_by_machine.values())
+                    tooling_preferences.extend((best - matches_by_machine[rid]) * choice
+                        for rid, choice in choices[index] if matches_by_machine[rid] < best)
+
+                if not machines_by_profile and external is None and candidates:
+                    missing = [(group, any_tool) for group, any_tool in
+                               [({key}, False) for key in sorted(required)] + [(g, True) for g in groups]
+                               if not seen.intersection(group)]
+                    for keys, any_tool in missing or [(required.union(*groups), False)]:
+                        issue = {'code':'TOOLING_UNAVAILABLE', 'taskId':task.task_id, 'orderId':task.order_id,
+                                 'productId':task.product_id, 'processCode':operation.get('process_code'),
+                                 'processName':operation.get('process_name'), 'toolIds': sorted(keys),
+                                 'anyTool':any_tool, 'message':'缺少与候选设备及车间匹配的可用工装'}
+                        if not missing:
+                            issue.update(message='同一候选设备无法同时配齐所需工装',
+                                         toolGroups=[[key] for key in sorted(required)] + [sorted(g) for g in groups])
+                        conflicts.append(issue)
+
+                if not machines_by_profile:
+                    model.add(internal_selection == 0)
+                elif set(machines_by_profile) != {()}:
+                    flags_by_instance = {}
+                    options = []
+                    for number, (profile, allowed) in enumerate(machines_by_profile.items()):
+                        flag = model.new_bool_var(f'tool_profile_{index}_{number}')
+                        options.append((profile, (flag,)))
+                        if len(allowed) != len(candidates):
+                            model.add(flag <= sum(choice for rid, choice in choices[index] if rid in allowed))
+                        if coverage_by_profile:
+                            coverage = max(coverage_by_profile[profile, rid] for rid in allowed)
+                            missed = max(matches_by_machine.values()) - coverage
+                            if missed:
+                                tooling_preferences.append(missed * flag)
+                        for instance in profile:
+                            flags_by_instance.setdefault(instance, []).append(flag)
+                    model.add(sum(flags[0] for _, flags in options) == internal_selection)
+                    for instance, flags in flags_by_instance.items():
+                        active = model.new_bool_var(f'unified_tool_{index}_{instance}')
+                        model.add(active == sum(flags))
+                        instance_choices[index][instance] = active
+                        tool_intervals.setdefault(instance, []).append(model.new_optional_interval_var(
+                            busy_starts[index], spans[index], ends[index], active, f'unified_tool_interval_{index}_{instance}'))
+                    tool_options[index] = options
+                    profile_machines[index] = machines_by_profile
 
             if task.earliest_start:
                 earliest = task.earliest_start
@@ -606,6 +657,7 @@ class UnifiedCPSATSolver:
 
         # A movable in-house task needs at least one working minute. Building
         # machine sequencing circuits cannot recover a calendar with no open interval.
+        describe_tooling_conflicts(self.db, conflicts)
         if missing_work_calendars:
             return SolverResult(status='infeasible', solver_status='infeasible',
                                 conflicts=missing_work_calendars + conflicts + warnings, warnings=warnings,
@@ -890,6 +942,10 @@ class UnifiedCPSATSolver:
         if preferences:
             # Use the preferred machine only when the production objective ties.
             scheduling_objective = (len(snapshot.tasks) + 1) * scheduling_objective + sum(preferences)
+        if tooling_preferences:
+            # Include tooling coverage as a soft machine preference without
+            # forcing a task onto a machine that cannot meet its other constraints.
+            scheduling_objective += (10000 if allow_tool_fallback else 1) * sum(tooling_preferences)
         model.minimize(scheduling_objective)
 
         validation_error = model.validate()
@@ -913,7 +969,7 @@ class UnifiedCPSATSolver:
             seed_deadline = monotonic() + min(8, self.max_time_seconds * .2)
             placements = primary_placements(tasks=snapshot.tasks, operations=operations, choices=choices,
                 resources=resource_info, windows=windows_by_resource, openings=openings_by_resource, tool_options=tool_options,
-                tool_devices=tool_device_options, resource_blocks=fixed_resource_blocks, tool_blocks=fixed_tool_blocks,
+                profile_machines=profile_machines, resource_blocks=fixed_resource_blocks, tool_blocks=fixed_tool_blocks,
                 fixed_offsets=fixed_offsets, edges=seed_edges + explicit_edges, releases=seed_releases,
                 deadlines=seed_deadlines, transition=transition_minutes, external_lots=external_lots,
                 supplier=vendor_capacity, horizon=self.horizon, stop_at=seed_deadline,
@@ -976,11 +1032,7 @@ class UnifiedCPSATSolver:
                                'setup_start': start, 'setup_minutes': 0, 'setup_predecessor_task_id': None})
                 continue
             resource_id = next(resource for resource, flag in choices[index] if solver.value(flag))
-            selected_tools = []
-            for instances, flags in tool_options.get(index, [(tuple(), tuple())]):
-                if flags and all(solver.value(flag) for flag in flags):
-                    selected_tools.extend(instances)
-                    break
+            selected_tools = sorted(instance for instance, flag in instance_choices[index].items() if solver.value(flag))
             setup_start = self.started + timedelta(minutes=solver.value(busy_starts[index]))
             segments = [{'start': self.started + timedelta(minutes=max(a, solver.value(starts[index]))),
                          'end': self.started + timedelta(minutes=min(b, solver.value(ends[index])))}

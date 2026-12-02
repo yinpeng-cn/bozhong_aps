@@ -48,12 +48,28 @@
   function qualityEnabled(){return !!document.querySelector('#qualityMakeupEnabled')?.checked}
   function defaultQualityThreshold(){const n=Number(document.querySelector('#qualityDefaultThreshold')?.value||5);return Number.isFinite(n)?n:5}
 
-  const routeTools={};
-  // 同一路线的规格差异可通过人工变体覆盖指定工装，不由同步自动拆分。
-  const orderToolOverrides={};
   const clone=value=>value==null?value:JSON.parse(JSON.stringify(value));
   const same=(a,b)=>JSON.stringify(a??null)===JSON.stringify(b??null);
-  const toolByCode=code=>toolResources.find(t=>t.code===code);
+  const toolByCode=key=>toolResources.find(tool=>tool.code===key||tool.id===key);
+  function toolRows(route,config,index){
+    const process=route?.processes?.[index],step=route?.structure[index],code=process?.processCode;
+    const stored=config?.tools||{};
+    const source=(code!=null?stored[code]:undefined)??stored[step]??process?.constraints??{};
+    const refs=values=>Array.isArray(values)?[...new Set(values.filter(v=>typeof v==='string'&&v))]:[];
+    const items=Array.isArray(source)?source:[source.toolIds,source.toolCodes,source.tool_ids].find(keys=>Array.isArray(keys)&&keys.length);
+    const rows=refs(items).map(key=>({mode:'AND',tools:[key]}));
+    const groups=source.toolGroups||source.tool_groups;
+    for(const group of Array.isArray(groups)?groups:[]){
+      const keys=refs(group?.tools);
+      if(!keys.length)continue;
+      if(String(group?.mode).toUpperCase()==='OR')rows.push({mode:'OR',tools:keys});
+      else rows.push(...keys.map(key=>({mode:'AND',tools:[key]})));
+    }
+    return rows;
+  }
+  function toolSummary(rows){
+    return rows.map(row=>row.tools.map(key=>toolByCode(key)?.name||key).join(' 或 ')).join('、')||'未配置';
+  }
 
   // Route master data can be refreshed by several independent page events
   // (login, ERP refresh and the shared backend snapshot refresh).  Keep the
@@ -94,7 +110,6 @@
       result.deviceRules[step]=result.deviceRules[step]||clone(defaults.deviceRules[step]);
       result.outsourceRules[step]=result.outsourceRules[step]||clone(defaults.outsourceRules[step]);
       result.quality[step]=result.quality[step]||clone(defaults.quality[step]);
-      result.tools[step]=Array.isArray(result.tools[step])?result.tools[step]:clone(defaults.tools[step]||[]);
     });
     return result;
   }
@@ -111,7 +126,6 @@
       config.outsourceRules[step]=defaultOutsourceRule(step);
       config.devices[step]=clone(capabilityDevices(step,route));
       config.quality[step]={thresholdSource:'继承系统默认',defectThreshold:defaultQualityThreshold()};
-      config.tools[step]=clone(routeTools[route.id||route.code]?.[step]||[]);
     });
     return config;
   }
@@ -152,9 +166,13 @@
   function taskTools(task){
     const meta=orderMeta[task?.order]; let route=meta?routes.find(r=>r.code===meta.route):null;
     if(!route){const p=String(task?.product||'');route=p.includes('笔记本')?routes.find(r=>r.code===(p.includes('活页')?'RT-NOTE-LOOSE':'RT-NOTE-LOCK')):p.includes('盒')?routes.find(r=>r.code==='RT-BOX-SURFACE'):routes.find(r=>r.code===(p.includes('烫金')?'RT-BAG-FOIL':'RT-BAG-STD'));}
-    const variant=variantForOrder(task?.order,route),process=canonicalProcessName(task?.process);
-    const codes=variant?.config?.tools?.[process]||routeTools[route?.id||route?.code]?.[process]||[];
-    return codes.map(toolByCode).filter(Boolean);
+    const variant=variantForOrder(task?.order,route);
+    if(!route)return [];
+    const effective=routeForVariant(route,variant),name=task?.process;
+    let index=effective.structure.findIndex((step,i)=>step===name||effective.processes?.[i]?.processCode===name);
+    if(index<0)index=effective.structure.findIndex(step=>canonicalProcessName(step)===canonicalProcessName(name));
+    if(index<0)return [];
+    return toolRows(effective,variant?.config,index).map(row=>row.tools.map(toolByCode).find(tool=>tool?.available>0)).filter(Boolean);
   }
   function getChangeover(prev,next,device){
     if(!prev||!next)return {minutes:0,reason:'',short:'',changes:[]};
@@ -197,7 +215,7 @@
       if(!same(base.config.devices[step],v.config.devices[step])||!same(base.config.deviceRules?.[step],v.config.deviceRules?.[step]))labels.push(`设备：${step}`);
       if(!same(normalizeOutsourceRule(base.config,step),normalizeOutsourceRule(v.config,step)))labels.push(`委外：${step}`);
       if(qualityEnabled()&&!same(base.config.quality?.[step],v.config.quality?.[step]))labels.push(`质量：${step}`);
-      if(!same(base.config.tools[step],v.config.tools[step]))labels.push(`工装：${step}`);
+      if(!same(toolRows(route,base.config,index),toolRows(routeForVariant(route,v),v.config,index)))labels.push(`工装：${step}`);
     });
     return labels.length?labels.join('；'):'其他属性差异';
   }
@@ -208,9 +226,11 @@
     Object.keys(v.config.deviceRules||{}).sort().forEach(k=>clean.deviceRules[k]=v.config.deviceRules[k]);
     Object.keys(v.config.takt||{}).sort().forEach(k=>clean.outsourceRules[k]=normalizeOutsourceRule(v.config,k));
     if(qualityEnabled())Object.keys(v.config.quality||{}).sort().forEach(k=>clean.quality[k]=v.config.quality[k]);
-    Object.keys(v.config.tools||{}).sort().forEach(k=>clean.tools[k]=[...(v.config.tools[k]||[])].sort());
     const route=routes.find(r=>listForRoute(r).includes(v));
-    clean.processes=routeProcessRows(routeForVariant(route,v)).map(({processCode,processName,standardDuration,required,constraints})=>[processCode,processName,standardDuration,required,constraints]);
+    const effective=routeForVariant(route,v);
+    clean.tools=effective.structure.map((_,index)=>toolRows(effective,v.config,index)
+      .map(row=>JSON.stringify([row.mode,[...row.tools].sort()])).sort());
+    clean.processes=routeProcessRows(effective).map(({processCode,processName,standardDuration,required,constraints})=>[processCode,processName,standardDuration,required,constraints]);
     return JSON.stringify(clean);
   }
   function findIdenticalVariant(route,source){return source===baseVariant(route)?null:listForRoute(route).find(v=>v!==source&&configFingerprint(v)===configFingerprint(source))||null}
@@ -420,7 +440,7 @@
   function variantAttributeSummary(v,route){
     route=routeForVariant(route,v);
     const device=route.structure.flatMap(step=>v.config?.devices?.[step]||[])[0]||'';
-    const toolCode=route.structure.flatMap(step=>v.config?.tools?.[step]||[])[0]||'';
+    const toolCode=route.structure.flatMap((_,index)=>toolRows(route,v.config,index).flatMap(row=>row.tools))[0];
     const tool=toolCode?toolByCode(toolCode):null;
     return [device,tool?.name].filter(Boolean).join(' · ')||'待维护';
   }
@@ -466,25 +486,36 @@
     const back=$('#processBackBtn');if(back)back.textContent=fromView==='variants'?'‹ 返回变体列表':'‹ 返回路线列表';
     setProcessCrumb(`基础数据 / 产品排产工艺 / ${currentRoute.name} / ${currentVariant.name}`);renderRouteWorkbench();setEdit(false);setTimeout(()=>$('#processModelWorkbench')?.scrollIntoView({block:'start',behavior:'smooth'}),0);
   }
-  async function openRouteAtStep(routeCode,variantCode,processCode,processName,orderId){
-    let route=routes.find(r=>[r.code,r.id,r.routeCode].some(value=>String(value||'')===String(routeCode||'')));
-    if(orderId)route=routeForOrder(String(orderId))||route;
-    // The process page may be opened before its first authenticated hydration
-    // finishes. Refresh once so the jump still lands on the persisted route.
-    if(!route&&window.BZProcessModel?.refresh){
-      const pending=masterSession===sessionToken()?pendingMasterLoad:null;
-      try{await (pending||window.BZProcessModel.refresh())}catch{}
-      route=routes.find(r=>[r.code,r.id,r.routeCode].some(value=>String(value||'')===String(routeCode||'')))|| (orderId?routeForOrder(String(orderId)):null);
+  async function openRouteAtStep(routeKey,variantCode,processCode,processName,orderId,tab,processId){
+    if(editSnapshot || saving)throw new Error('请先保存或取消当前工艺配置');
+    const findRoute=()=>routes.find(r=>r.id===routeKey)
+      || (orderId && routeForOrder(String(orderId)))
+      || (routeKey && routes.find(r=>r.code===routeKey || r.routeCode===routeKey));
+    let route=findRoute();
+    if(!route || tab){
+      await ((masterSession===sessionToken() && pendingMasterLoad) || window.BZProcessModel.refresh());
+      route=findRoute();
     }
-    if(!route){toast('未找到该订单对应的工艺路线，请先刷新产品排产工艺数据');return false}
-    const variant=(orderId&&variantForOrder(String(orderId),route))
-      ||listForRoute(route).find(v=>v.code===variantCode)||baseVariant(route);
-    openRoute(route.id||route.code,variant?.code,'routes');contextOrderId=orderMeta[orderId]?.id||'';
-    let index=processCode?currentRoute.processes?.findIndex(row=>String(row.processCode)===String(processCode)):-1;
-    if(index==null||index<0)index=Math.max(0,currentRoute.structure.indexOf(processName));
-    selectedStepIndex=index;currentStep=currentRoute.structure[index];
+    if(!route)throw new Error('未找到该订单对应的工艺路线，请核对订单的路线绑定');
+    if(!$('#process.show'))return false;
+    const variant=variantCode ? listForRoute(route).find(v=>v.code===variantCode) : variantForOrder(orderId,route);
+    if(!variant)throw new Error('该工艺变体已变更，请重新校验');
+    const effective=routeForVariant(route,variant);
+    let index=effective.processes?.findIndex(row=>processId && row.processId===processId) ?? -1;
+    if(index<0 && processCode)index=effective.processes?.findIndex(row=>row.processCode===processCode) ?? -1;
+    if(index<0 && processName)index=effective.structure.indexOf(processName);
+    if(index<0 && (processCode || processName) && tab!=='structure')throw new Error('该工序已变更，请重新校验');
+    openRoute(route.id||route.code,variant?.code,'routes');
+    contextOrderId=orderMeta[orderId]?.id||'';
+    selectedStepIndex=Math.max(0,index);
+    currentStep=currentRoute.structure[selectedStepIndex];
     renderRouteWorkbench();
-    setTimeout(()=>$('.process-step-btn.on')?.scrollIntoView({block:'nearest',behavior:'smooth'}),0);
+    if(tab==='structure')openProcessStructureEditor();
+    else if(tab){
+      enterEdit();
+      const fields={takt:'#processTaktMetrics',devices:'#processDeviceList',tools:'#processToolRequirementBody',outsource:'#processOutsourceBody'};
+      requestAnimationFrame(()=>$(fields[tab]||'#processStepTitle')?.scrollIntoView({block:'center'}));
+    }
     return true;
   }
   function renderRouteWorkbench(){
@@ -495,7 +526,6 @@
     renderStep();
   }
 
-  function stepTools(config=currentVariant.config){return (config.tools[currentStep]||[]).map(toolByCode).filter(Boolean)}
   function deviceSelectHtml(id,options,value,placeholder){return `<select id="${id}"><option value="">${esc(placeholder||'无需选择')}</option>${options.map(d=>`<option value="${esc(d)}" ${d===value?'selected':''}>${esc(d)}</option>`).join('')}</select>`}
   function deviceRosterContent(rows,effective,mode){
     const available=new Set(effective);
@@ -575,17 +605,69 @@
     const code=currentRoute.processes?.[selectedStepIndex]?.processCode;
     return toolResources.filter(tool=>toolSupportsProcess(tool,currentStep,code));
   }
-  function toolRequirementRowsHtml(codes){
-    const rows=(codes||[]).map((code,i)=>{const t=toolByCode(code)||{};return `<tr data-tool-req-row="${i}"><td>${esc(t.type||'通用工装')}</td><td><select class="process-tool-mode"><option selected>指定工装</option><option>工装资源组</option></select></td><td><select class="process-tool-resource"><option value="">请选择</option>${currentStepToolOptions().map(x=>`<option value="${esc(x.code)}" ${x.code===code?'selected':''}>${esc(x.code)} · ${esc(x.name)}</option>`).join('')}</select></td><td><input class="process-tool-qty" type="number" min="1" value="1"></td><td><select class="process-tool-stage"><option>整个工序</option><option>首件准备</option><option>换型时</option></select></td><td><select class="process-tool-required"><option>必须</option><option>可选</option></select></td><td><button class="tool-row-delete" type="button">删除</button></td></tr>`}).join('');
-    return rows||`<tr class="process-tool-empty-row"><td colspan="7">当前工序未配置工装资源，可点击“添加工装要求”。</td></tr>`;
+  function toolName(key){
+    const tool=toolByCode(key);
+    return tool?`${tool.code} · ${tool.name}`:key;
   }
+  function toolSelect(mode,keys){
+    const available=currentStepToolOptions();
+    const selectedMasters=new Set(keys.map(toolByCode).filter(Boolean));
+    const options=[...keys,...available.filter(tool=>!selectedMasters.has(tool)).map(tool=>tool.code)];
+    const group=mode==='OR';
+    return `<select class="process-tool-resource" aria-label="${group?'备选工装（可多选）':'指定工装'}" ${group?'multiple size="3"':''}>
+      ${group?'':'<option value="">请选择工装</option>'}${options.map(key=>`<option value="${esc(key)}" ${keys.includes(key)?'selected':''}>${esc(toolName(key))}</option>`).join('')}</select>${group?'<small class="process-tool-multiselect-help">按住 Ctrl 或 ⌘ 可多选</small>':''}`;
+  }
+  function toolType(keys){
+    return [...new Set(keys.map(key=>toolByCode(key)?.type).filter(Boolean))].join('、')||'—';
+  }
+  function toolRowHtml(row,editing){
+    const group=row.mode==='OR';
+    const mode=editing?`<select class="process-tool-mode" aria-label="资源选择方式"><option value="AND">指定工装</option><option value="OR" ${group?'selected':''}>组内任选</option></select>`:group?'组内任选':'指定工装';
+    const refs=editing?toolSelect(row.mode,row.tools):row.tools.map(key=>esc(toolName(key))).join(' 或 ');
+    const action=editing?'<button class="tool-row-delete" type="button">删除</button>':row.tools.filter(toolByCode).map(key=>`<button class="op process-jump-tool" data-tool="${esc(key)}" type="button">${group?esc(toolByCode(key).code):'工装主档'}</button>`).join(' ');
+    return `<tr data-tool-req-row><td class="process-tool-type">${esc(toolType(row.tools))}</td><td>${mode}</td><td>${refs}</td><td>1</td><td>整个工序</td><td>${action}</td></tr>`;
+  }
+  const noToolRow='<tr class="process-tool-empty-row"><td colspan="6">当前工序未配置工装。</td></tr>';
+  function renderToolRequirements(rows,editing){
+    const add=editing?'<div class="tooling-card-title"><button class="small-btn primary" id="processAddToolRequirement" type="button">＋ 添加工装</button></div>':'';
+    return `${add}<div class="tool-requirement-table-wrap"><table class="tool-requirement-table optional-tool-table"><thead><tr><th>工装类型</th><th>资源选择方式</th><th>工装资源</th><th>数量</th><th>使用阶段</th><th>操作</th></tr></thead><tbody id="processToolRequirementBody">${rows.map(row=>toolRowHtml(row,editing)).join('')||noToolRow}</tbody></table></div>`;
+  }
+  function selectedTools(select){return [...select.selectedOptions].map(option=>option.value).filter(Boolean)}
   function bindToolRequirementEditor(){
-    document.querySelectorAll('.tool-row-delete').forEach(b=>b.onclick=()=>{b.closest('tr')?.remove();if(!document.querySelector('.process-tool-resource'))document.querySelector('#processToolRequirementBody')?.insertAdjacentHTML('beforeend','<tr class="process-tool-empty-row"><td colspan="7">当前工序未配置工装资源，可点击“添加工装要求”。</td></tr>')});
-    const add=document.querySelector('#processAddToolRequirement');if(add)add.onclick=()=>{document.querySelector('.process-tool-empty-row')?.remove();const body=document.querySelector('#processToolRequirementBody'),all=currentStepToolOptions();body?.insertAdjacentHTML('beforeend',`<tr><td>${esc(all[0]?.type||'通用工装')}</td><td><select class="process-tool-mode"><option selected>指定工装</option><option>工装资源组</option></select></td><td><select class="process-tool-resource"><option value="">请选择</option>${all.map(x=>`<option value="${esc(x.code)}">${esc(x.code)} · ${esc(x.name)}</option>`).join('')}</select></td><td><input class="process-tool-qty" type="number" min="1" value="1"></td><td><select class="process-tool-stage"><option>整个工序</option><option>首件准备</option><option>换型时</option></select></td><td><select class="process-tool-required"><option>必须</option><option>可选</option></select></td><td><button class="tool-row-delete" type="button">删除</button></td></tr>`);bindToolRequirementEditor()};
+    const body=$('#processToolRequirementBody');
+    $('#processAddToolRequirement').onclick=()=>{
+      $('.process-tool-empty-row',body)?.remove();
+      body.insertAdjacentHTML('beforeend',toolRowHtml({mode:'AND',tools:[]},true));
+      $('.process-tool-resource',body.lastElementChild).focus();
+    };
+    body.onclick=event=>{
+      const remove=event.target.closest('.tool-row-delete');
+      if(!remove)return;
+      remove.closest('tr').remove();
+      if(!body.rows.length)body.innerHTML=noToolRow;
+    };
+    body.onchange=event=>{
+      const row=event.target.closest('tr');
+      let select=$('.process-tool-resource',row);
+      if(event.target.matches('.process-tool-mode')){
+        const mode=event.target.value,keys=selectedTools(select);
+        select.parentElement.innerHTML=toolSelect(mode,mode==='OR'?keys:keys.slice(0,1));
+        select=$('.process-tool-resource',row);
+      }
+      $('.process-tool-type',row).textContent=toolType(selectedTools(select));
+    };
   }
-  function editToolHtml(){
-    const codes=currentVariant.config.tools[currentStep]||[];
-    return `<div class="tooling-card-title"><div><b>工装资源需求清单</b><small>多行需求默认同时满足（AND）；工装资源组内任一可用资源可满足该行（OR）</small></div><button class="small-btn primary" id="processAddToolRequirement" type="button">＋ 添加工装要求</button></div><div class="tool-requirement-table-wrap"><table class="tool-requirement-table"><thead><tr><th>工装类型</th><th>资源选择方式</th><th>指定资源/资源组</th><th>数量</th><th>使用阶段</th><th>是否必须</th><th>操作</th></tr></thead><tbody id="processToolRequirementBody">${toolRequirementRowsHtml(codes)}</tbody></table></div><div class="process-edit-note">换型时长不在此重复录入，统一从“工装资源”主档带出。</div>`;
+  function saveToolSelection(draft){
+    const rows=$$('#processToolRequirementBody [data-tool-req-row]').map(row=>({
+      mode:$('.process-tool-mode',row).value,tools:selectedTools($('.process-tool-resource',row))
+    })).filter(row=>row.tools.length);
+    if(same(toolRows(currentRoute,draft,selectedStepIndex),rows))return;
+    const code=currentRoute.processes[selectedStepIndex]?.processCode;
+    const key=code&&(Object.hasOwn(draft.tools,code)||currentRoute.structure.indexOf(currentStep)!==currentRoute.structure.lastIndexOf(currentStep))
+      ?code:currentStep;
+    const toolIds=[...new Set(rows.filter(row=>row.mode!=='OR').flatMap(row=>row.tools))];
+    const toolGroups=rows.filter(row=>row.mode==='OR');
+    draft.tools[key]=toolGroups.length?{toolIds,toolGroups}:toolIds;
   }
   function renderStep(){
     formChanged=false;
@@ -593,7 +675,7 @@
     $('.process-config-grid').hidden=empty;
     $('#processEditConfig').disabled=empty;
     if(empty){$('#processStepTitle').textContent='暂无工序';$('#processStepState').textContent='待补充';return}
-    const takt=readTakt(currentRoute,currentVariant.config,selectedStepIndex),rule=normalizeDeviceRule(currentVariant.config,currentStep),outsourceRule=normalizeOutsourceRule(currentVariant.config,currentStep),deviceRows=matchedDeviceRows(currentStep),devs=devicesForRule(deviceRows.map(deviceLabel),rule),tools=stepTools(),editing=!!editSnapshot;
+    const takt=readTakt(currentRoute,currentVariant.config,selectedStepIndex),rule=normalizeDeviceRule(currentVariant.config,currentStep),outsourceRule=normalizeOutsourceRule(currentVariant.config,currentStep),deviceRows=matchedDeviceRows(currentStep),devs=devicesForRule(deviceRows.map(deviceLabel),rule),editing=!!editSnapshot;
     currentVariant.config.devices[currentStep]=devs.slice();currentVariant.config.outsourceRules=currentVariant.config.outsourceRules||{};currentVariant.config.outsourceRules[currentStep]=outsourceRule;
     $('#processStepTitle').textContent=currentStep;$('#processStepState').textContent=devs.length?'配置完整':'待补充';$('#processStepState').className=`tag ${devs.length?'ok':'warn'}`;
     const {rate,unit}=rateParts(takt);
@@ -609,9 +691,16 @@
     if(configGrid)configGrid.classList.toggle('has-quality',qualityOn);
     if(qCard)qCard.style.display=qualityOn?'':'none';
     if(qBody&&qualityOn)qBody.innerHTML=editing?`<div class="quality-config-grid"><label><span>阈值来源</span><select id="editThresholdSource"><option ${q.thresholdSource!=='单独设置'?'selected':''}>继承系统默认</option><option ${q.thresholdSource==='单独设置'?'selected':''}>单独设置</option></select></label><label><span>工序阈值</span><div class="process-input-unit"><input id="editDefectThreshold" type="number" min="0" max="100" step="0.1" value="${esc(q.thresholdSource==='单独设置'?q.defectThreshold:defaultQualityThreshold())}"><span>%</span></div></label><p>继承系统默认时使用排产参数中的 ${defaultQualityThreshold()}%；单独设置优先于系统默认，用于质量补产判断。</p></div>`:`<div class="quality-view-grid"><div><small>阈值来源</small><b>${esc(q.thresholdSource||'继承系统默认')}</b></div><div><small>有效不良率阈值</small><b>${q.thresholdSource==='单独设置'?Number(q.defectThreshold||0):defaultQualityThreshold()}%</b></div></div><div class="quality-card-note">仅在“排产参数 → 质量补产”开启时参与排产条件；关闭后本卡片隐藏且阈值不参与计算。</div>`;
-    $('#processToolList').innerHTML=editing?editToolHtml():(tools.length?`<div class="tool-requirement-table-wrap"><table class="tool-requirement-table"><thead><tr><th>工装类型</th><th>资源选择方式</th><th>指定资源/资源组</th><th>数量</th><th>使用阶段</th><th>是否必须</th><th>操作</th></tr></thead><tbody>${tools.map(t=>`<tr><td>${esc(t.type)}</td><td>指定工装</td><td><b>${esc(t.code)} · ${esc(t.name)}</b></td><td>1</td><td>整个工序</td><td>必须</td><td><button class="op process-jump-tool" data-tool="${t.code}">工装主档</button></td></tr>`).join('')}</tbody></table></div>`:'<div class="process-change-rule">当前工序未配置工装资源。</div>');
+    $('#processToolList').innerHTML=renderToolRequirements(toolRows(currentRoute,currentVariant.config,selectedStepIndex),editing);
     if(editing){bindToolRequirementEditor();bindDeviceRuleEditor(deviceRows);bindOutsourceRuleEditor();}
-    $$('.process-jump-tool').forEach(b=>b.onclick=()=>{document.querySelector('[data-page="tooling"]')?.click();setTimeout(()=>openTool(b.dataset.tool),60)});
+    $$('.process-jump-tool').forEach(button=>button.onclick=async()=>{
+      const tool=toolByCode(button.dataset.tool);
+      document.querySelector('[data-page="tooling"]')?.click();
+      try{
+        if(window.JGTooling)await window.JGTooling.openConfiguration({id:tool.id,code:tool.code});
+        else openTool(tool.code);
+      }catch(error){toast(error.message||'工装主档打开失败')}
+    });
     $('#processChangeRule').innerHTML=`<b>切换/调机时间计算：</b>每道厂内任务按本工序的准备时间预留设备，再按标准节拍计算加工时间。设备调试和工装换型按实际切换条件另计。`;
   }
   function setEdit(on){const main=$('#processModelMain');main?.classList.toggle('process-editing',on);$('#processEditConfig').style.display=on?'none':'';$('#processSaveConfig').style.display=on?'':'none';$('#processCancelConfig').style.display=on?'':'none'}
@@ -622,7 +711,6 @@
     if(type==='deviceRule')return `${value?.mode||'不限设备'}${value?.devices?.length?`：${value.devices.join('、')}`:''}${value?.preferred?`；首选 ${value.preferred}`:''}`;
     if(type==='outsource')return outsourceRuleSummary(value);
     if(type==='quality')return `${value?.thresholdSource||'继承系统默认'} · ${value?.defectThreshold??defaultQualityThreshold()}%`;
-    if(type==='tools')return (value||[]).map(code=>toolByCode(code)?.name||code).join('、')||'未配置';
     return String(value??'—');
   }
   function changeRows(before,after){
@@ -634,7 +722,8 @@
       if(!same(before.deviceRules?.[step],after.deviceRules?.[step]))rows.push({step,field:'设备使用规则',before:compactValue('deviceRule',before.deviceRules?.[step]),after:compactValue('deviceRule',after.deviceRules?.[step])});
       if(!same(normalizeOutsourceRule(before,step),normalizeOutsourceRule(after,step)))rows.push({step,field:'委外规则',before:compactValue('outsource',normalizeOutsourceRule(before,step)),after:compactValue('outsource',normalizeOutsourceRule(after,step))});
       if(qualityEnabled()&&!same(before.quality?.[step],after.quality?.[step]))rows.push({step,field:'不良率阈值',before:compactValue('quality',before.quality?.[step]),after:compactValue('quality',after.quality?.[step])});
-      if(!same(before.tools[step],after.tools[step]))rows.push({step,field:'工装资源',before:compactValue('tools',before.tools[step]),after:compactValue('tools',after.tools[step])});
+      const oldTools=toolRows(currentRoute,before,index),newTools=toolRows(currentRoute,after,index);
+      if(!same(oldTools,newTools))rows.push({step,field:'工装资源',before:toolSummary(oldTools),after:toolSummary(newTools)});
     });
     return rows;
   }
@@ -668,8 +757,7 @@
     if(outsourceMode!=='自制'&&capacityPerDay<=0){toast('可委外或必须委外时，请填写可承接能力');$('#editOutsourceCapacity')?.focus();return null}
     if(outsourceMode!=='自制'&&maxQty<=0){toast('可委外或必须委外时，请填写单次委外上限');$('#editOutsourceMaxQty')?.focus();return null}
     draft.outsourceRules=draft.outsourceRules||{};draft.outsourceRules[currentStep]={mode:outsourceMode,leadTimeDays,capacityPerDay,maxQty,supplier,sizeLimit,processLimit,approvalRequired,note:outsourceNote};
-    const tools=$$('.process-tool-resource').map(x=>x.value).filter(Boolean);
-    draft.tools[currentStep]=[...new Set(tools)];
+    saveToolSelection(draft);
     if(qualityEnabled()){
       const thresholdSource=$('#editThresholdSource')?.value||'继承系统默认',defectThreshold=thresholdSource==='单独设置'?Number($('#editDefectThreshold')?.value||0):defaultQualityThreshold();
       if(defectThreshold<0||defectThreshold>100){toast('不良率阈值需在 0%~100% 之间');return null}
@@ -886,7 +974,7 @@
         const legacyCodes=Array.isArray(item.j_processes)&&item.j_processes.length?item.j_processes:[extra.processCode].filter(Boolean);
         const processCodes=bindings.length?bindings.map(row=>row.c_process_code):legacyCodes;
         const processNames=processCodes.map((code,index)=>bindings[index]?.c_process_name||processNamesByCode.get(code)||code);
-        return {code:item.c_tool_code||item.c_tool_id,name:item.c_tool_name||'—',type:item.c_tool_type||'通用工装',shop:item.c_workshop_code||'—',process:processNames.join('、')||extra.processName||'—',processCode:processCodes[0]||'',processCodes,processNames,group:extra.group||'APS本地工装',spec:item.c_specification||'—',qty:Number(item.n_total_quantity||0),available:Number(item.n_available_quantity||0),changeover:Number(item.n_changeover_minutes||0),status:item.c_tool_status||'available',note:'APS本地配置'};
+        return {id:item.c_tool_id,code:item.c_tool_code||item.c_tool_id,name:item.c_tool_name||'—',type:item.c_tool_type||'通用工装',shop:item.c_workshop_code||'—',process:processNames.join('、')||extra.processName||'—',processCode:processCodes[0]||'',processCodes,processNames,group:extra.group||'APS本地工装',spec:item.c_specification||'—',qty:Number(item.n_total_quantity||0),available:Number(item.n_available_quantity||0),changeover:Number(item.n_changeover_minutes||0),status:item.c_tool_status||'available',note:'APS本地配置'};
       }));
       const deviceCapabilities=(resourceResult.items||[]).map(item=>{
         const capability=item.j_capability_data&&typeof item.j_capability_data==='object'?item.j_capability_data:{};
@@ -898,16 +986,6 @@
       });
       processDevices=deviceCapabilities;
       window.BZDeviceCapability=deviceCapabilities;
-      Object.keys(routeTools).forEach(key=>delete routeTools[key]);
-      for(const route of hydratedRoutes){
-        routeTools[route.id||route.code]={};
-        for(const step of route.structure){
-          const process=route.processes.find(row=>String(row.processName||row.name||'')===step||String(row.processCode||row.code||'')===step);
-          const code=String(process?.processCode||'');
-          const tool=toolResources.find(tool=>toolSupportsProcess(tool,step,code));
-          routeTools[route.id||route.code][step]=tool?[tool.code]:[];
-        }
-      }
       Object.keys(variants).forEach(key=>delete variants[key]);
       routes.forEach(route=>{
         const stored=Array.isArray(route.variants)?route.variants.filter(item=>item&&item.code):[];
