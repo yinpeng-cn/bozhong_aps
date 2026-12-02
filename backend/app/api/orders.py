@@ -20,6 +20,8 @@ router = APIRouter(prefix='/aps/orders', tags=['orders'])
 
 _PENDING_LOCKED_ORDER = """o.b_locked and o.c_order_status not in
     ('scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded')"""
+_MATERIAL_READY_VALUES = ('READY', '100%', '齐套', '已齐套')
+_READY_MATERIAL = f"upper(trim(coalesce(o.c_material_ready_status,''))) in {_MATERIAL_READY_VALUES}"
 _EXECUTION_ORDER_STATUSES = ('scheduled', 'dispatched', 'partially_dispatched', 'running', 'completed', 'cancelled')
 
 def _material_readiness_for_product(product_id: str, quantity: float, db: Session, route_code: str | None = None):
@@ -138,6 +140,7 @@ def material_readiness(order_id: str, db: Session = Depends(get_db), user=Depend
 
 @router.get('')
 def list_orders(search: str | None = None, grade: str | None = None, material_status: str | None = None,
+                material_group: Literal['ready', 'shortage'] | None = None,
                 lock_status: str | None = None, stage_status: str | None = Query(None, alias='stage_status'),
                 page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                 order_ids: list[str] | None = Query(None),
@@ -180,21 +183,25 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         # users can find a Chinese customer/product without knowing its K3 code.
         where.append('(o.c_order_no ilike :search or o.c_order_id ilike :search or o.c_customer_id ilike :search or o.c_product_id ilike :search or cu.c_customer_name ilike :search or p.c_product_name ilike :search or o.c_sales_order_no ilike :search)'); params['search'] = f'%{search}%'
     if grade: where.append("coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C')=:grade"); params['grade'] = grade
+    if material_group and not include_readiness:
+        where.append(_READY_MATERIAL if material_group == 'ready' else f'not ({_READY_MATERIAL})')
     if lock_status == 'locked': where.append('o.b_locked=true')
     if lock_status == 'unlocked': where.append('o.b_locked=false')
-    # When the 已锁 tab is open, its three sub-tabs must be server-side
+    # When the 已锁 tab is open, its sub-tabs must be server-side
     # filters as well.  Filtering only the current page made a 31-order locked
     # pool display one row on page 1 (the page happened to contain one pending
     # order and nineteen already-scheduled orders).
     stage_status = str(stage_status or '').strip().lower() or None
     if stage_status:
-        if stage_status not in {'locked', 'engine_pending', 'scheduled', 'dispatched'}:
+        if stage_status not in {'locked', 'engine_pending', 'previewed', 'scheduled', 'dispatched'}:
             raise HTTPException(status_code=422, detail={'code': 'INVALID_STAGE_STATUS', 'message': '无效的计划状态筛选'})
         where.append('o.b_locked=true')
         if stage_status in {'locked', 'engine_pending'}:
             where.append(_PENDING_LOCKED_ORDER)
             if stage_status == 'engine_pending':
                 where.append(f'not ({PREVIEWED_ORDER_SQL})')
+        elif stage_status == 'previewed':
+            where.append(PREVIEWED_ORDER_SQL)
         elif stage_status == 'scheduled':
             where.append("o.c_order_status='scheduled'")
         else:
@@ -206,7 +213,8 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
     # Material-status filtering still needs the complete candidate set because
     # readiness is calculated row by row; ordinary lock/stage tabs can page in
     # SQL and calculate route paths only for the visible rows.
-    sql_paged = material_status is None
+    recalc_material_group = material_group if include_readiness else None
+    sql_paged = material_status is None and recalc_material_group is None
     start = (page - 1) * page_size
     if sql_paged:
         params['_page_limit'] = page_size
@@ -254,6 +262,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             coalesce(p.c_product_category,'未分类') as c_product_category,
             p.c_product_code as _product_code,
             o.n_order_quantity,o.c_quantity_unit,o.d_customer_due_time,o.c_order_status,
+            (o.b_locked and ({PREVIEWED_ORDER_SQL})) as b_has_candidate_preview,
             coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') as c_customer_grade_snapshot,
             o.c_material_ready_status,o.d_expected_arrival_time,o.b_locked,o.n_expected_version,o.n_plan_sequence,o.b_urgent,
             o.c_sales_order_no,o.c_order_remark,o.c_order_type,o.d_erp_plan_start_time,o.d_erp_plan_finish_time,
@@ -267,7 +276,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
     )
     select po.c_order_id,po.c_order_no,po.c_order_line_no,po.c_customer_id,po.c_customer_name,po.grade_customer_id,
         po.c_product_id,po.c_product_name,po.c_product_category,po.n_order_quantity,po.c_quantity_unit,
-        po.d_customer_due_time,po.c_order_status,po.c_customer_grade_snapshot,po.c_material_ready_status,
+        po.d_customer_due_time,po.c_order_status,po.b_has_candidate_preview,po.c_customer_grade_snapshot,po.c_material_ready_status,
         po.d_expected_arrival_time,po.b_locked,po.n_expected_version,po.n_plan_sequence,po.b_urgent,
         po.c_sales_order_no,po.c_order_remark,po.c_order_type,po.d_erp_plan_start_time,po.d_erp_plan_finish_time,
         po.c_erp_bill_type_code,po.c_erp_bill_type_name,
@@ -395,7 +404,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         current=str(item.get('c_material_ready_status') or 'UNKNOWN').upper()
         needs_readiness=current in ('UNKNOWN','UNVERIFIED','SHORTAGE')
         on_page=sql_paged or start <= row_index-1 < start+page_size
-        if include_readiness and needs_readiness and (material_status or on_page):
+        if include_readiness and needs_readiness and (material_status or recalc_material_group or on_page):
             route_code=_active_route_code(item.get('c_product_id'),db)
             readiness=_material_readiness_for_product(item.get('c_product_id'),float(item.get('n_order_quantity') or 0),db,route_code)
             # UNKNOWN/SHORTAGE 是可由 BOM/库存重新确认的状态；READY 可能是人工强制齐套，
@@ -406,6 +415,10 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
                     status_updates.append((item['c_order_id'],readiness['status'],current))
         if material_status and item['c_material_ready_status'] != material_status:
             continue
+        if recalc_material_group:
+            ready = str(item['c_material_ready_status'] or '').strip().upper() in _MATERIAL_READY_VALUES
+            if ready != (recalc_material_group == 'ready'):
+                continue
         items.append(item)
     if status_updates:
         for order_id,status,previous in sorted(status_updates):
@@ -421,6 +434,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         count(*) filter (where o.b_locked=false) as unlocked,
         count(*) filter (where o.b_locked=true) as locked,
         count(*) filter (where {_PENDING_LOCKED_ORDER}) as pending,
+        count(*) filter (where o.b_locked and ({PREVIEWED_ORDER_SQL})) as previewed,
         count(*) filter (where o.b_locked=true and o.c_order_status='scheduled') as scheduled,
         count(*) filter (where o.b_locked=true and o.c_order_status in ('dispatched','partially_dispatched','running','completed')) as dispatched
         from t_ord_base_production_order o
@@ -438,6 +452,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             'overallTotal':int(badge_counts['total'] or 0),
             'unlockedTotal':int(badge_counts['unlocked'] or 0),'lockedTotal':int(badge_counts['locked'] or 0),
             'stageCounts': {'locked': int(badge_counts['pending'] or 0),
+                            'previewed': int(badge_counts['previewed'] or 0),
                             'scheduled': int(badge_counts['scheduled'] or 0),
                             'dispatched': int(badge_counts['dispatched'] or 0)}}
 
@@ -615,7 +630,7 @@ def batch_material_exception(payload: dict, db: Session=Depends(get_db), user=De
     batch_id = new_id('material')
     updated, skipped = [], []
     for row in rows:
-        if str(row['c_material_ready_status'] or '').strip().upper() in ('100%', 'READY', '齐套', '已齐套'):
+        if str(row['c_material_ready_status'] or '').strip().upper() in _MATERIAL_READY_VALUES:
             skipped.append(row['c_order_id'])
             continue
         _save_material_exception(db, user['sub'], row, status='READY', reason=reason, arrival=arrival, batch_id=batch_id)

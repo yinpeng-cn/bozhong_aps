@@ -13,23 +13,25 @@ let poolSort='default',poolSortAsc=true,lockFilter='unlocked',stageFilter='',poo
 let poolLoadedSearch='';
 const poolSelectedOrders=new Set();
 let poolForceSaving=false;
+let poolForceSelection=null;
 const poolCanEditDetails=()=>poolEditMode&&lockFilter!=='locked';
+const poolCanForceMaterial=(locked,status,ready)=>locked&&!ready&&!['completed','cancelled','source_excluded'].includes(status);
 const poolOrderSelectable=order=>lockFilter==='locked'
-  ?poolStageOf(poolKey(order))!=='unlocked'&&!materialState(order).startsWith('已齐套')&&!['completed','cancelled','source_excluded'].includes(order[12])
+  ?poolCanForceMaterial(poolStageOf(poolKey(order))!=='unlocked',order[12],materialState(order).startsWith('已齐套'))
   :poolStageOf(poolKey(order))==='unlocked';
 const poolGradeDrafts=new Map();
 const poolOperationLogs=[];let poolCurrentOperator='—';
 let poolAuditPage=1,poolAuditPageSize=20,poolAuditKeyword='';
 function poolAuditPageButtons(page,total){if(total<=1)return[1];const set=new Set([1,total,page-1,page,page+1].filter(n=>n>=1&&n<=total)),nums=[...set].sort((a,b)=>a-b),out=[];nums.forEach((n,i)=>{if(i&&n-nums[i-1]>1)out.push('…');out.push(n)});return out}
 function poolAuditNow(){const d=new Date(),z=n=>String(n).padStart(2,'0');return`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`}
-const poolStageTextMap={unlocked:'未锁',locked:'已锁',scheduled:'已排产',dispatched:'已下发'};
-const poolStageRank={unlocked:0,locked:1,scheduled:2,dispatched:3};
+const poolStageTextMap={unlocked:'未锁',locked:'已锁',previewed:'已预排',scheduled:'已排产',dispatched:'已下发'};
+const poolStageRank={unlocked:0,locked:1,previewed:2,scheduled:3,dispatched:4};
 function poolStageOf(id){const m=poolMeta[id]||{};if(!m.locked)return'unlocked';return m.stage&&m.stage!=='unlocked'?m.stage:'locked'}
 function poolStageText(idOrStage){const stage=poolMeta[idOrStage]?poolStageOf(idOrStage):idOrStage;return poolStageTextMap[stage]||stage||'未锁'}
 function isMaterialCompleteValue(value){return ['100%','READY','齐套','已齐套'].includes(String(value||'').trim().toUpperCase())}
 function poolMaterialEligible(id){const o=poolFindOrder(id),m=poolMeta[id]||{};return !!o&&(isMaterialCompleteValue(o[9])||!!m.forcedComplete||!!m.materialExceptionAuthorized)}
 function poolMaterialTreatment(id){const o=poolFindOrder(id),m=poolMeta[id]||{};if(!o)return'—';if(isMaterialCompleteValue(o[9])||m.forcedComplete)return'可进入执行排程';if(m.materialExceptionAuthorized)return'已授权例外放行，保留物料风险标识';return'保留在计划池，暂不进入执行排程'}
-function poolStageCounts(){const c={unlocked:0,locked:0,scheduled:0,dispatched:0};orders.forEach(o=>{const s=poolStageOf(poolKey(o));c[s]=(c[s]||0)+1});return c}
+function poolStageCounts(){const c={unlocked:0,locked:0,previewed:0,scheduled:0,dispatched:0};orders.forEach(o=>{const s=poolStageOf(poolKey(o));c[s]=(c[s]||0)+1});return c}
 function recordPoolStageOperation(orderId,beforeStage,afterStage,context={}){if(beforeStage===afterStage)return;const time=context.time||poolAuditNow(),prefix=context.prefix||'STA',batch=context.batch||`${prefix}${time.replace(/[- :]/g,'').slice(2,12)}-${String(poolOperationLogs.length+1).padStart(3,'0')}`,item=context.item||'计划状态';poolOperationLogs.unshift({time,order:orderId,item,before:poolStageText(beforeStage),after:poolStageText(afterStage),operator:context.operator||poolCurrentOperator,batch})}
 function poolRefreshVisible(){if(document.getElementById('pool'))applyPoolFilters()}
 window.BZPoolState={
@@ -108,7 +110,7 @@ function setPoolEditUi(){
   $('#pool').classList.toggle('pool-editing',poolEditMode);
   edit.classList.toggle('hide',poolEditMode);
   edit.title=lockedView?'多选已锁缺料订单并强制齐套':'';
-  $('#poolEditHint').textContent=lockedView?'勾选缺料订单后，点击强制齐套':'拖动调整顺序，修改等级将应用到同一客户的订单';
+  $('#poolEditHint').textContent=lockedView?'表头可全选筛选结果，勾选后强制齐套':'拖动调整顺序，修改等级将应用到同一客户的订单';
   for(const id of ['poolCancelEdit','poolEditHint','poolSelectPage','poolSelectionActions']){
     $('#'+id)?.classList.toggle('hide',!poolEditMode);
   }
@@ -270,28 +272,93 @@ async function refreshPoolAfterOrderChange(){
 }
 
 const poolSelectionInputs=()=>$$('#orders .pool-order-select');
+function syncPoolForceSelection(){
+  if(!poolEditMode||lockFilter!=='locked'){
+    poolForceSelection=null;
+    return null;
+  }
+  const search=$('#search').value.trim(),grade=$('#customerGrade').value;
+  const criteria={
+    query:{lock_status:'locked',material_group:'shortage',include_readiness:false,
+      ...(stageFilter?{stage_status:stageFilter}:{}),...(search?{search}:{}),...(grade?{grade}:{})},
+    material:$('#materialFilter').value,
+    category:$('#category').value,
+    products:[...(poolProductFilter||[])],
+    due:poolDueFilter
+  };
+  const key=JSON.stringify(criteria);
+  if(poolForceSelection?.key!==key){
+    poolSelectedOrders.clear();
+    poolForceSelection={key,criteria,matches:null,pending:false};
+  }
+  return poolForceSelection;
+}
+
 function updatePoolSelectionUi(){
+  const forceScope=syncPoolForceSelection();
   const inputs=poolSelectionInputs();
   let checked=0;
   for(const input of inputs){
     const row=input.closest('tr');
     input.checked=poolSelectedOrders.has(row.dataset.order);
-    input.disabled=poolForceSaving;
+    input.disabled=poolForceSaving||!!forceScope?.pending;
     row.classList.toggle('pool-row-selected',input.checked);
     if(input.checked)checked++;
   }
   const selectPage=$('#poolSelectPage'),clear=$('#poolClearSelection'),lock=$('#poolLockSelected'),force=$('#poolForceMaterial');
-  const count=poolSelectedOrders.size,busy=poolForceSaving||$('#poolSaveEdit').disabled;
-  selectPage.checked=inputs.length>0&&checked===inputs.length;
-  selectPage.indeterminate=checked>0&&checked<inputs.length;
-  selectPage.disabled=busy||!inputs.length;
-  const selectLabel=selectPage.checked?'取消全选本页':'全选本页';
+  const count=poolSelectedOrders.size,busy=poolForceSaving||!!forceScope?.pending||$('#poolSaveEdit').disabled;
+  if(forceScope){
+    const total=window.BZPoolLoader?.total?.()??orders.length;
+    const allRowsLoaded=total<=orders.length;
+    const matches=allRowsLoaded?inputs.map(input=>input.closest('tr').dataset.order):forceScope.matches;
+    selectPage.checked=!!matches?.length&&checked===inputs.length&&matches.every(id=>poolSelectedOrders.has(id));
+    selectPage.indeterminate=count>0&&!selectPage.checked;
+    selectPage.disabled=busy||!!window.BZPoolLoader?.state.loading||forceScope.criteria.material==='ready'||!total||(allRowsLoaded&&!inputs.length);
+  }else{
+    selectPage.checked=inputs.length>0&&checked===inputs.length;
+    selectPage.indeterminate=checked>0&&checked<inputs.length;
+    selectPage.disabled=busy||!inputs.length;
+  }
+  const scopeLabel=forceScope?'筛选结果':'本页';
+  const selectLabel=forceScope?.pending?'正在全选筛选结果':(selectPage.checked?'取消全选':'全选')+scopeLabel;
   selectPage.setAttribute('aria-label',selectLabel);
   selectPage.title=selectLabel;
   clear.disabled=lock.disabled=busy||!count;
   lock.textContent=count?`全部锁定（${count}）`:'全部锁定';
   force.disabled=busy||!count;
   force.textContent=count?`强制齐套（${count}）`:'强制齐套';
+}
+
+async function selectPoolForceResults(scope){
+  const allRowsLoaded=(window.BZPoolLoader?.total?.()??orders.length)<=orders.length;
+  scope.pending=!allRowsLoaded;
+  if(scope.pending)updatePoolSelectionUi();
+  const {query,category,products,due}=scope.criteria;
+  try{
+    let matches;
+    if(allRowsLoaded){
+      matches=poolSelectionInputs().map(input=>input.closest('tr').dataset.order);
+    }else{
+      const result=await window.BZApi.allOrders(query);
+      matches=(result.items||[]).filter(row=>
+        poolCanForceMaterial(row.b_locked,row.c_order_status,isMaterialCompleteValue(row.c_material_ready_status))&&
+        (!category||String(row.c_product_category||'未分类')===category)&&
+        (!products.length||products.includes(poolProductName(row)))&&poolDueMatches(row.d_customer_due_time,due)
+      ).map(row=>row.c_order_id);
+    }
+    if(syncPoolForceSelection()!==scope)return;
+    scope.matches=[...new Set(matches)];
+    poolSelectedOrders.clear();
+    scope.matches.forEach(id=>poolSelectedOrders.add(id));
+    if(!scope.matches.length)toast('当前筛选结果没有可强制齐套的订单');
+  }catch(error){
+    if(syncPoolForceSelection()===scope)reportPoolLoadError(error);
+  }finally{
+    if(poolForceSelection===scope){
+      scope.pending=false;
+      updatePoolSelectionUi();
+    }
+  }
 }
 
 function bindPoolRowDragging(){
@@ -347,15 +414,34 @@ function renderOrders(list){
   }
   const loadedTotal=orders.length,hasServerSearch=!!window.BZPoolLoader?.state?.search,backendTotal=Number((hasServerSearch?window.BZPoolLoader?.total?.():window.BZPoolLoader?.overallTotal?.())||window.BZPoolLoader?.total?.()||0),total=backendTotal||loadedTotal;
   const loadedCounts=poolStageCounts(),serverStageCounts=window.BZPoolLoader?.stageCounts?.()||{};
-  const counts=lockFilter==='locked'&&Object.keys(serverStageCounts).length?{unlocked:0,locked:Number(serverStageCounts.locked||0),scheduled:Number(serverStageCounts.scheduled||0),dispatched:Number(serverStageCounts.dispatched||0)}:loadedCounts;
+  const counts=lockFilter==='locked'&&Object.keys(serverStageCounts).length
+    ?{...loadedCounts,...serverStageCounts,locked:Math.max(0,serverStageCounts.locked-serverStageCounts.previewed)}
+    :loadedCounts;
   const locked=Number(window.BZPoolLoader?.lockedTotal?.()||0)||loadedTotal-loadedCounts.unlocked;
   const totalEl=$('#poolTotal');if(totalEl)totalEl.textContent=total;
   const poolNavBadge=$('.side button[data-page="pool"] em');if(poolNavBadge)poolNavBadge.textContent=String(window.BZPoolLoader?.unlockedTotal?.()||counts.unlocked);
   const allTab=$('#lockTabs button[data-lock=""]'),unlockedTab=$('#lockTabs button[data-lock="unlocked"]'),lockedTab=$('#lockTabs button[data-lock="locked"]');
   if(allTab)allTab.textContent=`全部 ${total} 单`;if(unlockedTab)unlockedTab.textContent=`未锁 ${Number(window.BZPoolLoader?.unlockedTotal?.()||counts.unlocked)} 单`;if(lockedTab)lockedTab.textContent=`已锁 ${locked} 单`;
-  const stageBox=$('#poolStageTabs');if(stageBox){const showLockedStages=lockFilter==='locked';stageBox.hidden=!showLockedStages;stageBox.classList.toggle('hide',!showLockedStages);const all=stageBox.querySelector('button[data-stage=""]'),pending=stageBox.querySelector('button[data-stage="locked"]'),scheduled=stageBox.querySelector('button[data-stage="scheduled"]'),dispatched=stageBox.querySelector('button[data-stage="dispatched"]');if(all)all.textContent=`全部 ${locked}`;if(pending)pending.textContent=`待排产 ${counts.locked}`;if(scheduled)scheduled.textContent=`已排产 ${counts.scheduled}`;if(dispatched)dispatched.textContent=`已下发 ${counts.dispatched}`;stageBox.querySelectorAll('button[data-stage]').forEach(b=>b.classList.toggle('on',b.dataset.stage===(stageFilter||'')))}
+  const stageBox=$('#poolStageTabs');
+  if(stageBox){
+    const showLockedStages=lockFilter==='locked';
+    stageBox.hidden=!showLockedStages;
+    stageBox.classList.toggle('hide',!showLockedStages);
+    const labels={'':`全部 ${locked}`,engine_pending:`待排产 ${counts.locked}`,previewed:`已预排 ${counts.previewed}`,
+      scheduled:`已排产 ${counts.scheduled}`,dispatched:`已下发 ${counts.dispatched}`};
+    for(const button of stageBox.querySelectorAll('button[data-stage]')){
+      button.textContent=labels[button.dataset.stage];
+      button.classList.toggle('on',button.dataset.stage===stageFilter);
+    }
+  }
   const mode=$('#poolSequenceMode');if(mode)mode.textContent=poolCanEditDetails()?'编辑模式：按住行内空白处拖动调序':poolEditMode?'编辑模式：批量强制齐套':poolSort==='manual'?'当前按人工生产顺序显示':'急单优先，同组按客户交期从晚到早';
-  $('#orders').innerHTML=pageRows.map(o=>{const m=poolMeta[poolKey(o)],complete=materialState(o).startsWith('已齐套'),material=materialState(o),stage=poolStageOf(poolKey(o)),summaryStage=stage==='unlocked'?'unlocked':'locked',displayStage=lockFilter==='locked'?stage:summaryStage,draft=poolEditSnapshot?.items.get(poolKey(o)),seq=draft?.sequence??(m.engineSeq||poolSequence(poolKey(o))),urgent=draft?.urgent??(o[15]==='是');const checkbox=poolEditMode&&poolOrderSelectable(o)?`<input type="checkbox" class="pool-order-select" aria-label="选择订单 ${poolEscape(poolKey(o))}">`:'';const seqCell=`<span class="pool-select-seq${poolEditMode?' editing':''}">${checkbox}<em>${seq}</em></span>`;const urgentCell=poolCanEditDetails()?`<select class="urgent-edit ${urgent?'is-urgent':''}" data-id="${poolKey(o)}"><option value="否" ${urgent?'':'selected'}>否</option><option value="是" ${urgent?'selected':''}>是</option></select>`:`<span class="urgent-chip ${urgent?'yes':'no'}">${urgent?'是':'否'}</span>`;const customer=poolReadable(o[3],o._customerSource),product=poolReadable(o[2],o._productSource);let statusCell='';if(stage==='unlocked'){statusCell=`<button class="plan-state-chip unlocked lock-toggle" data-id="${poolKey(o)}" title="点击锁定订单">未锁</button>`}else if(stage==='locked'){statusCell=`<button class="plan-state-chip locked lock-toggle" data-id="${poolKey(o)}" title="已锁定，点击可解锁">已锁</button>`}else if(lockFilter==='locked'){statusCell=`<span class="plan-state-chip ${stage}" title="${stage==='scheduled'?'执行排产引擎后进入已排产':'MES 下发成功后进入已下发'}">${poolStageText(stage)}</span>`}else{statusCell=`<span class="plan-state-chip locked" title="已锁订单，进入“已锁”页签可查询详细状态">已锁</span>`}const rowClasses=[`pool-status-${displayStage}`];if(stage!=='unlocked')rowClasses.push('pool-row-locked');if(poolCanEditDetails())rowClasses.push('pool-drag-row');return `<tr data-order="${poolKey(o)}" class="${rowClasses.join(' ')}"><td>${seqCell}</td><td class="pool-order-cell" data-order-id="${poolKey(o)}" tabindex="0" role="button" title="点击查看生产订单详情"><b>${poolEscape(o[0]||'—')}</b></td><td>${customer}</td><td>${poolGradeCell(o)}</td><td>${product}</td><td class="pool-route-cell">${renderPoolRoute(m)}</td><td>${m.spec}</td><td>${o[6]}</td><td><b>${o[7]}</b></td><td class="pool-urgent-cell">${urgentCell}</td><td>${statusCell}</td><td class="pool-remark">${o[18]||'—'}</td><td><button class="material-link ${complete?'complete':'short'}" data-id="${poolKey(o)}">${material}<small>点击查看齐套详情</small></button></td></tr>`}).join('')||'<tr><td colspan="13" class="pool-empty-row">暂无符合条件的生产订单</td></tr>';
+  $('#orders').innerHTML=pageRows.map(o=>{const m=poolMeta[poolKey(o)],complete=materialState(o).startsWith('已齐套'),material=materialState(o),stage=poolStageOf(poolKey(o)),summaryStage=stage==='unlocked'?'unlocked':'locked',displayStage=lockFilter==='locked'?stage:summaryStage,draft=poolEditSnapshot?.items.get(poolKey(o)),seq=draft?.sequence??(m.engineSeq||poolSequence(poolKey(o))),urgent=draft?.urgent??(o[15]==='是');const checkbox=poolEditMode&&poolOrderSelectable(o)?`<input type="checkbox" class="pool-order-select" aria-label="选择订单 ${poolEscape(poolKey(o))}">`:'';const seqCell=`<span class="pool-select-seq${poolEditMode?' editing':''}">${checkbox}<em>${seq}</em></span>`;const urgentCell=poolCanEditDetails()?`<select class="urgent-edit ${urgent?'is-urgent':''}" data-id="${poolKey(o)}"><option value="否" ${urgent?'':'selected'}>否</option><option value="是" ${urgent?'selected':''}>是</option></select>`:`<span class="urgent-chip ${urgent?'yes':'no'}">${urgent?'是':'否'}</span>`;const customer=poolReadable(o[3],o._customerSource),product=poolReadable(o[2],o._productSource);let statusCell='';if(stage==='unlocked'){statusCell=`<button class="plan-state-chip unlocked lock-toggle" data-id="${poolKey(o)}" title="点击锁定订单">未锁</button>`}else if(stage==='locked'||stage==='previewed'){
+    const chip=lockFilter==='locked'?stage:'locked';
+    const title=chip==='previewed'?'已生成预排，采纳后进入已排产。点击可解锁':'已锁定，点击可解锁';
+    statusCell=`<button class="plan-state-chip ${chip} lock-toggle" data-id="${poolKey(o)}" title="${title}">${poolStageText(chip)}</button>`;
+  }else if(lockFilter==='locked'){
+    statusCell=`<span class="plan-state-chip ${stage}" title="${stage==='scheduled'?'采纳预排版本后进入已排产':'MES 下发成功后进入已下发'}">${poolStageText(stage)}</span>`;
+  }else{statusCell=`<span class="plan-state-chip locked" title="已锁订单，进入“已锁”页签可查询详细状态">已锁</span>`}const rowClasses=[`pool-status-${displayStage}`];if(stage!=='unlocked')rowClasses.push('pool-row-locked');if(poolCanEditDetails())rowClasses.push('pool-drag-row');return `<tr data-order="${poolKey(o)}" class="${rowClasses.join(' ')}"><td>${seqCell}</td><td class="pool-order-cell" data-order-id="${poolKey(o)}" tabindex="0" role="button" title="点击查看生产订单详情"><b>${poolEscape(o[0]||'—')}</b></td><td>${customer}</td><td>${poolGradeCell(o)}</td><td>${product}</td><td class="pool-route-cell">${renderPoolRoute(m)}</td><td>${m.spec}</td><td>${o[6]}</td><td><b>${o[7]}</b></td><td class="pool-urgent-cell">${urgentCell}</td><td>${statusCell}</td><td class="pool-remark">${o[18]||'—'}</td><td><button class="material-link ${complete?'complete':'short'}" data-id="${poolKey(o)}">${material}<small>点击查看齐套详情</small></button></td></tr>`}).join('')||'<tr><td colspan="13" class="pool-empty-row">暂无符合条件的生产订单</td></tr>';
   const poolTotal=Number(window.BZPoolLoader?.total?.()||filteredTotal);renderPoolPager(Math.max(filteredTotal,poolTotal),orders.length);
   $$('.pool-order-cell').forEach(cell=>{const open=()=>{const index=orders.findIndex(o=>poolKey(o)===cell.dataset.orderId);if(index>=0)openOrder(index)};cell.onclick=e=>{e.stopPropagation();open()};cell.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open()}}});
   $$('#orders tr[data-order]').forEach(row=>row.ondblclick=e=>{if(e.target.closest('button,select,input,label'))return;const index=orders.findIndex(o=>poolKey(o)===row.dataset.order);if(index>=0)openOrder(index)});
@@ -523,7 +609,7 @@ async function runPromise(){
 function materialArrivalInputValue(value){if(!value)return '';const date=new Date(value);return Number.isNaN(date.getTime())?'':date.toLocaleString('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).replace(' ','T');}
 function requiredMaterialArrival(){const input=$('#forceArrivalTime'),value=input?.value;if(!value){toast('请填写预计到料时间');input?.focus();return null}const date=new Date(value+'+08:00');if(Number.isNaN(date.getTime())){toast('请填写有效的预计到料时间');input?.focus();return null}return date.toISOString();}
 function openPoolBatchMaterial(){
-  if(!poolEditMode||lockFilter!=='locked'||poolForceSaving||!poolSelectedOrders.size)return;
+  if(!poolEditMode||lockFilter!=='locked'||poolForceSaving||syncPoolForceSelection()?.pending||!poolSelectedOrders.size)return;
   const orderIds=[...poolSelectedOrders];
   openDrawer('批量强制齐套',`<section class="detail">
     <h3>已选 ${orderIds.length} 条缺料订单</h3>
@@ -675,15 +761,21 @@ function poolBaseFilteredRows(){
     const id=poolKey(order), stage=poolStageOf(id);
     if(lockFilter==='locked'&&stage==='unlocked')return false;
     if(lockFilter==='unlocked'&&stage!=='unlocked')return false;
-    if(lockFilter==='locked'&&stageFilter&&stage!==stageFilter)return false;
+    if(lockFilter==='locked'&&stageFilter&&stage!==(stageFilter==='engine_pending'?'locked':stageFilter))return false;
     // The server can match fields that aren't displayed in the table.
     const matchesSearch=!q||q===poolLoadedSearch||order.join(' ').toLowerCase().includes(q)||
       (poolMeta[id].spec||'').toLowerCase().includes(q);
-    const material=materialState(order).startsWith('已齐套')?'已齐套':'缺料';
+    const material=materialState(order).startsWith('已齐套')?'ready':'shortage';
     return matchesSearch&&(!category||order[4]===category)&&(!grade||order[13]===grade)&&(!materialFilter||material===materialFilter);
   });
 }
-function poolHeaderFilteredRows(list){let out=[...list];if(poolProductFilter&&poolProductFilter.size)out=out.filter(o=>poolProductFilter.has(o[2]));if(poolDueFilter){const{start,end,emptyOnly}=poolDueFilter;out=out.filter(o=>{const d=poolDueIso(o[7]),empty=!d,matchEmpty=!!emptyOnly&&empty;let match=false;if(!empty){if(start&&end)match=d>=start&&d<=end;else if(start)match=d>=start;else if(end)match=d<=end;else match=true}return matchEmpty||match})}return out}
+function poolDueMatches(value,filter){
+  if(!filter)return true;
+  const {start,end,emptyOnly}=filter,due=poolDueIso(value);
+  if(!due)return !!emptyOnly;
+  return (!start||due>=start)&&(!end||due<=end);
+}
+function poolHeaderFilteredRows(list){return list.filter(order=>(!poolProductFilter?.size||poolProductFilter.has(order[2]))&&poolDueMatches(order[7],poolDueFilter))}
 function applyPoolFilters(resetPage=true){if(resetPage&&!window.BZPoolLoader)poolPage=1;renderOrders(poolHeaderFilteredRows(poolBaseFilteredRows()));renderPoolFilterTags();updatePoolSortUI()}
 function clearPoolSort(){poolSort='default';poolSortAsc=true;applyPoolFilters()}
 function renderPoolFilterTags(){const box=$('#poolSortStatus');if(!box)return;let html='';if(!['default','manual'].includes(poolSort)){html+=`<span class="pool-filter-tag"><span>排序：</span><b>${poolSortLabels[poolSort]||poolSort} ${poolSortAsc?'升序':'降序'}</b><button data-clear="sort">×</button></span>`}if(poolProductFilter&&poolProductFilter.size){const vals=[...poolProductFilter];html+=`<span class="pool-filter-tag"><span>产品：</span><b title="${vals.join('、')}">${vals.slice(0,2).join('、')}${vals.length>2?` 等${vals.length}项`:''}</b><button data-clear="product">×</button></span>`}if(poolDueFilter){const parts=[];if(poolDueFilter.start&&poolDueFilter.end)parts.push(`${poolDueFilter.start} ~ ${poolDueFilter.end}`);else if(poolDueFilter.start)parts.push(`≥ ${poolDueFilter.start}`);else if(poolDueFilter.end)parts.push(`≤ ${poolDueFilter.end}`);if(poolDueFilter.emptyOnly)parts.push('空(未填写)');html+=`<span class="pool-filter-tag"><span>客户交期：</span><b>${parts.join('、')}</b><button data-clear="due">×</button></span>`}box.innerHTML=html;box.classList.toggle('show',!!html);$$('button[data-clear]',box).forEach(btn=>btn.onclick=e=>{e.stopPropagation();const t=btn.dataset.clear;if(t==='sort')return clearPoolSort();if(t==='product')poolProductFilter=null;if(t==='due')poolDueFilter=null;syncPoolFilterIcons();applyPoolFilters()})}
@@ -695,7 +787,7 @@ function positionPoolFilterPopup(pop,header,width){const th=$(header);if(!pop||!
 function repositionPoolFilterPopups(){const productPop=$('#prodFilterPopup');if(productPop?.classList.contains('open'))positionPoolFilterPopup(productPop,'#poolProductHeader',376);const duePop=$('#deliveryFilterPopup');if(duePop?.classList.contains('open')){positionPoolFilterPopup(duePop,'#poolDueHeader',390);if(duePop.classList.contains('open'))poolPositionDuePicker(duePop)}}
 
 let poolProductPopupKeyword='',poolProductPopupSortOrder='desc',poolProductPopupExcludeLocked=true,poolProductTempSet=new Set(),poolProductAiHistory=['筛选包含“礼品袋”的产品','排除包含“礼盒”的产品','筛选以“商务”开头的产品'];
-function poolRowsWithoutProduct(){let rows=poolBaseFilteredRows();if(poolDueFilter){const{start,end,emptyOnly}=poolDueFilter;rows=rows.filter(o=>{const d=poolDueIso(o[7]),empty=!d,matchEmpty=!!emptyOnly&&empty;let match=false;if(!empty){if(start&&end)match=d>=start&&d<=end;else if(start)match=d>=start;else if(end)match=d<=end;else match=true}return matchEmpty||match})}return rows}
+function poolRowsWithoutProduct(){return poolBaseFilteredRows().filter(order=>poolDueMatches(order[7],poolDueFilter))}
 function poolProductItems(){const map=new Map();poolRowsWithoutProduct().forEach(o=>{if(poolProductPopupExcludeLocked&&poolMeta[poolKey(o)]?.locked)return;map.set(o[2],(map.get(o[2])||0)+1)});let items=[...map].map(([name,count])=>({name,count}));const kws=poolProductPopupKeyword.trim().toLowerCase().split(/\s+/).filter(Boolean);if(kws.length)items=items.filter(x=>kws.some(k=>x.name.toLowerCase().includes(k)));items.sort((a,b)=>poolProductPopupSortOrder==='asc'?a.name.localeCompare(b.name,'zh-CN',{numeric:true}):b.name.localeCompare(a.name,'zh-CN',{numeric:true}));return items}
 function poolAllProductNames(){const old=poolProductPopupKeyword;poolProductPopupKeyword='';const v=poolProductItems().map(x=>x.name);poolProductPopupKeyword=old;return v}
 function poolApplyProductFilter(set,force=false){const all=poolAllProductNames(),chosen=[...set];const allSelected=chosen.length===all.length&&chosen.every(x=>all.includes(x));poolProductFilter=allSelected&&!force?null:new Set(chosen);syncPoolFilterIcons();applyPoolFilters()}
@@ -738,7 +830,13 @@ $('#search').oninput=()=>{
   clearTimeout(poolSearchTimer);
   poolSearchTimer=setTimeout(()=>window.BZPoolLoader?.setSearch?.($('#search').value||'').catch(reportPoolLoadError),250);
 };
-$('#category').onchange=$('#customerGrade').onchange=$('#materialFilter').onchange=applyPoolFilters;
+$('#category').onchange=$('#customerGrade').onchange=applyPoolFilters;
+$('#materialFilter').onchange=event=>{
+  if(window.BZPoolLoader?.setMaterialGroup){
+    window.BZPoolLoader.setMaterialGroup(event.target.value).catch(reportPoolLoadError);
+    updatePoolSelectionUi();
+  }else applyPoolFilters();
+};
 async function selectPoolLockTab(status){
   clearTimeout(poolSearchTimer);
   lockFilter=status;
@@ -751,8 +849,11 @@ async function selectPoolLockTab(status){
   $('#poolStageTabs').classList.toggle('hide',status!=='locked');
   $$('#poolStageTabs button[data-stage]').forEach(button=>button.classList.toggle('on',!button.dataset.stage));
   setPoolEditUi();
-  if(window.BZPoolLoader?.setLockStatus)await window.BZPoolLoader.setLockStatus(status,$('#search').value);
-  else applyPoolFilters();
+  if(window.BZPoolLoader?.setLockStatus){
+    const request=window.BZPoolLoader.setLockStatus(status,$('#search').value,materialFilter.value);
+    updatePoolSelectionUi();
+    await request;
+  }else applyPoolFilters();
 }
 $$('#lockTabs button').forEach(button=>button.onclick=()=>{
   if(poolEditMode){toast('请先保存或取消当前编辑');return}
@@ -762,8 +863,11 @@ $$('#poolStageTabs button[data-stage]').forEach(button=>button.onclick=async()=>
   stageFilter=button.dataset.stage||'';
   $$('#poolStageTabs button[data-stage]').forEach(item=>item.classList.toggle('on',item===button));
   try{
-    if(window.BZPoolLoader?.setStageStatus&&lockFilter==='locked')await window.BZPoolLoader.setStageStatus(stageFilter);
-    else applyPoolFilters();
+    if(window.BZPoolLoader?.setStageStatus&&lockFilter==='locked'){
+      const request=window.BZPoolLoader.setStageStatus(stageFilter);
+      updatePoolSelectionUi();
+      await request;
+    }else applyPoolFilters();
   }catch(error){reportPoolLoadError(error)}
 });
 if($('#poolReset'))$('#poolReset').onclick=async()=>{
@@ -796,6 +900,15 @@ if($('#poolOperationLog'))$('#poolOperationLog').onclick=()=>openPoolOperationLo
 if($('#poolCancelEdit'))$('#poolCancelEdit').onclick=()=>{if(poolForceSaving)return;if(poolEditSnapshot){poolSequenceOrder=[...poolEditSnapshot.order];poolSort=poolEditSnapshot.sort;poolSortAsc=poolEditSnapshot.asc}poolGradeDrafts.clear();poolSelectedOrders.clear();poolEditMode=false;poolEditSnapshot=null;setPoolEditUi();applyPoolFilters();toast('已取消本次计划池调整')};
 $('#poolSelectPage').onclick=event=>event.stopPropagation();
 $('#poolSelectPage').onchange=event=>{
+  const forceScope=syncPoolForceSelection();
+  if(forceScope){
+    if(event.target.checked)selectPoolForceResults(forceScope);
+    else{
+      poolSelectedOrders.clear();
+      updatePoolSelectionUi();
+    }
+    return;
+  }
   for(const input of poolSelectionInputs()){
     const id=input.closest('tr').dataset.order;
     if(event.target.checked)poolSelectedOrders.add(id);else poolSelectedOrders.delete(id);
@@ -920,7 +1033,8 @@ window.BZPrototypeState={
         poolSequenceOrder=[...orders].sort((a,b)=>rank(a)-rank(b)).map(poolKey);
       }
     }
-    (items||[]).forEach(row=>{const key=String(row.c_order_id||row.c_order_no||''),meta=poolMeta[key]||{spec:'未维护规格',adjust:'—'};meta.backendId=key;meta.dueFull=row.d_customer_due_time?String(row.d_customer_due_time).slice(0,10):'';meta.expectedArrivalTime=row.d_expected_arrival_time||null;meta.billTypeName=row.c_erp_bill_type_name||'';meta.plannedStartTime=row.d_erp_plan_start_time?String(row.d_erp_plan_start_time).replace('T',' ').slice(0,19):'未维护';meta.plannedFinishTime=row.d_erp_plan_finish_time?String(row.d_erp_plan_finish_time).replace('T',' ').slice(0,19):'未维护';meta.displayNo=row.c_order_display_no||row.c_order_no||key;meta.spec=row.c_specification||'未维护规格';meta.routePath=row.c_route_process_path||'';meta.routeCodePath=row.c_route_process_code_path||(row.c_route_id||row.c_route_code?'待补充工序编号':'未维护路线');const billTypeCode=String(row.c_erp_bill_type_code||'').trim(),isPackaging=billTypeCode?billTypeCode==='SCDD031_SYS':String(row.c_erp_bill_type_name||'').trim()==='直接入库-包装普通生产';meta.billTypeRank=(billTypeCode==='SCDD03_SYS'||(!billTypeCode&&String(row.c_erp_bill_type_name||'').trim()==='直接入库-半成品普通生产'))?0:isPackaging?1:2;meta.routeDisplay=isPackaging?'包装单':meta.routeCodePath;meta.routeSteps=isPackaging?[]:poolRouteSteps(meta.routePath,row.c_route_process_code_path);meta.routeCode=row.c_route_code||'未维护路线';meta.routeId=row.c_route_id||'';meta.locked=!!row.b_locked;meta.category=row.c_product_category||'未分类';meta.productName=poolProductName(row);meta.customerName=row.c_customer_id||row.c_customer_name_source||'—';meta.salesOrderNo=row.c_sales_order_no||row.c_order_no||'—';meta.remark=row.c_order_remark||'—';meta.customerSource=row.c_customer_id||'';meta.productSource=row.c_product_id||'';const backendStage={dispatched:'dispatched',scheduled:'scheduled',completed:'dispatched'}[String(row.c_order_status||'').toLowerCase()]|| (row.b_locked?'locked':'unlocked');meta.stage=backendStage;if(Number(row.n_plan_sequence)>0)meta.engineSeq=Number(row.n_plan_sequence);poolMeta[key]=meta});
+    (items||[]).forEach(row=>{const key=String(row.c_order_id||row.c_order_no||''),meta=poolMeta[key]||{spec:'未维护规格',adjust:'—'};meta.backendId=key;meta.dueFull=row.d_customer_due_time?String(row.d_customer_due_time).slice(0,10):'';meta.expectedArrivalTime=row.d_expected_arrival_time||null;meta.billTypeName=row.c_erp_bill_type_name||'';meta.plannedStartTime=row.d_erp_plan_start_time?String(row.d_erp_plan_start_time).replace('T',' ').slice(0,19):'未维护';meta.plannedFinishTime=row.d_erp_plan_finish_time?String(row.d_erp_plan_finish_time).replace('T',' ').slice(0,19):'未维护';meta.displayNo=row.c_order_display_no||row.c_order_no||key;meta.spec=row.c_specification||'未维护规格';meta.routePath=row.c_route_process_path||'';meta.routeCodePath=row.c_route_process_code_path||(row.c_route_id||row.c_route_code?'待补充工序编号':'未维护路线');const billTypeCode=String(row.c_erp_bill_type_code||'').trim(),isPackaging=billTypeCode?billTypeCode==='SCDD031_SYS':String(row.c_erp_bill_type_name||'').trim()==='直接入库-包装普通生产';meta.billTypeRank=(billTypeCode==='SCDD03_SYS'||(!billTypeCode&&String(row.c_erp_bill_type_name||'').trim()==='直接入库-半成品普通生产'))?0:isPackaging?1:2;meta.routeDisplay=isPackaging?'包装单':meta.routeCodePath;meta.routeSteps=isPackaging?[]:poolRouteSteps(meta.routePath,row.c_route_process_code_path);meta.routeCode=row.c_route_code||'未维护路线';meta.routeId=row.c_route_id||'';meta.locked=!!row.b_locked;meta.category=row.c_product_category||'未分类';meta.productName=poolProductName(row);meta.customerName=row.c_customer_id||row.c_customer_name_source||'—';meta.salesOrderNo=row.c_sales_order_no||row.c_order_no||'—';meta.remark=row.c_order_remark||'—';meta.customerSource=row.c_customer_id||'';meta.productSource=row.c_product_id||'';const backendStage={scheduled:'scheduled',dispatched:'dispatched',partially_dispatched:'dispatched',running:'dispatched',completed:'dispatched'}[String(row.c_order_status||'').toLowerCase()];
+      meta.stage=backendStage||(row.b_has_candidate_preview?'previewed':row.b_locked?'locked':'unlocked');if(Number(row.n_plan_sequence)>0)meta.engineSeq=Number(row.n_plan_sequence);poolMeta[key]=meta});
     applyPoolFilters(false);
   },
   refresh(){applyPoolFilters(false);if(promiseAvailable)renderPromise();}

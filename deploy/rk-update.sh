@@ -9,7 +9,7 @@ last_backup="$backups/rk-update-v1.0.2-last"
 flow_file=/var/lib/bozhong-aps/node-red/flows.json
 source_version=v1.0.1
 target_version=v1.0.2
-target_commit=4fc66ee374e3470c7479ac73bfeda50a34b9f4cd
+original_release_commit=4fc66ee374e3470c7479ac73bfeda50a34b9f4cd
 flow_template=backend/integrations/node-red/aps_production_sync_flow.json
 services=(bozhong-backend bozhong-k3-adapter bozhong-nodered)
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -174,7 +174,8 @@ main() {
     done
     revision=$(git -C "$repo" rev-parse --verify "${target_version}^{commit}") ||
         fail "请先在克隆目录获取 Git 标签 $target_version。"
-    [[ "$revision" == "$target_commit" ]] || fail "Git 标签 $target_version 的提交不符合预期。"
+    git -C "$repo" merge-base --is-ancestor "$original_release_commit" "$revision" ||
+        fail "Git 标签 $target_version 的提交不属于 v1.0.2 发布历史。"
     if [[ -f "$current/.bozhong-release" && "$(<"$current/.bozhong-release")" == "$revision" ]]; then
         check_services || fail '已安装目标版本，但服务健康检查失败。'
         printf '当前已是 %s，服务正常。\n' "$target_version"
@@ -183,18 +184,17 @@ main() {
     [[ -f "$flow_file" && ! -L "$flow_file" ]] || fail "未找到 Node-RED 流程文件：$flow_file。流程文件不同可用 --flow-file 指定。"
     check_services || fail '现有服务健康检查失败，升级尚未开始。'
     stamp=$(date +%Y%m%d-%H%M%S)
-    backup="$backups/rk-update-$target_version-$stamp"
-    release="$app_root/releases/$target_version-$stamp"
     install -d -- "$backups" "$app_root/releases"
-    mkdir -m 700 -- "$backup"
+    backup=$(mktemp -d "$backups/rk-update-$target_version-$stamp.XXXXXXXX")
+    release="$app_root/releases/$(basename -- "$backup")"
     mkdir -- "$release"
     printf '%s\n' "$release" > "$backup/release-path"
     printf '%s\n' "$flow_file" > "$backup/flow-path"
     git -C "$repo" show "$source_version:$flow_template" > "$backup/old-template.json"
-    git -C "$repo" show "$target_commit:$flow_template" > "$backup/new-template.json"
+    git -C "$repo" show "$revision:$flow_template" > "$backup/new-template.json"
     cp -a -- "$flow_file" "$backup/old-flows.json"
     prepare_flow "$backup/old-flows.json" "$backup/old-template.json" "$backup/new-template.json" "$backup/new-flows.json"
-    git -C "$repo" archive "$target_commit" | tar --no-same-owner -xf - -C "$release"
+    git -C "$repo" archive "$revision" | tar --no-same-owner -xf - -C "$release"
     [[ -f "$release/backend/app/main.py" && -f "$release/frontend/index.html" ]] || fail '新版本不完整。'
     printf '%s\n' "$revision" > "$release/.bozhong-release"
     chown -R --reference="$(readlink -f -- "$current")" -- "$release"

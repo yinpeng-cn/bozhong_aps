@@ -297,7 +297,7 @@
   }
 
   // 生产计划池按目标页读取；排程等业务动作仍保留 page_size:100 的全量读取。
-  const poolState = {page: 0, total: 0, overallTotal: 0, unlockedTotal: 0, lockedTotal: 0, stageCounts: {locked: 0, scheduled: 0, dispatched: 0}, lockStatus: 'unlocked', stageStatus: '', search: '', pageSize: 20, loading: false, hasMore: true, resetToken: 0};
+  const poolState = {page: 0, total: 0, overallTotal: 0, unlockedTotal: 0, lockedTotal: 0, stageCounts: {locked: 0, previewed: 0, scheduled: 0, dispatched: 0}, lockStatus: 'unlocked', stageStatus: '', materialGroup: '', search: '', pageSize: 20, loading: false, hasMore: true, resetToken: 0};
   const poolTotal = () => poolState.total;
   const poolTable = () => document.querySelector('#pool .tablebox');
   const poolTabs = ['', 'unlocked', 'locked'];
@@ -305,10 +305,11 @@
   const lockedFirstPageMaxAge = 60000;
   let poolFirstPages = new Map();
 
-  function poolOrderQuery(page, pageSize, lockStatus, stageStatus = '', search = '') {
+  function poolOrderQuery(page, pageSize, lockStatus, stageStatus = '', search = '', materialGroup = '') {
     return {page, page_size: pageSize, sort: 'urgent_due_desc', include_readiness: false,
       ...(lockStatus ? {lock_status: lockStatus} : {}),
       ...(lockStatus === 'locked' && stageStatus ? {stage_status: stageStatus} : {}),
+      ...(lockStatus === 'locked' && materialGroup ? {material_group: materialGroup} : {}),
       ...(search ? {search} : {})};
   }
 
@@ -405,6 +406,7 @@
     if (result.stageCounts) {
       poolState.stageCounts = {
         locked: Number(result.stageCounts.locked || 0),
+        previewed: Number(result.stageCounts.previewed || 0),
         scheduled: Number(result.stageCounts.scheduled || 0),
         dispatched: Number(result.stageCounts.dispatched || 0)
       };
@@ -423,9 +425,9 @@
     if (!session) return;
     const token = ++poolState.resetToken;
     const isCurrent = () => token === poolState.resetToken && session === accessToken();
-    const {lockStatus, stageStatus, search} = poolState;
-    const query = poolOrderQuery(page, pageSize, lockStatus, stageStatus, search);
-    const firstPage = page === 1 && !stageStatus && !search;
+    const {lockStatus, stageStatus, search, materialGroup} = poolState;
+    const query = poolOrderQuery(page, pageSize, lockStatus, stageStatus, search, materialGroup);
+    const firstPage = page === 1 && !stageStatus && !search && !materialGroup;
     const warmTabs = prefetch && firstPage && document.querySelector('#pool.show');
     try {
       const entry = firstPage ? poolFirstPage(query, session) : null;
@@ -467,17 +469,22 @@
   async function resetPoolOrders(lockStatus = poolState.lockStatus) {
     poolFirstPages = new Map();
     poolState.lockStatus = lockStatus || '';
-    if (poolState.lockStatus !== 'locked') poolState.stageStatus = '';
+    if (poolState.lockStatus !== 'locked') poolState.stageStatus = poolState.materialGroup = '';
     return loadPoolPage(1, poolState.pageSize, true);
   }
-  async function setPoolLockStatus(status = '', search = poolState.search) {
+  async function setPoolLockStatus(status = '', search = poolState.search, materialGroup = '') {
     poolState.lockStatus = status;
     poolState.stageStatus = '';
+    poolState.materialGroup = status === 'locked' ? materialGroup : '';
     poolState.search = String(search || '').trim();
     return loadPoolPage(1);
   }
   async function setPoolStageStatus(stageStatus = '') {
     poolState.stageStatus = poolState.lockStatus === 'locked' ? String(stageStatus || '') : '';
+    return loadPoolPage(1);
+  }
+  async function setPoolMaterialGroup(group = '') {
+    poolState.materialGroup = poolState.lockStatus === 'locked' ? group : '';
     return loadPoolPage(1);
   }
   async function setPoolSearch(search = '') {
@@ -498,7 +505,7 @@
     catch (error) { notify(error.message || '生产订单加载失败'); }
   }
   // 页码是唯一导航入口，滚动只移动当前页，不追加下一页的数据。
-  window.BZPoolLoader = {total: poolTotal, overallTotal: () => poolState.overallTotal, unlockedTotal: () => poolState.unlockedTotal, lockedTotal: () => poolState.lockedTotal, stageCounts: () => ({...poolState.stageCounts}), loadMore: () => goToPoolPage(poolState.page + 1), reset: resetPoolOrders, setSearch: setPoolSearch, setPageSize: setPoolPageSize, setStageStatus: setPoolStageStatus, setLockStatus: setPoolLockStatus, goToPage: goToPoolPage, state: poolState};
+  window.BZPoolLoader = {total: poolTotal, overallTotal: () => poolState.overallTotal, unlockedTotal: () => poolState.unlockedTotal, lockedTotal: () => poolState.lockedTotal, stageCounts: () => ({...poolState.stageCounts}), loadMore: () => goToPoolPage(poolState.page + 1), reset: resetPoolOrders, setSearch: setPoolSearch, setPageSize: setPoolPageSize, setStageStatus: setPoolStageStatus, setMaterialGroup: setPoolMaterialGroup, setLockStatus: setPoolLockStatus, goToPage: goToPoolPage, state: poolState};
 
   async function refreshAutomationSchedule() {
     const schedule = await api().request('/aps/rolling-automation');

@@ -310,7 +310,7 @@ dd{margin:5px 0 0}
 }
 .sort-rule-banner{display:flex;align-items:center;gap:10px;margin-bottom:14px;padding:12px 16px;border:1px solid #cfe0ff;border-radius:8px;background:linear-gradient(90deg,#f4f8ff,#fff)}
 .sort-rule-banner>b{color:#1f4f9d;margin-right:6px}.sort-rule-banner span{display:flex;align-items:center;gap:6px;color:#344b70;font-weight:600;white-space:nowrap}.sort-rule-banner span i{display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#2e6edb;color:#fff;font-style:normal;font-size:12px}.sort-rule-banner em{color:#8ca2c5;font-style:normal}.sort-rule-banner small{margin-left:auto;color:#8a5b00;background:#fff6dc;border-radius:5px;padding:5px 8px}
-.pool-body{padding-top:14px}.pool-body .panel{min-height:calc(100vh - 192px)}
+.pool-body{padding-top:14px}
 th.sortable{cursor:pointer;color:#2459a8;user-select:none}th.sortable:hover{background:#edf4ff}
 .sequence{display:inline-grid;place-items:center;min-width:30px;height:24px;border-radius:5px;background:#edf4ff;color:#245bb6}.lock-toggle{border:1px solid #cbd5e5;border-radius:5px;background:#fff;color:#64748b;padding:4px 7px;cursor:pointer}.lock-toggle.locked{border-color:#9ec0ff;background:#edf4ff;color:#245bb6}.sort-explain{display:grid!important;gap:8px!important;padding:14px!important}.sort-explain p{display:grid;grid-template-columns:28px 120px 1fr;align-items:center;margin:0;padding:9px 10px;border:1px solid #e7edf6;border-radius:6px;background:#fafcff}.sort-explain p i{display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#2e6edb;color:#fff;font-style:normal}.sort-explain p span{color:#61718c}.adjust-form{display:grid!important;grid-template-columns:1fr 1fr;gap:14px!important;padding:16px!important}.adjust-form label{display:grid;gap:7px;color:#52637d}.adjust-form input,.adjust-form select,.adjust-form textarea{min-height:36px;border:1px solid #d5deeb;border-radius:6px;padding:7px 10px;background:#fff}.adjust-form textarea{min-height:72px;resize:vertical}.adjust-form button{align-self:end;justify-self:start}
 .material-link{border:0;background:transparent;padding:0;text-align:left;font-weight:600}.material-link.complete{color:#13865a}.material-link.short{color:#c47413}.material-link small{display:block;color:#7f8da2;font-size:10px;font-weight:normal;margin-top:4px}.material-link:hover{text-decoration:underline}
@@ -2571,6 +2571,7 @@ button.plan-state-chip{cursor:pointer;font-family:inherit}
 .plan-state-chip.unlocked:hover{border-color:#9fb4cd;color:#315f96;background:#f0f5fb}
 .plan-state-chip.locked{background:#f2f5fa;border-color:#cbd7e5;color:#4f6887}
 .plan-state-chip.locked:hover{border-color:#9eb4cd;background:#ebf2fa}
+.plan-state-chip.previewed{background:#fff4e4;border-color:#efd3aa;color:#956016}
 .plan-state-chip.scheduled{background:#edf5ff;border-color:#b8d2f5;color:#2465b7}
 .plan-state-chip.dispatched{background:#eefaf4;border-color:#b9dfcb;color:#237a56}
 #poolLockedHeader{min-width:86px}
@@ -2958,7 +2959,7 @@ main>header .top-admin{height:38px;border-radius:9px;padding:3px 7px 3px 4px;tra
 
 /* V1.9.279 · 生产计划池订单分页 */
 #pool .pool-body{display:flex;flex-direction:column;min-height:0}
-#pool .pool-body>.panel{display:flex;flex:1;flex-direction:column;min-height:calc(100vh - 192px);overflow:hidden}
+#pool .pool-body>.panel{display:flex;flex:1;flex-direction:column;min-height:0;overflow:hidden}
 #pool .pool-body>.panel>.tablebox{flex:1;min-height:0;overflow:auto}
 #pool .pool-body>.panel>.tablebox thead th{position:sticky;top:0;z-index:2;background:#f7f9fc}
 .pool-list-pager{flex:none;min-height:56px;padding:9px 14px;border-top:1px solid #e5eaf0;background:#fbfcfe;display:flex;align-items:center;justify-content:space-between;gap:14px;color:#738399;font-size:11px}
