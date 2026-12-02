@@ -11,6 +11,7 @@ source_version=v1.0.1
 target_version=v1.0.2
 original_release_commit=4fc66ee374e3470c7479ac73bfeda50a34b9f4cd
 flow_template=backend/integrations/node-red/aps_production_sync_flow.json
+manual_flow_template=backend/integrations/node-red/k3cloud_to_aps_sequential_flow.json
 services=(bozhong-backend bozhong-k3-adapter bozhong-nodered)
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
@@ -49,40 +50,69 @@ replace_flow() {
 prepare_flow() {
     local live="$1" before="$2" after="$3" output="$4"
     cp -a -- "$live" "$output"
-    python3 - "$live" "$before" "$after" "$output" <<'PY'
+    python3 - "$live" "$before" "$after" "$output" "${5:-}" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-live, before, after, output = (Path(path) for path in sys.argv[1:])
+live, before, after, output = (Path(path) for path in sys.argv[1:5])
+installed = Path(sys.argv[5]) if sys.argv[5] else None
+managed = ('aps-source-request', 'aps-source-retry-router', 'aps-normalize', 'aps-aps-retry-router', 'k3-prepare')
 
-def nodes(path):
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(value, dict):
-        value = value.get("flows")
-    if not isinstance(value, list):
+def read(path):
+    document = json.loads(path.read_text(encoding="utf-8"))
+    values = document.get("flows") if isinstance(document, dict) else document
+    if not isinstance(values, list):
         sys.exit(f"无法读取 Node-RED 流程：{path}")
-    matches = [item for item in value if item.get("id") == "aps-normalize" and item.get("type") == "function"]
-    if len(matches) != 1 or not isinstance(matches[0].get("func"), str):
-        sys.exit(f"未找到唯一的「校验并拆分实体」函数节点：{path}")
-    return matches[0]
+    nodes = {}
+    for node in values:
+        key = node.get("id")
+        if key not in managed:
+            continue
+        if key in nodes or node.get("type") != "function" or not isinstance(node.get("func"), str):
+            sys.exit(f"Node-RED 函数节点异常：{key}（{path}）")
+        nodes[key] = node
+    return document, nodes
 
-def normalize(source):
-    return source.replace("\r\n", "\n").rstrip("\n")
+def normalize(node):
+    return node["func"].replace("\r\n", "\n").rstrip("\n") if node else None
 
-old = nodes(before)["func"]
-new = nodes(after)["func"]
-current_node = nodes(live)
-if normalize(current_node["func"]) == normalize(new):
-    sys.exit(0)
-if normalize(current_node["func"]) != normalize(old):
-    sys.exit("现场「校验并拆分实体」函数和 Git 版本有差异，请先核对该节点。")
+document, current = read(live)
+old = read(before)[1]
+new = read(after)[1]
+previous = read(installed)[1] if installed else {}
+changed = False
+for key in managed:
+    target = new.get(key)
+    if normalize(target) == normalize(old.get(key)):
+        continue
+    node = current.get(key)
+    if target is None or node is None:
+        sys.exit(f"未找到需升级的 Node-RED 函数节点：{key}")
+    if normalize(node) == normalize(target):
+        continue
+    if normalize(node) not in (normalize(old.get(key)), normalize(previous.get(key))):
+        sys.exit(f"现场「{node.get('name') or key}」函数和 Git 版本有差异，请先核对该节点。")
+    node["func"] = target["func"]
+    changed = True
 
-# Keep the JSON document shape and every other node, including site settings.
-document = json.loads(live.read_text(encoding="utf-8"))
-live_nodes = document["flows"] if isinstance(document, dict) else document
-next(node for node in live_nodes if node["id"] == current_node["id"])["func"] = new
-output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+if changed:
+    output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+write_flow_template() {
+    python3 - "$repo" "$1" "$2" "$flow_template" "$manual_flow_template" <<'PY'
+import json
+from pathlib import Path
+from subprocess import check_output
+import sys
+
+repo, revision, output, *templates = sys.argv[1:]
+nodes = []
+for template in templates:
+    nodes.extend(json.loads(check_output(['git', '-C', repo, 'show', f'{revision}:{template}'])))
+Path(output).write_text(json.dumps(nodes, ensure_ascii=False), encoding='utf-8')
 PY
 }
 
@@ -121,7 +151,7 @@ rollback_on_error() {
 }
 
 main() {
-    local mode="${1:-}" command revision stamp
+    local mode="${1:-}" command revision stamp installed_revision installed_template=
     if [[ "$mode" == --help || "$mode" == -h ]]; then
         usage
         return
@@ -190,10 +220,18 @@ main() {
     mkdir -- "$release"
     printf '%s\n' "$release" > "$backup/release-path"
     printf '%s\n' "$flow_file" > "$backup/flow-path"
-    git -C "$repo" show "$source_version:$flow_template" > "$backup/old-template.json"
-    git -C "$repo" show "$revision:$flow_template" > "$backup/new-template.json"
+    write_flow_template "$source_version" "$backup/old-template.json"
+    write_flow_template "$revision" "$backup/new-template.json"
+    if [[ -f "$current/.bozhong-release" ]]; then
+        installed_revision=$(<"$current/.bozhong-release")
+        if [[ "$installed_revision" =~ ^[0-9a-f]{40}$ ]] &&
+                git -C "$repo" cat-file -e "${installed_revision}^{commit}" 2>/dev/null; then
+            installed_template="$backup/installed-template.json"
+            write_flow_template "$installed_revision" "$installed_template"
+        fi
+    fi
     cp -a -- "$flow_file" "$backup/old-flows.json"
-    prepare_flow "$backup/old-flows.json" "$backup/old-template.json" "$backup/new-template.json" "$backup/new-flows.json"
+    prepare_flow "$backup/old-flows.json" "$backup/old-template.json" "$backup/new-template.json" "$backup/new-flows.json" "$installed_template"
     git -C "$repo" archive "$revision" | tar --no-same-owner -xf - -C "$release"
     [[ -f "$release/backend/app/main.py" && -f "$release/frontend/index.html" ]] || fail '新版本不完整。'
     printf '%s\n' "$revision" > "$release/.bozhong-release"
