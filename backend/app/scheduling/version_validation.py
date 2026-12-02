@@ -12,11 +12,11 @@ from .constraint_validator import validate_plan
 from .outsource_inputs import (load_order_policies, effective_order_steps, process_policy, committed_parts,
                                route_snapshot, device_bindings, device_changeovers, device_times)
 from .outsource_capacity import assess_outsource, daily_capacity_usage
-from .tooling_outages import saved_tooling_blocks
+from .tooling_outages import editable_inherited_tooling, saved_tooling_blocks
 from .occupancy import fixed_task_facts, timestamp
 from .unified_model import working_windows, working_minute
 from .work_details import schedule_details
-from .rolling_progress import can_split_reported, reported_prefix
+from .rolling_progress import can_split_reported, inherited_details, reported_prefix
 from app.services.execution_completion import REPORT_PROGRESS_SQL
 from app.services.duration import duration_for_quantity
 from app.services.process_wait import inherited_process_wait_minutes, process_wait_minutes
@@ -151,17 +151,44 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
     errors=[];details={};normalized={};by_resource=defaultdict(list);by_order=defaultdict(list)
     def error(code,row,message,**extra):errors.append({'code':code,'taskId':row['c_task_id'],'message':message,**extra})
     adopting = changed_ids is None
+    reassigned_tooling = set()
+    source_tool_constraints = {}
     if adopting:
         formal=db.execute(text("select t.* from t_aps_task_schedule_task t join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id where v.c_schedule_status='formal'" )).mappings().all()
         def identity(r):
             facts=fixed_task_facts(r)
             return (r['c_order_id'],r['c_order_process_id'],r['c_resource_id'],r['d_plan_start_time'],
                     r['d_plan_end_time'],r['n_plan_quantity'],r['c_task_status'],bool(r['b_frozen']),
-                    facts['setup_start'],tuple(sorted(facts['tool_instance_ids'])))
+                    facts['setup_start'],r.get('c_freeze_reason'),tuple(sorted(facts['tool_instance_ids'])))
         source_rows=formal
         inherited=defaultdict(deque)
         inherited_sources = _verified_rolling_splits(db, rows, formal, error)
         replaced = {r['c_task_id'] for r in inherited_sources.values()}
+        formal_by_id = {row['c_task_id']: row for row in formal}
+        editable = editable_inherited_tooling(db, formal)
+        for row in rows:
+            stored = row.get('j_schedule_details') or {}
+            lineage = stored.get('executionSourceTaskIds') or []
+            source_id = lineage[-1] if lineage else None
+            if not stored.get('toolingOptional') or not isinstance(stored.get('toolInstanceIds'), list) or (
+                    source_id not in formal_by_id or source_id in replaced):
+                continue
+            source = formal_by_id[source_id]
+            target_identity, source_identity = identity(row), identity(source)
+            if target_identity[:-1] != source_identity[:-1] or stored != {
+                **inherited_details(source), 'toolingOptional': True, 'toolInstanceIds': stored.get('toolInstanceIds'),
+            }:
+                continue
+            if source_id not in editable:
+                if target_identity != source_identity:
+                    error('PROTECTED_TASK_CHANGED', row, '已进入执行或冻结的任务不能替换工装')
+                continue
+            inherited_sources[row['c_task_id']] = source
+            replaced.add(source_id)
+            if target_identity != source_identity or not (source.get('j_schedule_details') or {}).get('toolingOptional'):
+                reassigned_tooling.add(row['c_task_id'])
+                source_tool_constraints[row['c_task_id']] = (source.get('j_schedule_details') or {}).get(
+                    'routeConstraints', row.get('j_process_constraints'))
         for row in formal:
             if row['c_task_id'] not in replaced:
                 inherited[identity(row)].append(row)
@@ -194,13 +221,13 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
     resources={r['c_resource_id']:dict(r) for r in db.execute(text('select * from t_res_base_resource')).mappings()}
     if adopting:
         inherited_planned = [row for row in rows if row['c_task_id'] not in changed_ids and row.get('c_resource_id')
-                             and row['c_task_status'] in ('planned','ready','paused')]
+                             and inherited_sources[row['c_task_id']]['c_task_id'] in editable]
         blocks = saved_tooling_blocks(db, [row['c_task_id'] for row in inherited_planned])
         for row in inherited_planned:
             if message := blocks.get(row['c_task_id']):
                 error('TOOLING_UNAVAILABLE', row, message)
-    tool_instances=load_tool_instances(db) if changed_ids else {}
-    tool_bindings=load_tool_process_bindings(db) if changed_ids else {}
+    tool_instances=load_tool_instances(db) if changed_ids or reassigned_tooling else {}
+    tool_bindings=load_tool_process_bindings(db) if changed_ids or reassigned_tooling else {}
     possible_occupancy={}
     device_process_bindings={}
     policies = load_order_policies(db, {row['c_order_id'] for row in rows})
@@ -333,6 +360,22 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
                 expected_previous=source_predecessors.get(source['c_task_id']) if source else None
                 actual_previous=inherited_sources.get(previous['c_task_id'],{}).get('c_task_id') if previous else None
                 boundary_changed=bool(previous and previous['c_task_id'] in changed_ids) or expected_previous!=actual_previous
+                if resource and task in reassigned_tooling and facts['tool_instance_ids']:
+                    op = _operation(row)
+                    op['constraints'] = as_constraints(source_tool_constraints[task])
+                    required, alternatives = tooling_requirements(op, tool_bindings)
+                    requested = {key:tool_instances[key] for key in required.union(*alternatives) if key in tool_instances}
+                    allowed = eligible_tool_instances(db, requested, {**op, 'resource_id': resource_id,
+                        'resource_code': resource['c_resource_code'], 'workshop_code': resource['c_workshop_code']})
+                    allowed_instances = {i for values in allowed.values() for i in values}
+                    span = max(1, ceil((facts['end'] - facts['setup_start']).total_seconds() / 60))
+                    service = ConstraintService(db, facts['setup_start'], span)
+                    if any(tool not in allowed_instances
+                           or service.tooling_unavailable_blocks(tool) for tool in facts['tool_instance_ids']):
+                        error('TOOLING_UNAVAILABLE', row, '替换后的工装已不可用或与该工序、机台不匹配，请重新排程')
+                    boundary_changed = True
+                if previous and previous['c_task_id'] in reassigned_tooling:
+                    boundary_changed = boundary_changed or bool(normalized[previous['c_task_id']]['tool_instance_ids'])
                 if boundary_changed and resource:
                     before=normalized[previous['c_task_id']] if previous else None
                     service=ConstraintService(db,facts['start'],1)
@@ -441,5 +484,7 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
             previous=row
     capacity=validate_plan(list(normalized.values()))
     for conflict in capacity['errors']:
-        if set(conflict.get('taskIds') or [])&changed_ids:errors.append(conflict)
+        affected = set(conflict.get('taskIds') or [])
+        if affected & changed_ids or (conflict['code'] == 'TOOLING_OVERLAP' and affected & reassigned_tooling):
+            errors.append(conflict)
     return {'valid':not errors,'errors':errors,'details':details}

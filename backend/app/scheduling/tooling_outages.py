@@ -1,7 +1,29 @@
 """Match active tooling outages against saved preparation and production times."""
 from sqlalchemy import text
+from app.services.execution_completion import REPORT_PROGRESS_SQL
 
 from .constraint_model import AVAILABLE_TOOL_MASTER_SQL, AVAILABLE_TOOL_SQL, TOOL_BINDINGS_SQL, tooling_requirements
+
+
+def editable_inherited_tooling(db, rows):
+    """Only change assignments whose execution has not been committed."""
+    candidates = {row['c_task_id'] for row in rows if row.get('c_task_status') in ('planned', 'ready')
+                  and row.get('c_resource_id') and not row.get('b_frozen') and row.get('c_freeze_reason') is None
+                  and not row.get('report_event_count')
+                  and (row.get('j_schedule_details') or {}).get('processingMode') != 'outsource'}
+    if not candidates:
+        return set()
+    protected = db.execute(text(f"""
+        select t.c_task_id from t_aps_task_schedule_task t
+        cross join lateral ({REPORT_PROGRESS_SQL}) progress
+        where t.c_task_id=any(:tasks) and (progress.report_event_count > 0 or exists(
+            select 1 from t_int_mes_dispatch_task d
+            where d.c_status in ('success','pending')
+              and d.c_task_id=any(array_prepend(t.c_task_id::text, array(select jsonb_array_elements_text(
+                  coalesce(t.j_schedule_details->'executionSourceTaskIds','[]'::jsonb))))))
+        )
+    """), {'tasks': sorted(candidates)}).scalars()
+    return candidates.difference(protected)
 
 
 def tooling_outage_impacts(db, *, tool_id=None, proposed=None, version_id=None, task_ids=None):
@@ -50,6 +72,7 @@ def tooling_outage_impacts(db, *, tool_id=None, proposed=None, version_id=None, 
             and (jsonb_exists(t.j_schedule_details->'toolInstanceIds',i.c_tool_instance_id)
             or (coalesce(t.j_schedule_details->'toolInstanceIds','[]'::jsonb)='[]'::jsonb
                 and not jsonb_exists(coalesce(t.j_schedule_details,'{{}}'::jsonb),'routeConstraints')
+                and coalesce(t.j_schedule_details->>'toolingOptional','false') <> 'true'
                 and coalesce(p.j_process_constraints->>'explicitTooling','false') <> 'true'
                 and coalesce(p.j_process_constraints->>'toolingOptional','false') <> 'true'
                 and (i.c_resource_code is null or i.c_resource_code in (m.c_resource_code,m.c_resource_id))

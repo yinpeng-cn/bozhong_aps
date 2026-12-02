@@ -126,7 +126,8 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
         left join t_mst_route_process p on p.c_process_id=op.c_process_id
         left join lateral ({REPORT_PROGRESS_SQL}) progress on t.c_task_status='completed' and t.c_order_id=any(:orders)
         where v.c_schedule_status='formal'
-          and (t.c_order_id=any(:orders) or (t.j_schedule_details->>'processingMode'='outsource' and
+          and (t.c_order_id=any(:orders) or t.c_task_status in ('planned','ready','paused')
+               or (t.j_schedule_details->>'processingMode'='outsource' and
                 (t.d_plan_end_time at time zone 'Asia/Shanghai')::date >= (cast(:started as timestamptz) at time zone 'Asia/Shanghai')::date)
                or t.d_plan_end_time>:started or t.c_task_id in (select distinct on (ft.c_resource_id) ft.c_task_id from t_aps_task_schedule_task ft join t_aps_version_schedule_version fv on fv.c_schedule_version_id=ft.c_schedule_version_id where fv.c_schedule_status='formal' and ft.d_plan_end_time<=:started order by ft.c_resource_id,ft.d_plan_end_time desc))
     """), {'started': started, 'orders':requested_order_ids if source_version_id else []}).mappings().all()
@@ -206,12 +207,15 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
             select :prefix||right(t.c_task_id,32),:version,t.c_order_id,t.c_order_process_id,
                    t.c_resource_id,t.d_plan_start_time,t.d_plan_end_time,t.n_plan_quantity,
                    t.c_task_status,t.c_freeze_reason,t.b_frozen,t.n_expected_version,
-                   coalesce(t.j_schedule_details,'{}'::jsonb) || jsonb_build_object('executionSourceTaskIds',
+                   coalesce(t.j_schedule_details,'{}'::jsonb)
+                   || coalesce(cast(:tooling as jsonb)->t.c_task_id,'{}'::jsonb)
+                   || jsonb_build_object('executionSourceTaskIds',
                      coalesce(t.j_schedule_details->'executionSourceTaskIds','[]'::jsonb) || to_jsonb(t.c_task_id::text))
             from t_aps_task_schedule_task t
             join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
             where v.c_schedule_status='formal' and not (t.c_task_id=any(:replaced))"""), {
             'prefix': new_id('carry')[:16], 'version': version_id, 'replaced': replaced,
+            'tooling': json.dumps(result.inherited_tooling),
         })
         if source_version_id:
             db.execute(text("""update t_aps_version_schedule_version v set c_schedule_status='archived',d_update_time=now()

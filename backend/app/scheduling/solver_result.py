@@ -16,6 +16,7 @@ class SolverResult:
     rule_version_id: str | None = None
     algorithm_version: str = 'unified-contract-v1'
     duration_ms: int | None = None
+    inherited_tooling: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.status not in SOLVER_STATUSES:

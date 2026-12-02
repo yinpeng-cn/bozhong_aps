@@ -140,6 +140,9 @@ def _solve_rolling_unified(db, rows, inherited_rows, started):
             'conflicts':result.conflicts,
         })
     by_id={item['task_id']: item for item in result.tasks}
+    for row in inherited_rows:
+        if tooling := result.inherited_tooling.get(row['c_task_id']):
+            row['j_schedule_details'] = {**(row.get('j_schedule_details') or {}), **tooling}
     for row in rows:
         row['_solved'] = by_id[row['c_task_id']]
     return [(row, by_id[row['c_task_id']]['resource_id'], by_id[row['c_task_id']]['start'], by_id[row['c_task_id']]['end']) for row in rows]

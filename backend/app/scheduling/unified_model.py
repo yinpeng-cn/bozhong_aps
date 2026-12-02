@@ -5,6 +5,7 @@ and a ``ScenarioPolicy``.  This module owns variable creation, resource and
 tooling selection, calendars, fixed occupancy, sequence-dependent transitions,
 solver status and hard-constraint validation.
 """
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from itertools import groupby, product
@@ -24,7 +25,7 @@ from .constraint_model import (
     tooling_requirements,
 )
 from .constraint_validator import validate_plan
-from .tooling_outages import saved_tooling_blocks
+from .tooling_outages import editable_inherited_tooling, saved_tooling_blocks
 from .occupancy import fixed_task_facts, timestamp
 from .outsource_capacity import SupplierCapacity, assess_outsource
 from .outsource_inputs import device_bindings, device_changeovers
@@ -225,6 +226,115 @@ class UnifiedCPSATSolver:
         be=min(horizon,ceil((facts['end']-started).total_seconds()/60))
         return facts['resource_id'],bs,be,prefix
 
+    def _repair_inherited_tooling(self, rows, resources, tooling, tool_bindings, bindings, blocked):
+        """Rematch unavailable tools within the machine and time already reserved."""
+        def operation(row, tools=(), *, optional=True):
+            saved = as_constraints(row.get('j_schedule_details'))
+            constraints = {**as_constraints(saved.get('routeConstraints',
+                row.get('j_process_constraints') or row.get('_constraints'))), **(saved.get('routeTiming') or {})}
+            if optional or saved.get('toolingOptional'):
+                constraints['toolingOptional'] = True
+            return {'product_id': row.get('c_product_id'), 'process_code': row.get('c_process_code'),
+                    'process_name': row.get('c_process_name'), 'selectedToolInstances': list(tools),
+                    'reprepare_tooling': saved.get('toolingReprepared', False),
+                    'resource_changeover_minutes': device_changeovers(bindings.get(row.get('c_process_code'), ())),
+                    'constraints': constraints}
+
+        candidates = []
+        facts = {}
+        for row in rows:
+            fact = fixed_task_facts(row)
+            task = fact['task_id']
+            facts[id(row)] = fact
+            if not row.get('c_task_id') or row.get('c_task_status') not in ('planned', 'ready') or not (
+                    fact['resource_id'] and fact['setup_start'] and fact['end']):
+                continue
+            stored = as_constraints(row.get('j_schedule_details'))
+            missing_history = ('routeConstraints' not in stored and not stored.get('toolInstanceIds')
+                               and not stored.get('toolingOptional')
+                               and any(tooling_requirements(operation(row, optional=False), tool_bindings)))
+            if task in blocked or missing_history:
+                candidates.append(row)
+        editable = editable_inherited_tooling(self.db, candidates)
+        if not editable:
+            return {}
+
+        reservations, machines = defaultdict(list), defaultdict(list)
+        for row in rows:
+            task = row.get('c_task_id')
+            fact = facts[id(row)]
+            if not fact['setup_start'] or not fact['end'] or not fact['resource_id']:
+                continue
+            machines[fact['resource_id']].append(row)
+            if task in editable:
+                continue
+            tools = fact['tool_instance_ids']
+            if not tools and 'routeConstraints' not in (row.get('j_schedule_details') or {}):
+                tools = possible_bound_tool_instances(self.db, tooling, tool_bindings, operation(row, optional=False),
+                                                      resources.get(fact['resource_id']))
+            for tool in tools:
+                reservations[tool].append((fact['setup_start'], fact['end']))
+
+        previous, following = {}, {}
+        for chain in machines.values():
+            chain.sort(key=lambda row: (facts[id(row)]['setup_start'], facts[id(row)]['task_id']))
+            for before, after in zip(chain, chain[1:]):
+                previous[id(after)] = before
+                following[id(before)] = after
+
+        def fits_setup(before, after, proposed, resource):
+            current = facts[id(after)]
+            if current['end'] <= self.started:
+                return True
+            prep_start = current['setup_start']
+            span = (current['start'] - prep_start).total_seconds() / 60
+            service = ConstraintService(self.db, prep_start, max(1, ceil(span)))
+            before_op = operation(before, proposed.get(id(before), facts[id(before)]['tool_instance_ids'])) if before else {}
+            after_op = operation(after, proposed.get(id(after), current['tool_instance_ids']))
+            required, _ = self.service.transition(before_op, after_op, resource.get('c_resource_code'),
+                                                  opening=0 in service.shift_openings(resource))
+            return required <= working_minute(working_windows(service.calendar_blocks(resource), service.horizon), span)
+
+        repairs = {}
+        for row in sorted(candidates, key=lambda row: (facts[id(row)]['setup_start'], row['c_task_id'])):
+            task = row['c_task_id']
+            if task not in editable:
+                continue
+            fact = facts[id(row)]
+            begin, end = fact['setup_start'], fact['end']
+            resource = resources.get(fact['resource_id'])
+            selected = set()
+            if resource and begin >= self.started:
+                op = operation(row, optional=False)
+                required, alternatives = tooling_requirements(op, tool_bindings)
+                requested = {key: tooling[key] for key in required.union(*alternatives) if key in tooling}
+                scoped = {**op, 'resource_id': fact['resource_id'], 'resource_code': resource.get('c_resource_code'),
+                          'workshop_code': resource.get('c_workshop_code')}
+                eligible = eligible_tool_instances(self.db, requested, scoped)
+                span = max(1, ceil((end - begin).total_seconds() / 60))
+                saved_tools = set(fact['tool_instance_ids'])
+                for group in matched_tool_groups(required, alternatives, eligible):
+                    if group & selected:
+                        continue
+                    for tool in sorted(group, key=lambda tool: (tool not in saved_tools, tool)):
+                        if any(begin < finish and end > start for start, finish in reservations[tool]):
+                            continue
+                        if tooling_unavailable_intervals(self.db, tool, begin, span):
+                            continue
+                        proposed = {id(row): selected | {tool}}
+                        successor = following.get(id(row))
+                        if not fits_setup(previous.get(id(row)), row, proposed, resource):
+                            continue
+                        if successor and successor.get('c_task_id') not in editable and not fits_setup(row, successor, proposed, resource):
+                            continue
+                        selected.add(tool)
+                        reservations[tool].append((begin, end))
+                        break
+            tools = sorted(selected)
+            repairs[task] = {'toolInstanceIds': tools, 'toolingOptional': True}
+            fact['tool_instance_ids'] = tools
+        return repairs
+
     def solve(self, snapshot: PlanningSnapshot, policy: ScenarioPolicy) -> SolverResult:
         operations = (self._operation(task) for task in snapshot.tasks)
         if not any(optional_route_tooling(op['constraints']) and any(tooling_requirements(op)) for op in operations):
@@ -373,15 +483,17 @@ class UnifiedCPSATSolver:
         fixed_tool_blocks={}
         for instance_id in sorted({instance for values in tooling.values() for instance in values}):
             fixed_tool_blocks[str(instance_id)]=tooling_unavailable_intervals(self.db,instance_id,self.started,self.horizon)
-        inherited = [row['c_task_id'] for row in formal_rows if row.get('c_task_id')
-                     and row.get('c_task_status') in ('planned','ready','paused')]
-        if inherited:
-            issues = [{'code':'TOOLING_UNAVAILABLE','taskId':task_id,'message':message}
-                      for task_id,message in saved_tooling_blocks(self.db, inherited).items()]
-            if issues and policy.persist_result:
-                return SolverResult(status='infeasible', solver_status='infeasible', conflicts=issues, warnings=warnings,
-                                    input_snapshot_id=snapshot.snapshot_id, rule_version_id=snapshot.rule_version_id)
-            warnings.extend(issues)
+        inherited = [row['c_task_id'] for row in formal_rows if row.get('c_task_id') and row.get('c_resource_id')
+                     and row.get('c_task_status') in ('planned','ready','paused')
+                     and (row['d_plan_end_time'] > self.started or policy.persist_result)]
+        blocked = saved_tooling_blocks(self.db, inherited)
+        repairs = (self._repair_inherited_tooling(formal_rows, resource_info, tooling, tool_bindings, bindings, blocked)
+                   if policy.persist_result else {})
+        if repairs:
+            formal_rows = [{**row, 'j_schedule_details': {**(row.get('j_schedule_details') or {}), **repairs[row['c_task_id']]}}
+                           if row.get('c_task_id') in repairs else row for row in formal_rows]
+        warnings.extend({'code':'FORMAL_TOOLING_ASSIGNMENT_PRESERVED','taskId':task,'message':message}
+                        for task,message in blocked.items() if task not in repairs)
         for row in formal_rows:
             vendor_capacity.add_formal(row)
         formal_facts=[fixed_task_facts(row) for row in formal_rows]
@@ -401,24 +513,16 @@ class UnifiedCPSATSolver:
             if fixed:
                 rid,bs,be,_=fixed
                 if be>bs:
+                    stored = as_constraints(row.get('j_schedule_details'))
                     formal_operation = {
                         'product_id':row.get('c_product_id'),
                         'process_code':row.get('c_process_code'),
-                        'constraints':facts['details'].get('routeConstraints', row.get('j_process_constraints') or row.get('_constraints')),
+                        'constraints':stored.get('routeConstraints', row.get('j_process_constraints') or row.get('_constraints')),
                     }
                     reserved_tools = facts['tool_instance_ids']
-                    if (not reserved_tools and 'routeConstraints' not in facts['details']
-                            and not optional_route_tooling(formal_operation['constraints'])):
-                        required, groups = tooling_requirements(formal_operation)
-                        if required or groups:
-                            conflicts.append({'code':'FORMAL_TOOLING_FACTS_MISSING','taskId':facts['task_id'],
-                                              'toolIds': sorted(required.union(*groups)),
-                                              'toolGroups': [[key] for key in sorted(required)] + [sorted(g) for g in groups],
-                                              'message':'正式任务缺少物理工装占用记录，请确认工装并重新排程'})
-                            model.add(False)
-                        else:
-                            reserved_tools = possible_bound_tool_instances(
-                                self.db, tooling, tool_bindings, formal_operation, resource_info.get(str(rid)))
+                    if not reserved_tools and 'routeConstraints' not in stored and not stored.get('toolingOptional'):
+                        reserved_tools = possible_bound_tool_instances(
+                            self.db, tooling, tool_bindings, formal_operation, resource_info.get(str(rid)))
                     fixed_resource_blocks.setdefault(str(rid),[]).append((bs,be))
                     for tool in reserved_tools:
                         fixed_tool_blocks.setdefault(str(tool),[]).append((bs,be))
@@ -763,7 +867,8 @@ class UnifiedCPSATSolver:
                             'reprepare_tooling':facts_details.get('toolingReprepared', False),
                             'resource_changeover_minutes': device_changeovers(process_bindings),
                             'constraints':{**as_constraints(facts_details.get('routeConstraints', row.get('j_process_constraints') or row.get('_constraints'))),
-                                           **(facts_details.get('routeTiming') or {})}}
+                                           **(facts_details.get('routeTiming') or {}),
+                                           **({'toolingOptional': True} if facts_details.get('toolingOptional') else {})}}
                 operations[index]=operation(last_row)
                 entry_operations[index]=operation(first_row)
                 node_task_ids[index]=last['task_id']
@@ -1057,7 +1162,7 @@ class UnifiedCPSATSolver:
         elapsed = int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000)
         return SolverResult(status=status, solver_status=status, objective_value=solver.value(reported_objective), tasks=solved,
                             conflicts=conflicts, warnings=warnings, input_snapshot_id=snapshot.snapshot_id,
-                            rule_version_id=snapshot.rule_version_id, duration_ms=elapsed)
+                            rule_version_id=snapshot.rule_version_id, duration_ms=elapsed, inherited_tooling=repairs)
 
     def _new_solver(self, seconds):
         solver = cp_model.CpSolver()

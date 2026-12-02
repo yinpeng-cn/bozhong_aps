@@ -252,8 +252,8 @@ def possible_bound_tool_instances(db, tool_instances, process_bindings, operatio
     """Protect possible occupancy of an older formal task lacking instance facts."""
     if optional_route_tooling(operation.get('constraints') or operation.get('_constraints')):
         return set()
-    process = operation.get('process_code') or operation.get('c_process_code')
-    candidates = {tool: tool_instances[tool] for tool in process_bindings.get(str(process), ())
+    required, alternatives = tooling_requirements(operation, process_bindings)
+    candidates = {tool: tool_instances[tool] for tool in required.union(*alternatives)
                   if tool in tool_instances}
     if candidates and resource and resource.get('c_workshop_code'):
         candidates = eligible_tool_instances(db, candidates, {
