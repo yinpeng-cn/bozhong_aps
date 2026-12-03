@@ -5,9 +5,10 @@
     ? 'http://127.0.0.1:8001/api/v1' : null;
   const base = window.BZ_API_BASE || (window.location.protocol === 'file:' ? 'http://127.0.0.1:8001/api/v1' : localBackend || `${window.location.origin}/api/v1`);
   const store = window.localStorage;
+  const accessToken = () => store.getItem('bz.accessToken') || window.sessionStorage.getItem('bz.accessToken');
   async function request(path, options = {}) {
     const headers = {'Content-Type': 'application/json', ...(options.headers || {})};
-    const token = store.getItem('bz.accessToken') || window.sessionStorage.getItem('bz.accessToken');
+    const token = accessToken();
     if (token) headers.Authorization = `Bearer ${token}`;
     let response;
     try {
@@ -18,7 +19,7 @@
     }
     const body = await response.json().catch(() => ({}));
     // 旧请求可能在重新登录后才返回 401，只有当失败请求仍使用当前会话时才清理会话。
-    const currentToken = store.getItem('bz.accessToken') || window.sessionStorage.getItem('bz.accessToken');
+    const currentToken = accessToken();
     if (response.status === 401 && token && token === currentToken) {
       store.removeItem('bz.accessToken');
       window.sessionStorage.removeItem('bz.accessToken');
@@ -27,18 +28,14 @@
     if (!response.ok) {
       const error = new Error(body?.detail?.message || body?.message || `接口请求失败（${response.status}）`);
       error.status = response.status;
+      error.detail = body.detail || body;
       throw error;
-    }
-    // Revalidate an open scheduling checklist only after a configuration write commits.
-    const method=(options.method || 'GET').toUpperCase();
-    if (['POST','PUT','PATCH','DELETE'].includes(method) && !path.endsWith('/preview') &&
-        /^\/(aps\/(resources|process-workshops|routes|tooling)|integration\/(calendar|erp\/calendar))(\/|$)/.test(path)) {
-      window.dispatchEvent(new CustomEvent('bz:schedule-config-saved'));
     }
     return body;
   }
   window.BZApi = {
     base,
+    accessToken,
     request,
     login: (username, password) => request('/auth/login', {method:'POST', body:JSON.stringify({username,password})}),
     currentPermissions: () => request('/auth/me/permissions'),
@@ -59,7 +56,7 @@
       return {...first, items: [ ...(first.items || []), ...pages.flatMap(page => page.items || []) ]};
     },
     evaluations: () => request('/aps/evaluations'),
-    schedule: (orderIds, ruleVersionId='rule-default', {pendingOnly=false,sourceVersionId=null}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly,source_version_id:sourceVersionId})}),
+    schedule: (orderIds, ruleVersionId=null, {pendingOnly=false,sourceVersionId=null}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly,source_version_id:sourceVersionId})}),
     scheduleReadiness: (orderIds=[],formalTaskIds=[]) => {
       const query = new URLSearchParams();
       orderIds.forEach(id => query.append('order_ids', id));
@@ -69,10 +66,10 @@
     versions: () => request('/aps/schedule-versions'),
     risks: () => request('/aps/risks'),
     mesPush: payload => request('/integration/mes/push', {method:'POST', body:JSON.stringify(payload)}),
-    integrationLogs: () => request('/integration/logs'),
+    integrationLogs: batch => request('/integration/logs'+(batch?'?batch_id='+encodeURIComponent(batch):'')),
     erpSyncStatus: () => request('/integration/erp/sync-status'),
-    triggerK3FullSync: () => request('/integration/erp/k3/full-sync', {method:'POST', body:'{}'}),
-    mesCompensations: (status='') => request(`/integration/mes/compensations${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+    triggerK3FullSync: (scope='full') => request('/integration/erp/k3/full-sync?scope='+encodeURIComponent(scope), {method:'POST', body:'{}'}),
+    mesCompensations: (status='',batch='') => request('/integration/mes/compensations?'+new URLSearchParams({...status&&{status},...batch&&{batch_id:batch}})),
     retryMesCompensation: id => request(`/integration/mes/compensations/${encodeURIComponent(id)}/retry`, {method:'POST', body:'{}'}),
     closeMesCompensation: id => request(`/integration/mes/compensations/${encodeURIComponent(id)}/close`, {method:'POST', body:'{}'}),
     syncMesActual: () => request('/integration/mes/actual-sync', {method:'POST', body:'{}'}),
@@ -80,10 +77,6 @@
     mesReportTasks: key => request(`/integration/mes/reports/${encodeURIComponent(key)}/tasks`),
     confirmMesReport: (key, payload) => request(`/integration/mes/reports/${encodeURIComponent(key)}/confirm`, {method:'POST', body:JSON.stringify(payload)}),
     rules: () => request('/aps/rules'),
-    debugTimes: (params = {}) => request(`/aps/debug-times?${new URLSearchParams(params)}`),
-    createDebugTime: payload => request('/aps/debug-times', {method:'POST', body:JSON.stringify(payload)}),
-    updateDebugTime: (id, payload) => request(`/aps/debug-times/${encodeURIComponent(id)}`, {method:'PUT', body:JSON.stringify(payload)}),
-    disableDebugTime: id => request(`/aps/debug-times/${encodeURIComponent(id)}`, {method:'DELETE', body:'{}'}),
     permissionSummary: () => request('/aps/permissions/summary'),
     permissionCatalog: () => request('/aps/permissions/catalog'),
     roles: (params = {}) => request(`/aps/roles?${new URLSearchParams(params)}`),
@@ -92,6 +85,9 @@
     scopeBindings: () => request('/aps/scope-bindings'),
     createScopeBinding: payload => request('/aps/scope-bindings', {method:'POST', body:JSON.stringify(payload)}),
     deleteScopeBinding: id => request(`/aps/scope-bindings/${encodeURIComponent(id)}`, {method:'DELETE'}),
+    createRollingVersion: (versionId, taskIds) => request('/aps/rolling-versions', {method:'POST',
+      body:JSON.stringify({schedule_version_id:versionId, task_ids:taskIds})}),
+    replanRolling: payload => request('/aps/rolling-replans', {method:'POST', body:JSON.stringify(payload)}),
     rollingComparison: versionId => request(`/aps/rolling-comparison${versionId ? `?version_id=${encodeURIComponent(versionId)}` : ''}`),
     adjustTask: (taskId, payload) => request(`/aps/tasks/${encodeURIComponent(taskId)}/adjust`, {method:'POST', body:JSON.stringify(payload)}),
     requestTaskAdjustment: (taskId, payload) => request(`/aps/tasks/${encodeURIComponent(taskId)}/adjustment-requests`, {method:'POST', body:JSON.stringify(payload)}),
@@ -100,6 +96,7 @@
     rejectAdjustment: (requestId, payload) => request(`/aps/tasks/adjustment-requests/${encodeURIComponent(requestId)}/reject`, {method:'POST', body:JSON.stringify(payload)}),
     pauseTask: (taskId, payload={}) => request(`/aps/tasks/${encodeURIComponent(taskId)}/pause`, {method:'POST', body:JSON.stringify(payload)}),
     resumeTask: taskId => request(`/aps/tasks/${encodeURIComponent(taskId)}/resume`, {method:'POST', body:'{}'}),
+    batchTaskStatus: payload => request('/aps/tasks/status/batch', {method:'POST', body:JSON.stringify(payload)}),
     mesEvent: payload => request('/integration/mes/events',{method:'POST',body:JSON.stringify(payload)})
   };
 })();

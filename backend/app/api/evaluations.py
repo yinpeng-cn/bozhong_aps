@@ -1,4 +1,5 @@
 from app.services.order_quantity import below_minimum_order_quantity
+from app.services.dispatch_boundary import DISPATCH_FACT
 from app.services.workshop_binding import process_workshops
 from datetime import datetime, timezone, timedelta
 from math import ceil
@@ -52,15 +53,18 @@ def _finite_capacity_trial(db, process_rows, earliest, product_id=None, *, speci
         return None, None, [{'code': 'ROUTE_MISSING', 'message': '改善方案缺少工艺路线'}]
     service = ConstraintService(db, earliest, 10080)
     resources = [dict(row) for row in service.resources(require_workshop=True)]
-    formal_occupancy = db.execute(text("""select t.*,op.n_sequence_no,o.c_product_id,p.c_process_code,p.j_process_constraints
-        from t_aps_task_schedule_task t
+    formal_occupancy = db.execute(text(f"""select t.*,op.n_sequence_no,o.c_product_id,p.c_process_code,p.j_process_constraints,dispatch.c_status as dispatch_status
+        from v_aps_effective_schedule_task t
         join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
         left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
         left join t_ord_base_production_order o on o.c_order_id=t.c_order_id
         left join t_mst_route_process p on p.c_process_id=op.c_process_id
+        left join lateral ({DISPATCH_FACT}) dispatch on t.c_task_status='paused'
         where v.c_schedule_status='formal' and ((t.j_schedule_details->>'processingMode'='outsource' and
               (t.d_plan_end_time at time zone 'Asia/Shanghai')::date >= (cast(:start as timestamptz) at time zone 'Asia/Shanghai')::date)
-            or t.d_plan_end_time>:start or t.c_task_id in (select distinct on (ft.c_resource_id) ft.c_task_id from t_aps_task_schedule_task ft join t_aps_version_schedule_version fv on fv.c_schedule_version_id=ft.c_schedule_version_id where fv.c_schedule_status='formal' and ft.d_plan_end_time<=:start order by ft.c_resource_id,ft.d_plan_end_time desc)) """),
+            or t.d_plan_end_time>:start or t.c_task_id in (select distinct on (ft.c_resource_id) ft.c_task_id from v_aps_effective_schedule_task ft join t_aps_version_schedule_version fv on fv.c_schedule_version_id=ft.c_schedule_version_id where fv.c_schedule_status='formal' and ft.d_plan_end_time<=:start
+                and ft.c_task_status <> 'cancelled' and (ft.c_task_status <> 'paused' or ft.b_frozen)
+                order by ft.c_resource_id,ft.d_plan_end_time desc)) """),
         {'start': earliest, 'until': earliest + timedelta(minutes=10080)}).mappings().all()
     tasks = []
     bindings = device_bindings(db, {row.get('c_process_code') for row in process_rows})
@@ -153,7 +157,7 @@ def evaluate(order_id: str, db: Session=Depends(get_db), user=Depends(require_pe
             release_at = max(release_at,fact['returnedAt']) if release_at else fact['returnedAt']
     process_rows = trial_processes
     minutes=sum(float(row['n_standard_duration'] or 0) for row in process_rows)
-    baseline_end=db.execute(text("select max(d_plan_end_time) from t_aps_task_schedule_task t join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id where v.c_schedule_status='formal'")).scalar()
+    baseline_end=db.execute(text("select max(d_plan_end_time) from v_aps_effective_schedule_task t join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id where v.c_schedule_status='formal'")).scalar()
     start=now  # The solver reserves each formal resource independently.
     manual_arrival=order.get('d_expected_arrival_time')
     if manual_arrival:

@@ -1,0 +1,107 @@
+"""A Kingdee header may have several rows with the same product and order number."""
+import importlib.util
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from app.api.integration_sync import _erp_order_business_status
+
+spec = importlib.util.spec_from_file_location('k3_adapter',
+    Path(__file__).resolve().parents[1] / 'integrations/node-red/k3cloud_source_adapter.py')
+adapter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adapter)
+
+
+class Source:
+    def __init__(self, rows):
+        self.rows = rows
+        self.requests = []
+
+    def query(self, form, fields, condition, *, start_row, **kwargs):
+        self.requests.append(condition)
+        return self.rows if not start_row else []
+
+
+def previous(order, entry=None, sale='SO'):
+    return dict(orderId=order, orderNo='MO', sourceHeaderId='101', sourceEntryId=entry,
+                salesOrderNo=sale, productId='P', tracked=True)
+
+
+def test_cross_window_status_preserves_stable_sibling_ids():
+    client = Source([[101,2,'P','5','SO'], [101,1,'P','3','SO']])
+    active = [{'sourceHeaderId':'101','sourceEntryId':'1','productId':'P'}]
+    orders, updates = adapter.resolve_order_lines(client,active,[previous('old-a','1'),previous('old-b','2')],'now')
+    assert [row['orderId'] for row in orders] == ['old-a']
+    assert [(r['orderId'],r['businessStatus'],r['statusOnly']) for r in updates] == [('old-b','5',True)]
+    assert set(client.requests) == {'FID IN (101)'}
+
+
+def test_ambiguous_old_rows_are_left_for_review():
+    client = Source([[101,1,'P','5','SO'], [101,2,'P','3','SO']])
+    orders, updates = adapter.resolve_order_lines(client,[],[previous('old-a'),previous('old-b')],'now')
+    assert orders == []
+    assert {r['orderId'] for r in updates} == {'old-a','old-b'}
+    assert all(r['identityReview']==['1','2'] and 'businessStatus' not in r for r in updates)
+
+
+@pytest.mark.parametrize(('field','status'), [('5','已完工'),('6','结案'),('7','结算'),('4','开工'),(None,None)])
+def test_business_status_is_independent_of_remark_audit_and_mes(field,status):
+    assert _erp_order_business_status({'FStatus':field,'remark':'完工后包装','FDocumentStatus':'C','completed':True})==status
+
+
+def test_manual_refresh_only_reads_catalogs_needed_for_orders():
+    existing = [
+        {'orderId': oid, 'productId': 'P'+oid, 'hasProductMaster': oid != 'missing', 'orderQuantity': 500}
+        for oid in ('same','quantity','product','missing')
+    ]
+    orders = [{'orderId': oid, 'productId': 'changed' if oid=='product' else 'P'+oid,
+               'orderQuantity': 800 if oid=='quantity' else 500.0}
+              for oid in ('same','quantity','product','missing','new')]
+    assert adapter._products_for_order_refresh(orders,existing) == {'Pquantity','changed','Pmissing','Pnew'}
+
+
+def test_order_only_snapshot_keeps_full_membership_and_terminal_updates(monkeypatch):
+    from datetime import datetime
+    now = datetime.now(adapter.ZoneInfo('Asia/Shanghai')).date().isoformat()
+    rows = [[101,'MO',now,'C','P','Product',500,now,now,'org','C1','customer','SO','','3',
+             'SCDD03_SYS','type',1]]
+    def read(client, start, end, *, page_size, complete):
+        assert complete
+        return rows
+    monkeypatch.setattr(adapter, 'production_order_rows', read)
+    existing = [dict(previous('old-a','1'), hasProductMaster=True,orderQuantity=500),previous('old-b','2')]
+    monkeypatch.setattr(adapter, 'tracked_source_lines', lambda token: existing)
+    source = Source([[101,1,'P','3','SO'],[101,2,'P','5','SO']])
+    monkeypatch.setattr(adapter, 'K3Client', lambda **kwargs: source)
+    snapshot = adapter.build_payload(orders_only=True)
+    assert snapshot['ordersComplete']
+    assert set(snapshot['entities']) == {'orders','customers'}
+    orders = snapshot['entities']['orders']
+    assert [r['orderId'] for r in orders]==['old-a','old-b']
+    assert orders[1]['statusOnly'] and orders[1]['businessStatus']=='5'
+
+
+def test_source_lines_use_the_current_node_red_token(monkeypatch):
+    monkeypatch.delenv('APS_BASE_URL', raising=False)
+    monkeypatch.setenv('APS_TOKEN', 'old-token')
+    response = Mock()
+    response.json.return_value = {'items': []}
+    get = Mock(return_value=response)
+    monkeypatch.setattr(adapter.requests, 'get', get)
+    assert adapter.tracked_source_lines('current-token') == []
+    get.assert_called_once_with('http://127.0.0.1:8010/api/v1/integration/erp/orders/source-lines',
+                                headers={'Authorization':'Bearer current-token'}, timeout=(3, 30))
+
+
+def test_sales_customer_lookup_batches_missing_header_customers_and_pages():
+    refs = ['custom'+str(i) for i in range(120)]
+    class SalesSource:
+        calls = []
+        def query(self, form, fields, condition, limit, start_row):
+            self.calls.append((condition,start_row))
+            matches = [r for r in refs if "'"+r+"'" in condition]
+            return [[i,r,'C'+r,'customer'] for i,r in enumerate(matches[start_row:start_row+60])]
+    source = SalesSource()
+    rows = [[None]*10+[None,None,ref] for ref in refs]+[[None]*10+['already','customer','skip']]
+    assert set(adapter._sales_demand_customers(source, rows)) == set(refs)
+    assert len(source.calls)==3 and all('skip' not in cond for cond,_ in source.calls)

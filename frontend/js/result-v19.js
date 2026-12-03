@@ -1,6 +1,7 @@
 (()=>{
   const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
-  const days=[];
+  const days=[],dayKeys=[];
+  const dateForDay=day=>dayKeys[days.indexOf(day)];
   const devices=[];
   let version='—';
   // 展示用版本号与后端边界用版本 ID 是两个不同字段；滚动对比接口只接受 ID。
@@ -48,7 +49,7 @@
       resultWorkshopConfig[key]={name,shop:name};
       if(host){
         const button=document.createElement('button');button.dataset.resultWorkshop=key;button.textContent=name;
-        button.onclick=e=>{e.preventDefault();e.stopPropagation();const group=button.closest('.side-nav-group'),parent=group?.querySelector('.result-nav-parent');parent?.onclick?.(e);group?.classList.remove('collapsed');setResultWorkshop(key)};
+        button.onclick=openResultWorkshop;
         host.appendChild(button);
       }
     });
@@ -59,21 +60,18 @@
   const resultDeviceMatch=d=>d.shop===resultWorkshopShop();
   const hasResultListFilter=()=>Boolean(resultListOrderNo||resultListDeviceCode);
   const isFilteredResultList=()=>resultViewMode==='list'&&hasResultListFilter();
-  // 正式结果默认只展示本版本实际占用的设备。此前把全部设备台账（含
-  // 回放、区域同步和未参与本次排产的设备）全部铺开，导致结果页出现
-  // 大片空白，和原型“本次排产设备”视图不一致。进入调整模式后仍展示
-  // 该车间全部设备，保证任务可以拖到其他候选设备。
-  function resultDisplayDevices(){
-    const all=devices.filter(resultDeviceMatch);
-    if(resultAdjustMode)return all;
-    const taskCodes=new Set(loadTasks.filter(task=>all.some(device=>device.code===task.device)).map(task=>task.device));
-    return taskCodes.size?all.filter(device=>taskCodes.has(device.code)):all;
+  let elapsedSegments=[];
+  function resultDisplayDevices(tasksByDevice,elapsedByDevice){
+    const firstTime=device=>tasksByDevice.get(device.code)?.[0]?.task.start
+      ??elapsedByDevice.get(device.code)?.[0]?.start??Infinity;
+    return devices.filter(resultDeviceMatch).sort((a,b)=>
+      Number(tasksByDevice.has(b.code))-Number(tasksByDevice.has(a.code))||firstTime(a)-firstTime(b)||0);
   }
 
   const resultOrderMeta={};
   const resultGapDetails=new Map();
   // V1.9.131：维护事件与智能排程共用同一份设备不可用窗口，避免“甘特显示维护但算法仍排任务”的数据口径不一致。
-  const maintenanceFallback=[];  const maintenanceEvents=(window.BZMaintenanceSchedule?.events?.length?window.BZMaintenanceSchedule.events:maintenanceFallback).map(event=>({
+  const maintenanceEvents=(window.BZMaintenanceSchedule?.events||[]).map(event=>({
     ...event,
     id:event.id||`MNT-${String(event.date||'').replace('-','')}-${event.device}-${event.start}`,
     content:event.content||({temporary:'设备临时停机检查与恢复确认。',planned:'按设备维护计划执行计划维护。',upkeep:'执行周期保养、清洁、润滑与点检。'}[event.type]||'设备不可用窗口。'),
@@ -88,7 +86,7 @@
   const isSnapshotView=()=>resultMode()!=='current';
   const usesSnapshotTime=()=>isSnapshotView()&&!!versionId;
   const resultVersionKind=()=>resultMode()==='preview'?'未采纳预排':isSnapshotView()?'历史已采纳':'当前已采纳';
-  function cloneResultSnapshot(){return {version,versionId,days:[...days],devices:devices.map(d=>({...d})),orderMeta:structuredClone(resultOrderMeta),loadTasks:loadTasks.map(t=>({...t})),deviceLoads:Object.fromEntries(devices.map(d=>[d.code,d.load])),period:$('#resultPeriod')?.textContent||'',workshopMode:resultWorkshopMode}}
+  function cloneResultSnapshot(){return {version,versionId,days:[...days],dayKeys:[...dayKeys],devices:devices.map(d=>({...d})),orderMeta:structuredClone(resultOrderMeta),loadTasks:loadTasks.map(t=>({...t})),deviceLoads:Object.fromEntries(devices.map(d=>[d.code,d.load])),period:$('#resultPeriod')?.textContent||'',workshopMode:resultWorkshopMode}}
   function ensureHistoricalReturn(){let btn=$('#returnCurrentResultBtn');if(btn)return btn;btn=document.createElement('button');btn.id='returnCurrentResultBtn';btn.className='outline';btn.textContent='返回当前正式结果';btn.style.display='none';const host=$('.result-tools>div:last-child');host?.insertBefore(btn,$('#exportResultBtn'));btn.onclick=returnCurrentResult;return btn}
   function updateResultNavigation(){const filtered=isFilteredResultList(),name=filtered?'筛选结果':resultWorkshopName();const label=$('#resultWorkshopLabel');if(label)label.textContent=name;$$('[data-result-workshop]').forEach(b=>b.classList.toggle('on',!filtered&&b.dataset.resultWorkshop===resultWorkshopMode));if($('#result')?.classList.contains('show')){const tab=$('#tab'),crumb=$('#crumb');if(tab)tab.textContent='排产结果';if(crumb)crumb.textContent=`排产工作台 / 排产结果 / ${name}`}}
   function updateResultHeader(){
@@ -100,7 +98,15 @@
     updateResultNavigation();
   }
   function setResultWorkshop(mode,render=true){const normalized=mode==='back'?'notebook':mode,nextMode=resultWorkshopConfig[normalized]?normalized:'front';if(nextMode!==resultWorkshopMode)resultDeviceFilter='';resultListOrderNo='';resultListDeviceCode='';resultWorkshopMode=nextMode;updateResultHeader();if(render)renderLoad()}
-  function resultPointText(point){const idx=Math.max(0,Math.min(days.length-1,Math.floor(point))),fraction=Math.max(0,Math.min(.999,point-Math.floor(point))),meta=calendarTicks(days[idx]),minutes=meta.start+fraction*(meta.end-meta.start);return `${new Date().getFullYear()}-${days[idx].split(' ')[0]} ${timeText(minutes)}`}
+  function openResultWorkshop(event){
+    event.preventDefault();
+    event.stopPropagation();
+    const button=event.currentTarget,group=button.closest('.side-nav-group'),parent=group?.querySelector('.result-nav-parent');
+    if(!$('#result')?.classList.contains('show'))parent?.onclick?.();
+    group?.classList.remove('collapsed');
+    parent?.setAttribute('aria-expanded','true');
+    setResultWorkshop(button.dataset.resultWorkshop);
+  }
   // V1.9.119：非连续跨日边界保留 10px + 日期分隔线 + 10px 的纯视觉间隔。
   // 时间刻度、任务/换型/维护甘特、当前时间线、拖拽预览全部共用同一套“时间 -> X 坐标”换算。
   // 视觉间隔本身不代表生产时间；只有前一日有效结束时刻与次日有效开始时刻业务上连续时，甘特才允许视觉穿过该间隔。
@@ -111,28 +117,41 @@
   const AXIS_NORMAL_SHIFT_MINUTES=600;
   const AXIS_NORMAL_DAY_WIDTH_PX=520;
   const AXIS_PX_PER_MINUTE=AXIS_NORMAL_DAY_WIDTH_PX/AXIS_NORMAL_SHIFT_MINUTES;
-  function axisDaySpanMinutes(dayIndex,workshop=''){
-    const idx=Math.max(0,Math.min(days.length-1,Number(dayIndex)||0)),meta=axisCalendarTicks(days[idx],workshop);
-    return Math.max(1,meta.end-meta.start);
+  let renderingAxis=null,snapshotGanttRange=null;
+  const AXIS_STOP_DAY_WIDTH_PX=96;
+  function axisDayTimeWidthPx(dayIndex,workshop=''){
+    const meta=axisCalendarTicks(days[dayIndex],workshop);
+    // 停产日保留日期栏；固定宽度仅用于显示，不代表工时。
+    return calendarAvailable(meta)?Math.max(1,meta.end-meta.start)*AXIS_PX_PER_MINUTE:AXIS_STOP_DAY_WIDTH_PX;
   }
-  function axisDayTimeWidthPx(dayIndex,workshop=''){return axisDaySpanMinutes(dayIndex,workshop)*AXIS_PX_PER_MINUTE}
   function axisDayWidthPx(dayIndex,workshop=''){
     return axisDayTimeWidthPx(dayIndex,workshop)+axisBoundaryPad(dayIndex,workshop)+axisBoundaryPad(dayIndex+1,workshop);
   }
   function axisTotalWidthPx(workshop=''){let total=0;for(let i=0;i<days.length;i++)total+=axisDayWidthPx(i,workshop);return Math.max(1,total)}
   function axisPct(point,workshop=''){
     const numeric=Math.max(0,Math.min(days.length,Number(point)||0));
+    if(usesSnapshotTime()||workshop==='委外加工'){
+      const range=snapshotGanttRange?.workshop===workshop?snapshotGanttRange:null;
+      return Math.max(0,Math.min(100,(numeric-(range?.first??0))/Math.max(1,range?range.last-range.first:days.length)*100));
+    }
+    if(renderingAxis?.workshop===workshop){
+      const day=Math.floor(numeric);
+      return day===days.length?100:(renderingAxis.offsets[day]+renderingAxis.widths[day]*(numeric-day))/renderingAxis.trackWidth*100;
+    }
     if(numeric>=days.length)return 100;
     const dayIndex=Math.max(0,Math.min(days.length-1,Math.floor(numeric))),fraction=Math.max(0,Math.min(1,numeric-dayIndex));
     let before=0;for(let i=0;i<dayIndex;i++)before+=axisDayWidthPx(i,workshop);
     return (before+axisDayWidthPx(dayIndex,workshop)*fraction)/axisTotalWidthPx(workshop)*100;
   }
-  function axisLayoutMetrics(workshop=''){
-    const widths=days.map((_,i)=>axisDayWidthPx(i,workshop)),trackWidth=widths.reduce((a,b)=>a+b,0);
-    return {widths,trackWidth,boardWidth:152+trackWidth,columns:widths.map(w=>`${Number(w.toFixed(3))}px`).join(' ')};
+  function axisLayoutMetrics(workshop='',first=0,last=days.length){
+    const widths=days.slice(first,last).map((_,i)=>axisDayWidthPx(i+first,workshop)),offsets=[];
+    let trackWidth=0;
+    for(const width of widths){offsets.push(trackWidth);trackWidth+=width}
+    return {workshop,widths,offsets,trackWidth,boardWidth:152+trackWidth,columns:widths.map(w=>`${Number(w.toFixed(3))}px`).join(' ')};
   }
   function axisBoundaryContinuous(boundaryIndex,workshop=''){
     if(boundaryIndex<=0||boundaryIndex>=days.length)return false;
+    if(usesSnapshotTime()||workshop==='委外加工')return true;
     const prev=calendarTicks(days[boundaryIndex-1],workshop),next=calendarTicks(days[boundaryIndex],workshop);
     return calendarAvailable(prev)&&calendarAvailable(next)&&Math.abs(prev.end-1440)<.001&&Math.abs(next.start)<.001;
   }
@@ -167,7 +186,6 @@
     const work=calendarTicks(days[dayIndex],workshop),axis=axisCalendarTicks(days[dayIndex],workshop),visualMinute=axis.start+visualFraction*Math.max(1,axis.end-axis.start),minute=Math.max(work.start,Math.min(work.end,visualMinute)),logicalFraction=Math.max(0,Math.min(1,(minute-work.start)/Math.max(1,work.end-work.start)));
     return dayIndex+logicalFraction;
   }
-  function recalcHistoricalLoads(){devices.forEach(d=>{const list=loadTasks.filter(t=>t.device===d.code),total=list.reduce((sum,t)=>sum+t.len,0);d.load=list.length?Math.min(99,Math.max(8,Math.round(total/Math.max(1,Math.ceil(Math.max(...list.map(t=>t.start+t.len))-Math.min(...list.map(t=>t.start))))*100))):0})}
   function canLoadResultSnapshot(){
     if(resultAdjustMode&&resultAdjustDirty){toast('请先保存或取消当前排程调整，再加载其他版本');return false}
     return true;
@@ -176,7 +194,7 @@
     const resultPage=$('#result');if(resultPage)resultPage.dataset.resultMode=mode;
     historicalResultVersion=mode==='current'?'':displayVersion;
     resultAdjustMode=false;resultAdjustBase=null;resultAdjustUndo=[];resultAdjustRedo=[];resultAdjustDirty=false;resultAdjustImpact=null;resultDragState=null;resultPendingCalendarRules={};
-    resultDeviceFilter='';
+    resultDeviceFilter='';snapshotGanttRange=null;
     if(!keepListFilters){resultListOrderNo='';resultListDeviceCode=''}
     $('#resultVersionLabel').textContent=mode==='preview'?'预排版本（未采纳）':mode==='historical'?'已采纳排产版本':'当前采纳版本';
     $('#resultVersionText').textContent=displayVersion;
@@ -184,14 +202,6 @@
     if(mode!=='current')$('#resultPeriod').textContent=`${mode==='preview'?'预排':'排产'}快照 · 生成时间 ${generatedAt||'—'}`;
     const back=ensureHistoricalReturn();if(back)back.style.display=mode==='current'?'none':'';
     const push=$('#pushMesBtn');if(push){push.disabled=mode!=='current';push.title=mode==='preview'?'预排结果尚未采纳，不能推送 MES':mode==='historical'?'版本快照仅供查看，不能推送 MES':'将当前正式采纳版本推送至 MES'}
-  }
-  function loadHistoricalSnapshot(snapshot){
-    if(!snapshot?.version||!Array.isArray(snapshot.tasks)||!canLoadResultSnapshot())return false;
-    if(!officialResultSnapshot)officialResultSnapshot=cloneResultSnapshot();
-    version=snapshot.version;versionId=snapshot.versionId||'';loadTasks=snapshot.tasks.map(t=>({...t}));
-    (snapshot.orders||[]).forEach(o=>{resultOrderMeta[o.order]={sales:o.sales||'—',customer:o.customer||'—',due:o.dueFull||o.due||'—'}});recalcHistoricalLoads();
-    setResultContext(snapshot.viewMode==='preview'?'preview':'historical',version,snapshot.time);
-    updateResultHeader();renderLoad();window.dispatchEvent(new CustomEvent('bz:result-context-changed'));return true;
   }
   function loadBackendSnapshot(items,backendVersion,resources=[],orders=[]){
     if(!backendVersion?.c_schedule_version_id||!Array.isArray(items)||!canLoadResultSnapshot())return false;
@@ -202,10 +212,11 @@
   function returnCurrentResult(){
     if(officialBackendSnapshot){
       const saved=officialBackendSnapshot;
-      hydrateBackendTasks(saved.items,saved.backendVersion,saved.actualItems,saved.resources,{activateCurrent:true});
+      hydrateBackendTasks(saved.items,saved.backendVersion,saved.actualItems,saved.resources,{activateCurrent:true,elapsedSegments:saved.elapsedSegments});
     }else if(officialResultSnapshot){
       version=officialResultSnapshot.version;versionId=officialResultSnapshot.versionId;
       days.splice(0,days.length,...officialResultSnapshot.days);
+      dayKeys.splice(0,dayKeys.length,...officialResultSnapshot.dayKeys);
       devices.splice(0,devices.length,...officialResultSnapshot.devices.map(d=>({...d})));
       loadTasks=officialResultSnapshot.loadTasks.map(t=>({...t}));
       Object.keys(resultOrderMeta).forEach(key=>delete resultOrderMeta[key]);Object.assign(resultOrderMeta,officialResultSnapshot.orderMeta);
@@ -215,14 +226,27 @@
     }else return;
     toast('已返回当前正式排产结果');
   }
-  let actualTasks=[];  const selected=new Set();
+  let actualTasks=[],actualVersionId='',actualStatusSaving=false,rollingReplanBusy=false;
+  const selected=new Set();
   function toast(message){
     if(window.promiseUI?.notify) window.promiseUI.notify(message);
     else if(window.toast) window.toast(message);
   }
-  function status(row){if(row.completed)return '按计划完成';if(row.actual===null)return '未报工';return row.plan>0&&row.plan-row.actual<=300?'按计划完成':'未完成'}
-  function rolling(row){if(status(row)==='按计划完成'||row.actual===null)return 0;return row.rollingQuantity==null?Math.max(0,row.plan-row.actual):row.rollingQuantity}
-  function pruneActualSelection(){const eligible=new Set(actualTasks.filter(r=>status(r)==='未完成'&&!r.paused&&rolling(r)>0).map(r=>r.id));for(const id of selected)if(!eligible.has(id))selected.delete(id)}
+  function status(row){
+    if(row.paused)return '已暂停';
+    if(row.pendingSchedule)return '待排产';
+    return row.erpStatus||'金蝶状态待同步';
+  }
+  function rolling(row){return row.canRoll&&!row.paused?row.rollingQuantity??Math.max(0,row.plan-(row.actual??0)):0}
+  function quantityGap(row){return row.actual===null?'尚未报工':row.plan>row.actual?'距计划 '+(row.plan-row.actual).toLocaleString():row.plan<row.actual?'超产 '+(row.actual-row.plan).toLocaleString():'与计划相符'}
+  const hasCurrentActuals=()=>!!actualVersionId&&actualVersionId===officialBackendSnapshot?.backendVersion?.c_schedule_version_id;
+  const mayReplanActual=()=>window.BZAccess?.can('SCHEDULE_RUN','write')&&window.BZAccess.can('SCHEDULE_ADOPT','write');
+  const mayChangeActualStatus=()=>window.BZAccess?.can('TASK_ADJUST','write');
+  const canManageActual=row=>hasCurrentActuals()&&mayChangeActualStatus()&&row.canChangePlanStatus;
+  function pruneActualSelection(rows=filteredActual()){
+    const eligible=new Set(rows.filter(canManageActual).map(row=>row.id));
+    for(const id of selected)if(!eligible.has(id))selected.delete(id);
+  }
   function ensureSurfaces(){if($('#v19Mask'))return;document.body.insertAdjacentHTML('beforeend',`<div class="v19-mask" id="v19Mask"></div><aside class="v19-drawer" id="v19Drawer"><header><div><h2 id="v19DrawerTitle"></h2><p id="v19DrawerSub"></p></div><button id="v19DrawerClose">×</button></header><div class="v19-drawer-body" id="v19DrawerBody"></div></aside><section class="v19-dialog" id="v19Dialog"><header><h3 id="v19DialogTitle"></h3><p id="v19DialogSub"></p></header><div class="v19-dialog-body" id="v19DialogBody"></div><footer><button class="outline" id="v19DialogCancel">取消</button><button class="primary" id="v19DialogConfirm">确认并滚动重排</button></footer></section><section class="v19-notice" id="v19Notice"><header><span class="v19-notice-icon">✓</span><div><h3 id="v19NoticeTitle">操作完成</h3><p>排产调整结果已更新</p></div><button type="button" id="v19NoticeClose" aria-label="关闭">×</button></header><div class="v19-notice-body"><div id="v19NoticeText"></div><p>窗口将在 <b id="v19NoticeCountdown">5</b> 秒后自动关闭</p></div><footer><button class="primary" type="button" id="v19NoticeCloseBtn">关闭</button></footer></section>`);$('#v19Mask').onclick=closeSurface;$('#v19DrawerClose').onclick=closeSurface;$('#v19DialogCancel').onclick=closeSurface;$('#v19NoticeClose').onclick=closeSurface;$('#v19NoticeCloseBtn').onclick=closeSurface}
   function closeSurface(){if(resultNoticeTimer){clearInterval(resultNoticeTimer);resultNoticeTimer=null}$('#v19Mask').classList.remove('show');$('#v19Drawer').classList.remove('show');$('#v19Dialog').classList.remove('show');$('#v19Notice')?.classList.remove('show')}
   function adjustmentTaskNoticeMarkup(tasks=[]){const unique=[];const seen=new Set();(tasks||[]).forEach(t=>{if(!t||!t.order||!t.process)return;const key=`${t.order}|${t.process}|${t.device}`;if(seen.has(key))return;seen.add(key);unique.push(t)});if(!unique.length)return '';const rows=unique.map(t=>{const device=devices.find(d=>d.code===t.device),interval=device?displayedTaskInterval(t,device):{start:Number(t.start)||0,end:Number(t.start)||0},start=device?pointText(interval.start,device.shop):'—',end=device?pointText(interval.end,device.shop,true):'—';return `<div class=\"v19-notice-task\"><b>${esc(t.order)}</b><span>工序：${esc(t.process)} · 设备：${esc(device?`${device.code} ${device.name}`:t.device||'—')} · 时间：${esc(start)}—${esc(end)}</span></div>`}).join('');return `<div class=\"v19-notice-task-list\"><strong>本次调整任务</strong>${rows}</div>`}
@@ -230,16 +254,27 @@
   function decorateNoticeMessage(message){let out=String(message??'');if(!out)return out;for(const task of loadTasks){const needle=`${task.order} · ${task.process}`,suffix=taskContextSuffix(task);if(suffix&&out.includes(needle)&&!out.includes(`${needle}（`))out=out.replace(needle,`${needle}${suffix}`)}return out}
   function adjustNotice(message,kind='success',detailHtml=''){closeSurface();ensureSurfaces();if(resultNoticeTimer)clearInterval(resultNoticeTimer);resultNoticeTimer=null;const panel=$('#v19Notice');const title=$('#v19NoticeTitle');const text=$('#v19NoticeText');const countdown=$('#v19NoticeCountdown');if(!panel)return;if(title)title.textContent=kind==='error'?'调整未完成':'调整操作完成';const displayMessage=decorateNoticeMessage(message);if(text)text.innerHTML=detailHtml?`<div class="v19-notice-summary">${esc(displayMessage)}</div>${detailHtml}`:esc(displayMessage);if(countdown)countdown.parentElement.style.display='none';$('#v19Mask').classList.add('show');panel.classList.add('show')}
   function drawer(title,sub,html){ensureSurfaces();$('#v19DrawerTitle').textContent=title;$('#v19DrawerSub').textContent=sub;$('#v19DrawerBody').innerHTML=html;$('#v19Mask').classList.add('show');$('#v19Drawer').classList.add('show')}
-  function dialog(title,sub,html,confirm){ensureSurfaces();const panel=$('#v19Dialog'),body=$('#v19DialogBody');panel.classList.toggle('recalc-impact-dialog',title==='重算后续影响预览');panel.classList.toggle('mes-reports-dialog',title==='报工明细');$('#v19DialogTitle').textContent=title;$('#v19DialogSub').textContent=sub;body.innerHTML=html;body.scrollTop=0;$('#v19Mask').classList.add('show');panel.classList.add('show');$('#v19DialogConfirm').textContent='确认并滚动重排';$('#v19DialogConfirm').style.display=confirm?'':'none';$('#v19DialogConfirm').onclick=confirm||(()=>{})}
+  function dialog(title,sub,html,confirm){
+    ensureSurfaces();
+    const panel=$('#v19Dialog'),body=$('#v19DialogBody'),cancel=$('#v19DialogCancel'),confirmButton=$('#v19DialogConfirm');
+    panel.classList.toggle('recalc-impact-dialog',title==='重算后续影响预览');
+    panel.classList.toggle('mes-reports-dialog',title==='报工明细');
+    $('#v19DialogTitle').textContent=title;$('#v19DialogSub').textContent=sub;
+    body.innerHTML=html;body.scrollTop=0;
+    cancel.textContent='取消';cancel.onclick=closeSurface;
+    confirmButton.textContent='确认并滚动重排';confirmButton.style.display=confirm?'':'none';
+    confirmButton.onclick=confirm||(()=>{});
+    $('#v19Mask').classList.add('show');panel.classList.add('show');
+  }
   function minuteOf(text){const [h,m]=String(text||'00:00').split(':').map(Number);return h*60+(m||0)}
   function timeText(minutes){const m=Math.max(0,Math.round(minutes));return `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`}
   function taskDateLabel(task,device){const value=pointText(task?.start||0,device?.shop||'');const m=String(value).match(/^(?:\d{4}-)?(\d{2})-(\d{2})/);return m?`${Number(m[1])}月${Number(m[2])}日`:'—'}
   function taskOrderLabel(task){const device=devices.find(x=>x.code===task?.device);return task?`${task.order}（${taskDateLabel(task,device)}）`:'—'}
-  function baseCalendarWindow(dayMeta,workshop=''){if(workshop==='委外加工')return {start:'00:00',end:'24:00',available:true,type:'snapshot',label:'自然时间轴'};const date=`${new Date().getFullYear()}-${dayMeta.split(' ')[0]}`;return window.BZWorkshopCalendar?.get(date,workshop)||{}}
+  function baseCalendarWindow(dayMeta,workshop=''){if(workshop==='委外加工')return {start:'00:00',end:'24:00',available:true,type:'snapshot',label:'自然时间轴'};const date=dateForDay(dayMeta);return window.BZWorkshopCalendar?.get(date,workshop)||{}}
   function calendarWindow(dayMeta,workshop=''){
     // 版本快照按保存的绝对时间展示，不能套用今天的班次重新解释历史任务。
     if(usesSnapshotTime())return {start:'00:00',end:'24:00',available:true,type:'snapshot',label:'自然时间轴'};
-    const date=`${new Date().getFullYear()}-${dayMeta.split(' ')[0]}`,pending=resultPendingCalendarRules?.[workshop]?.[date];
+    const date=dateForDay(dayMeta),pending=resultPendingCalendarRules?.[workshop]?.[date];
     return pending?{...baseCalendarWindow(dayMeta,workshop),...pending}:baseCalendarWindow(dayMeta,workshop);
   }
   function calendarTicks(dayMeta,workshop=''){
@@ -274,13 +309,17 @@
     return `${name} ${win.start||timeText(meta.start)}—${win.end||timeText(meta.end)}`;
   }
   function resultShiftHeader(dayMeta,workshop=''){
-    const date=`${new Date().getFullYear()}-${dayMeta.split(' ')[0]}`,weekday=dayMeta.split(' ')[1]||'';
+    const date=dateForDay(dayMeta),weekday=dayMeta.split(' ')[1]||'';
     if(usesSnapshotTime()||workshop==='委外加工')return {date,weekday,text:'自然时间轴 00:00—24:00',className:'normal'};
     if(workshop){
-      const win=calendarWindow(dayMeta,workshop),isStop=win.available===false||win.type==='stop'||win.type==='holiday',isSpecial=win.type==='special';
-      const name=isStop?(win.label||'停产'):isSpecial?'特殊班次':'白班';
-      const time=isStop?'不可排产':isSpecial&&win.specialStart?`${win.specialStart}—${win.specialEnd||win.end||'18:00'}`:`${win.start||'08:00'}—${win.end||'18:00'}`;
-      return {date,weekday,text:`${name} ${time}`,className:isStop?'stop':isSpecial?'special':'normal'};
+      const win=calendarWindow(dayMeta,workshop);
+      if(!calendarAvailable({win})){
+        const caption=win.type==='holiday'?'节假日':win.type==='stop'?'停产':'不可排产';
+        return {date,weekday,text:win.label||caption,caption,className:'stop'};
+      }
+      const isSpecial=win.type==='special',name=isSpecial?'特殊班次':'白班';
+      const time=isSpecial&&win.specialStart?`${win.specialStart}—${win.specialEnd||win.end||'18:00'}`:`${win.start||'08:00'}—${win.end||'18:00'}`;
+      return {date,weekday,text:`${name} ${time}`,className:isSpecial?'special':'normal'};
     }
     const backShops=['机械车间','包装车间','制袋车间'],wins=backShops.map(shop=>calendarWindow(dayMeta,shop));
     const stopped=wins.filter(win=>win.available===false||win.type==='stop'||win.type==='holiday'),special=wins.filter(win=>win.type==='special');
@@ -293,19 +332,32 @@
   }
   function demoNow(){return new Date()}
   function naturalNow(){const now=demoNow(),minute=now.getHours()*60+now.getMinutes()+now.getSeconds()/60;return {minute,label:`${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`}}
-  function currentAxisDayIndex(){const now=demoNow(),key=`${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`,idx=days.findIndex(d=>d.startsWith(key));return idx>=0?idx:0}
   function nowLineState(workshop=''){
-    const dayIndex=currentAxisDayIndex(),work=calendarTicks(days[dayIndex],workshop),axis=axisCalendarTicks(days[dayIndex],workshop),now=naturalNow(),visible=now.minute>=work.start&&now.minute<=work.end,visualFraction=Math.max(0,Math.min(1,(now.minute-axis.start)/Math.max(1,axis.end-axis.start))),logicalFraction=Math.max(0,Math.min(1,(now.minute-work.start)/Math.max(1,work.end-work.start)));
-    return {dayIndex,visible,label:now.label,pctInDay:visualFraction,boardLeft:axisCss(dayIndex+logicalFraction,workshop),localLeft:dayLocalAxisCss(dayIndex,visualFraction,workshop)};
+    const date=demoNow(),key=`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+    const dayIndex=dayKeys.indexOf(key),range=snapshotGanttRange?.workshop===workshop?snapshotGanttRange:null;
+    if(dayIndex<0||(range&&(dayIndex<range.first||dayIndex>=range.last)))return {dayIndex:-1,visible:false};
+    const work=calendarTicks(days[dayIndex],workshop),axis=axisCalendarTicks(days[dayIndex],workshop),now=naturalNow(),visible=calendarAvailable(work)&&now.minute>=work.start&&now.minute<=work.end,visualFraction=Math.max(0,Math.min(1,(now.minute-axis.start)/Math.max(1,axis.end-axis.start))),logicalFraction=Math.max(0,Math.min(1,(now.minute-work.start)/Math.max(1,work.end-work.start)));
+    return {dayIndex,visible,label:now.label,boardLeft:axisCss(dayIndex+logicalFraction,workshop),localLeft:dayLocalAxisCss(dayIndex,visualFraction,workshop)};
   }
-  function nowLineTrackHtml(workshop=''){const st=nowLineState(workshop);return `<i class="v20-now-line" data-now-track data-workshop="${workshop}" style="left:${st.boardLeft};display:${st.visible?'block':'none'}"></i>`}
+  function nowLineTrackHtml(st,workshop){
+    return `<i class="v20-now-line" data-now-track data-workshop="${workshop}" style="left:${st.boardLeft||'0'};display:${st.visible?'block':'none'}"></i>`;
+  }
   function refreshNaturalTimeLines(){
-    $$('[data-now-track]').forEach(line=>{const st=nowLineState(line.dataset.workshop||'');line.style.left=st.boardLeft;line.style.display=st.visible?'block':'none'});
-    $$('[data-now-head]').forEach(line=>{const st=nowLineState(line.dataset.workshop||'');line.style.left=st.localLeft;line.style.display=st.visible?'block':'none';const label=line.querySelector('b');if(label)label.textContent=`当前 ${st.label}`});
+    const states=new Map();
+    for(const line of $$('[data-now-track],[data-now-head]')){
+      const workshop=line.dataset.workshop||'';
+      if(!states.has(workshop))states.set(workshop,nowLineState(workshop));
+      const state=states.get(workshop),head=line.hasAttribute('data-now-head');
+      line.style.left=(head?state.localLeft:state.boardLeft)||'0';
+      line.style.display=state.visible?'block':'none';
+      if(head&&state.visible)$('b',line).textContent=`当前 ${state.label}`;
+    }
   }
-  function pointText(point,workshop='',preferPreviousEnd=false){const exactBoundary=preferPreviousEnd&&point>0&&Math.abs(point-Math.round(point))<.000001,idx=Math.max(0,Math.min(days.length-1,exactBoundary?Math.round(point)-1:Math.floor(point))),fraction=exactBoundary?1:Math.max(0,Math.min(.999,point-Math.floor(point))),meta=calendarTicks(days[idx],workshop),minutes=exactBoundary?meta.end:meta.start+fraction*(meta.end-meta.start);return `${new Date().getFullYear()}-${days[idx].split(' ')[0]} ${timeText(minutes)}`}
+  function pointText(point,workshop='',preferPreviousEnd=false){const exactBoundary=preferPreviousEnd&&point>0&&Math.abs(point-Math.round(point))<.000001,idx=Math.max(0,Math.min(days.length-1,exactBoundary?Math.round(point)-1:Math.floor(point))),fraction=exactBoundary?1:Math.max(0,Math.min(.999,point-Math.floor(point))),meta=calendarTicks(days[idx],workshop),minutes=exactBoundary?meta.end:meta.start+fraction*(meta.end-meta.start);return `${dayKeys[idx]} ${timeText(minutes)}`}
   function taskLifecycle(t){
     const mes=taskMesStatus(t),started=t.tone==='started';
+    if(t.status==='paused')return {key:'paused',label:'已暂停'};
+    if(t.dispatchBlockReason?.startsWith('前序工序'))return {key:'blocked',label:'待前序'};
     if(t.blocked)return {key:'blocked',label:'待回厂'};
     // V1.9.141：已开工任务仍按执行冻结规则处理，但用户可见状态不再单列“执行中”，统一归入“已下发 MES”。
     if(started||mes==='pushed')return {key:'dispatched',label:'已下发 MES'};
@@ -342,7 +394,7 @@
         <td><span class="device-task-state ${deviceTaskStateClass(t)}">${deviceTaskState(t)}</span></td>
       </tr>`).join('');
       return `<section class="device-task-day">
-        <div class="device-task-day-head"><div><b>${new Date().getFullYear()}-${dayMeta.split(' ')[0]} ${dayMeta.split(' ')[1]}</b><small>设备任务明细</small></div><div class="device-task-day-metrics"><span>工时 <b>${dayHours.toFixed(1)}</b> h</span><span>数量 <b>${dayQty.toLocaleString()}</b> 件</span><span>设备任务 <b>${dayTasks.length}</b> 项</span></div></div>
+        <div class="device-task-day-head"><div><b>${dateForDay(dayMeta)} ${dayMeta.split(' ')[1]}</b><small>设备任务明细</small></div><div class="device-task-day-metrics"><span>工时 <b>${dayHours.toFixed(1)}</b> h</span><span>数量 <b>${dayQty.toLocaleString()}</b> 件</span><span>设备任务 <b>${dayTasks.length}</b> 项</span></div></div>
         ${dayTasks.length?`<div class="device-task-table-wrap"><table class="device-task-table"><colgroup><col style="width:25%"><col style="width:17%"><col style="width:15%"><col style="width:11%"><col style="width:20%"><col style="width:12%"></colgroup><thead><tr><th>时间段</th><th>工序</th><th>关联订单</th><th>数量</th><th>产品</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="device-task-empty">当日无排产任务</div>'}
       </section>`;
     }).join('');
@@ -356,15 +408,29 @@
     </div><div class="device-task-days">${dateSections}</div>`;
   }
   function openDeviceTaskDrawer(deviceCode){const device=devices.find(d=>d.code===deviceCode);if(!device)return;drawer(`${device.code} · ${device.name} · 此次排产任务`,`${device.shop}｜当前已采纳 ${version}`,buildDeviceTaskDrawerHtml(device))}
-  function renderDayTimeScale(dayMeta,workshop=''){
-    const meta=axisCalendarTicks(dayMeta,workshop),span=Math.max(1,meta.end-meta.start),dayIndex=days.indexOf(dayMeta),now=nowLineState(workshop),nowHtml=dayIndex===now.dayIndex?`<i class="v20-now-line-head" data-now-head data-workshop="${workshop}" style="left:${now.localLeft};display:${now.visible?'block':'none'}"><b>当前 ${now.label}</b></i>`:'',rightBreak=dayIndex<days.length-1&&!axisBoundaryContinuous(dayIndex+1,workshop),boundaryHtml=rightBreak?'<b class="v20-time-day-boundary" aria-hidden="true"></b>':'';
-    const win=meta.win||{},specialStart=win.type==='special'&&win.specialStart?minuteOf(win.specialStart):null,specialEnd=win.type==='special'&&win.specialEnd?minuteOf(win.specialEnd):null,specialHtml='';
-    return `<span class="v20-time-scale">${specialHtml}${meta.ticks.map((minute,index)=>{const fraction=(minute-meta.start)/span,edge=index===0?'edge-start':index===meta.ticks.length-1?'edge-end':'',left=dayLocalAxisCss(dayIndex,fraction,workshop);return `<i class="${edge}" style="--axis-left:${left};left:${left}"><span>${timeText(minute)}</span></i>`}).join('')}${boundaryHtml}${nowHtml}</span>`
+  function renderDayTimeScale(dayMeta,dayIndex,workshop,now){
+    const meta=axisCalendarTicks(dayMeta,workshop),span=Math.max(1,meta.end-meta.start),nowHtml=dayIndex===now.dayIndex?`<i class="v20-now-line-head" data-now-head data-workshop="${workshop}" style="left:${now.localLeft};display:${now.visible?'block':'none'}"><b>当前 ${now.label}</b></i>`:'',rightBreak=dayIndex<days.length-1&&!axisBoundaryContinuous(dayIndex+1,workshop),boundaryHtml=rightBreak?'<b class="v20-time-day-boundary" aria-hidden="true"></b>':'';
+    const lastDay=snapshotGanttRange?.last??days.length;
+    const continuous=dayIndex+1<lastDay&&axisBoundaryContinuous(dayIndex+1,workshop);
+    const ticks=calendarAvailable(meta)?(continuous?meta.ticks.slice(0,-1):meta.ticks):[];
+    return `<span class="v20-time-scale">${ticks.map((minute,index)=>{const fraction=(minute-meta.start)/span,edge=index===0?'edge-start':minute===meta.end?'edge-end':'',left=dayLocalAxisCss(dayIndex,fraction,workshop);return `<i class="${edge}" style="--axis-left:${left};left:${left}"><span>${timeText(minute)}</span></i>`}).join('')}${boundaryHtml}${nowHtml}</span>`
   }
   function renderCalendarGrid(workshop=''){
     const count=days.length,parts=[];
     for(let i=0;i<=count;i++)parts.push(`<i class="calendar-day-line" style="left:${axisPct(i,workshop)}%"></i>`);
-    days.forEach((dayMeta,dayIndex)=>{const meta=axisCalendarTicks(dayMeta,workshop),span=Math.max(1,meta.end-meta.start);meta.ticks.forEach(minute=>{const visualFraction=(minute-meta.start)/span,left=axisVisualCss(dayIndex,visualFraction,workshop);parts.push(`<i class="calendar-time-line${minute===meta.start||minute===meta.end?' calendar-edge-time':''}" style="left:${left}"></i>`)})});
+    days.forEach((dayMeta,dayIndex)=>{
+      const meta=axisCalendarTicks(dayMeta,workshop);
+      if(!calendarAvailable(meta)){
+        const left=axisPct(dayIndex,workshop),right=axisPct(dayIndex+1,workshop);
+        parts.push(`<span class="calendar-stop-band" aria-hidden="true" style="left:${left}%;width:${right-left}%"></span>`);
+        return;
+      }
+      const span=Math.max(1,meta.end-meta.start);
+      for(const minute of meta.ticks){
+        const left=axisVisualCss(dayIndex,(minute-meta.start)/span,workshop);
+        parts.push(`<i class="calendar-time-line${minute===meta.start||minute===meta.end?' calendar-edge-time':''}" style="left:${left}"></i>`);
+      }
+    });
     return `<span class="v20-calendar-grid">${parts.join('')}</span>`
   }
   function renderCalendarGapMasks(workshop=''){
@@ -514,7 +580,7 @@
   }
   function adjustmentTimeText(){resultAdjustLogClock=(resultAdjustLogClock+1)%60;return new Date().toISOString().slice(0,16).replace('T',' ')}
   function applyOvertimeCalendarRule(workshop,dayIndex,newEndMinute,meta={}){
-    const idx=Math.max(0,Math.min(days.length-1,dayIndex)),date=`${new Date().getFullYear()}-${days[idx].split(' ')[0]}`,base=baseCalendarWindow(days[idx],workshop),baseStart=minuteOf(base.start||'08:00'),baseEnd=minuteOf(base.end||'18:00'),current=calendarTicks(days[idx],workshop),newEnd=Math.min(1440,Math.max(baseEnd,newEndMinute));
+    const idx=Math.max(0,Math.min(days.length-1,dayIndex)),date=dayKeys[idx],base=baseCalendarWindow(days[idx],workshop),baseStart=minuteOf(base.start||'08:00'),baseEnd=minuteOf(base.end||'18:00'),current=calendarTicks(days[idx],workshop),newEnd=Math.min(1440,Math.max(baseEnd,newEndMinute));
     if(newEnd<=baseEnd+.01)return {changed:false,date,oldEnd:baseEnd,newEnd:baseEnd,oldEndText:timeText(baseEnd),newEndText:timeText(baseEnd),startText:timeText(baseStart)};
     const tokens=captureWorkshopPointTokens(workshop),endText=timeText(newEnd),startText=timeText(baseStart);
     if(!resultPendingCalendarRules[workshop])resultPendingCalendarRules[workshop]={};
@@ -528,7 +594,7 @@
     if(!resultPendingCalendarRules[workshop])resultPendingCalendarRules[workshop]={};
     const entries=[];
     for(let d=startDay;d<=finalDay;d++){
-      const date=`${new Date().getFullYear()}-${days[d].split(' ')[0]}`,base=baseCalendarWindow(days[d],workshop),baseStart=minuteOf(base.start||'08:00'),baseEnd=minuteOf(base.end||'18:00');
+      const date=dayKeys[d],base=baseCalendarWindow(days[d],workshop),baseStart=minuteOf(base.start||'08:00'),baseEnd=minuteOf(base.end||'18:00');
       const start=d===startDay?baseStart:0;
       const end=d<finalDay?1440:Math.max(baseEnd,overtime.finalMinute);
       const rule={start:timeText(start),end:timeText(end),type:'special',label:'跨天连续加班（待保存）',available:true,source:'result-adjust-pending',remark:`跨天连续生产：${meta.order||'任务'} ${meta.process||''}`.trim(),shiftName:'跨天加班',crossDayContinuous:true,crossDayGroup:group,crossDayOrder:meta.order||'',crossDayProcess:meta.process||'',crossDayDevice:meta.device||'',crossDayStartDay:startDay,crossDayFinalDay:finalDay,crossDayFinalMinute:overtime.finalMinute};
@@ -559,7 +625,7 @@
       }
     });
     pendingCalendarEntries().filter(x=>!x.rule?.crossDayContinuous).forEach(({workshop,date,rule})=>{
-      const dayIndex=days.findIndex(d=>`${new Date().getFullYear()}-${d.split(' ')[0]}`===date);if(dayIndex<0)return;
+      const dayIndex=dayKeys.indexOf(date);if(dayIndex<0)return;
       const base=baseCalendarWindow(days[dayIndex],workshop),baseEnd=minuteOf(base.end||'18:00');let maxEnd=baseEnd;
       loadTasks.forEach(t=>{const device=devices.find(d=>d.code===t.device);if(!device||device.shop!==workshop)return;const endInfo=pointInfo(t.start+t.len,workshop,true);if(endInfo.dayIndex===dayIndex)maxEnd=Math.max(maxEnd,endInfo.minute)});
       const needed=Math.ceil(maxEnd/15)*15;
@@ -582,6 +648,7 @@
   function taskAdjustLockReason(t){
     if(isSnapshotView())return resultMode()==='preview'?'预排结果只读':'历史版本只读';
     if(devices.find(device=>device.code===t.device)?.retired)return '原设备已停用';
+    if(t.dispatchStatus)return `已关联 MES 派工批次 ${t.dispatchBatch||''}，请到下发记录核对`;
     if(t.tone==='started')return '已下发 MES：任务已经开工，当前设备与已执行时段不可直接调整';
     if(taskMesStatus(t)==='pushed')return '已下发 MES：已进入现场执行链路，如需调整应通过 MES 计划变更流程处理';
     return '';
@@ -690,12 +757,12 @@
     const placement=placementPreview(task,startPoint,device,options);if(!placement)return null;
     const {dayIndex,startMinute,duration,requiredEnd,meta}=placement;
     if(!calendarAvailable(meta)||requiredEnd<=meta.end+.01)return null;
-    const newEnd=Math.ceil(requiredEnd/15)*15,base={blocked:false,dayIndex,startMinute,oldEnd:meta.end,newEnd,duration,date:`${new Date().getFullYear()}-${days[dayIndex].split(' ')[0]}`,oldEndText:timeText(meta.end),newEndText:timeText(Math.min(1440,newEnd)),requiredEnd,anchorBased:!!options.anchorBased,anchorOrder:options.anchor?.order||'',anchorProcess:options.anchor?.process||'',anchorEndMinute:options.anchorEndMinute,setupMinutes:placement.setupMinutes,setupDayIndex:placement.setupDayIndex,setupStartMinute:placement.setupStartMinute,setupEndMinute:placement.setupEndMinute,predecessorOrder:placement.predecessor?.order||'',predecessorProcess:placement.predecessor?.process||'',intent:options.intent||'time'};
+    const newEnd=Math.ceil(requiredEnd/15)*15,base={blocked:false,dayIndex,startMinute,oldEnd:meta.end,newEnd,duration,date:dayKeys[dayIndex],oldEndText:timeText(meta.end),newEndText:timeText(Math.min(1440,newEnd)),requiredEnd,anchorBased:!!options.anchorBased,anchorOrder:options.anchor?.order||'',anchorProcess:options.anchor?.process||'',anchorEndMinute:options.anchorEndMinute,setupMinutes:placement.setupMinutes,setupDayIndex:placement.setupDayIndex,setupStartMinute:placement.setupStartMinute,setupEndMinute:placement.setupEndMinute,predecessorOrder:placement.predecessor?.order||'',predecessorProcess:placement.predecessor?.process||'',intent:options.intent||'time'};
     if(newEnd>1440){
       if(!options.anchorBased&&!options.allowCrossDay)return {...base,blocked:true,reason:'该任务连同前置换型在当天 24:00 前仍无法完成，请改到下一可用日期或确认跨天连续生产'};
       const offset=Math.floor((newEnd-.0001)/1440),finalDayIndex=dayIndex+offset,finalMinute=newEnd-offset*1440;
       if(finalDayIndex>=days.length)return {...base,blocked:true,reason:'按任务锚点和前置换型计算后需要跨出当前排程周期，无法直接生成跨天连续加班'};
-      return {...base,crossDay:true,blocked:false,finalDayIndex,finalMinute,finalDate:`${new Date().getFullYear()}-${days[finalDayIndex].split(' ')[0]}`,newEndText:`${new Date().getFullYear()}-${days[finalDayIndex].split(' ')[0]} ${timeText(finalMinute)}`,reason:'按任务锚点和前置换型计算后，当天 24:00 前仍无法完成，需要确认是否跨天加班连续生产'};
+      return {...base,crossDay:true,blocked:false,finalDayIndex,finalMinute,finalDate:dayKeys[finalDayIndex],newEndText:`${dayKeys[finalDayIndex]} ${timeText(finalMinute)}`,reason:'按任务锚点和前置换型计算后，当天 24:00 前仍无法完成，需要确认是否跨天加班连续生产'};
     }
     return base;
   }
@@ -723,10 +790,10 @@
   function datetimeValueForTask(task,device){return pointText(taskBaseStart(task),device?.shop||'').replace(' ','T')}
   function parseAdjustDateTime(value,workshop=''){
     const m=String(value||'').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/);if(!m)return {ok:false,reason:'请选择有效的计划开始时间'};
-    const dayIndex=days.findIndex(d=>d.startsWith(`${m[2]}-${m[3]}`));if(dayIndex<0)return {ok:false,reason:'计划开始时间超出当前排程周期'};
+    const date=`${m[1]}-${m[2]}-${m[3]}`,dayIndex=dayKeys.indexOf(date);if(dayIndex<0)return {ok:false,reason:'计划开始时间超出当前排程周期'};
     const minute=Number(m[4])*60+Number(m[5]),meta=calendarTicks(days[dayIndex],workshop);if(!calendarAvailable(meta))return {ok:false,reason:`${m[2]}-${m[3]} 当前为不可排产日期`};
     if(minute<meta.start)return {ok:false,reason:`计划开始不能早于当天班次 ${timeText(meta.start)}`};
-    return {ok:true,dayIndex,minute,meta,date:`${new Date().getFullYear()}-${m[2]}-${m[3]}`};
+    return {ok:true,dayIndex,minute,meta,date};
   }
   function intervalOverlaps(aStart,aEnd,bStart,bEnd){return aStart<bEnd-.000001&&aEnd>bStart+.000001}
   function maintenanceConflict(deviceCode,start,end){
@@ -1160,10 +1227,8 @@
     return `${text}（${total} 分钟）`;
   }
   // V1.9.133：维护/保养甘特条仅显示事件类型；时间段与总时长统一移入详情卡片，避免窄甘特条文字拥挤。
-  function renderMaintenanceEvents(device){
-    const deviceTasks=loadTasks.filter(t=>t.device===device.code);
-    return maintenanceEvents.filter(event=>event.device===device.code).map(event=>{
-      const layout=maintenanceLayout(event,device);if(!layout)return '';
+  function renderMaintenanceEvents(device,deviceTasks,layouts){
+    return layouts.map(({event,layout})=>{
       const left=axisCss(layout.start,device.shop),width=axisSpanCss(layout.start,layout.end,device.shop);
       const joinsPrev=deviceTasks.some(t=>Math.abs((t.start+t.len)-layout.start)<.0005);
       const joinsNext=deviceTasks.some(t=>Math.abs(t.start-layout.end)<.0005);
@@ -1173,7 +1238,7 @@
   }
   function openMaintenanceDetail(event,anchorEl){
     const device=devices.find(d=>d.code===event.device),layout=maintenanceLayout(event,device);if(!device||!layout)return;
-    const fullStart=`${new Date().getFullYear()}-${event.date} ${event.start}`,fullEnd=`${new Date().getFullYear()}-${event.date} ${event.end}`;
+    const date=dayKeys[Math.floor(layout.start)],fullStart=`${date} ${event.start}`,fullEnd=`${date} ${event.end}`;
     showResultDetailCard(`${event.label}`,[
       {title:'维护时间',kind:'maintenance-time',rows:[
         {label:'时间段',value:`${fullStart} — ${fullEnd}`,wide:true,noWrap:true,strong:true},
@@ -1282,10 +1347,11 @@
     return {fit:false,shiftMinutes:Math.max(0,setupMinutes-nextLead)};
   }
   function resetChangeoverBase(){
+    const shop='印刷车间',deviceCodes=new Set(devices.filter(device=>device.shop===shop).map(device=>device.code));
     loadTasks.forEach(t=>{
-      const d=devices.find(x=>x.code===t.device);if(!d||d.shop!=='印刷车间')return;
-      if(t._baseStart==null){t._baseStart=t.start;t._baseLen=t.len;t._durationMinutes=Math.max(1,Math.round(scheduledGapMinutes(t.start,t.start+t.len,d.shop)))}
-      const duration=Math.max(1,Math.round(Number(t._durationMinutes)||scheduledGapMinutes(t._baseStart,t._baseStart+(Number(t._baseLen)||0),d.shop)||1)),end=advanceWorkingMinutes(t._baseStart,duration,d.shop);
+      if(!deviceCodes.has(t.device))return;
+      if(t._baseStart==null){t._baseStart=t.start;t._baseLen=t.len;t._durationMinutes=Math.max(1,Math.round(scheduledGapMinutes(t.start,t.start+t.len,shop)))}
+      const duration=Math.max(1,Math.round(Number(t._durationMinutes)||scheduledGapMinutes(t._baseStart,t._baseStart+(Number(t._baseLen)||0),shop)||1)),end=advanceWorkingMinutes(t._baseStart,duration,shop);
       t._durationMinutes=duration;t._baseLen=Math.max(.00001,end-t._baseStart);t.start=t._baseStart;t.len=t._baseLen;t._changeoverShiftMinutes=0;
     });
   }
@@ -1299,8 +1365,8 @@
   }
   function normalizeFrontChangeoverSchedule(options={}){
     if(usesSnapshotTime())return;
-    const allowShift=options.allowShift!==false;
     resetChangeoverBase();
+    if(options.allowShift===false)return;
     devices.filter(d=>d.shop===resultWorkshopShop()).forEach(device=>{
       const tasks=loadTasks.filter(t=>t.device===device.code).sort((a,b)=>a.start-b.start);
       for(let i=0;i<tasks.length-1;i++){
@@ -1311,7 +1377,7 @@
         const setupMinutes=Math.max(1,Math.round(model.minutes)),placement=changeoverPlacement(prev.start+prev.len,next.start,setupMinutes,device.shop);
         // V1.9.126：调整模式只识别换型需求，不允许“查看/刷新甘特图”顺带移动未人工调整任务。
         // 只有明确允许自动整理时才可补齐换型缺口；人工调整后的真正后续顺延必须由“重算后续”触发。
-        if(allowShift&&!placement.fit&&placement.shiftMinutes>0)shiftTasksForSetup(tasks,i+1,placement.shiftMinutes,device.shop);
+        if(!placement.fit&&placement.shiftMinutes>0)shiftTasksForSetup(tasks,i+1,placement.shiftMinutes,device.shop);
       }
     });
   }
@@ -1368,7 +1434,7 @@
   }
   function renderFrontTaskGaps(device,tasks){
     if(device.shop!==resultWorkshopShop()||!tasks.length)return '';
-    const sorted=[...tasks].sort((a,b)=>a.start-b.start),parts=[];
+    const sorted=tasks.slice(),parts=[];
     const first=sorted[0];
     if(!first.setupPredecessorTaskId&&first.setupMinutes>0&&Number.isFinite(first.setupStart))sorted.unshift({_initialSetup:true,order:'首次准备',product:first.product,process:first.process,start:first.setupStart,len:0});
     for(let i=0;i<sorted.length-1;i++){
@@ -1427,7 +1493,7 @@
       const next=button.dataset.resultView==='list'?'list':'gantt';
       if(next===resultViewMode)return;
       if(resultAdjustMode&&next==='list'){toast('调整排程模式仅支持甘特显示');return}
-      hideResultDetailCard();resultViewMode=next;renderLoad();if(next==='gantt')setTimeout(focusFirstResultTask,0);
+      hideResultDetailCard();resultViewMode=next;renderLoad();
     });
     const adjustToggle=$('[data-result-adjust-toggle]',root);if(adjustToggle)adjustToggle.onclick=()=>resultAdjustMode?exitResultAdjustMode(true):enterResultAdjustMode();const logBtn=$('[data-result-adjust-log]',root);if(logBtn)logBtn.onclick=openResultAdjustmentLog;
     $$('[data-result-adjust-action]',root).forEach(button=>button.onclick=()=>{
@@ -1573,7 +1639,7 @@
     const task=loadTasks[index],device=devices.find(d=>d.code===targetDeviceCode),anchor=options.anchorIndex!=null?loadTasks[options.anchorIndex]:null;if(!task||!device||!overtime?.crossDay)return;
     const startMinute=overtime.startMinute??startData.startMinute,startText=timeText(startMinute),anchorBasis=overtime.anchorBased&&anchor,duration=overtime.duration||taskDurationMinutes(task,device.shop),finalText=`${overtime.finalDate} ${timeText(overtime.finalMinute)}`;
     const basisHtml=anchorBasis?`<div><span>任务锚点</span><b>${options.intent==='swap'?`${esc(anchor.order)} 的计划开始 ${timeText(overtime.anchorEndMinute)}`:`${esc(anchor.order)} 的实际结束 ${timeText(overtime.anchorEndMinute)}`}</b></div>`:'';
-    const setupDate=overtime.setupDayIndex!=null?`${new Date().getFullYear()}-${days[overtime.setupDayIndex].split(' ')[0]}`:'',setupHtml=overtime.setupMinutes?`<div><span>前置换型</span><b>${overtime.predecessorOrder?`${esc(overtime.predecessorOrder)} → ${esc(task.order)} · `:''}${overtime.setupMinutes} 分钟${overtime.setupStartMinute!=null?` · ${setupDate} ${timeText(overtime.setupStartMinute)}—${timeText(overtime.setupEndMinute)}`:''}</b></div>`:'';
+    const setupDate=overtime.setupDayIndex!=null?dayKeys[overtime.setupDayIndex]:'',setupHtml=overtime.setupMinutes?`<div><span>前置换型</span><b>${overtime.predecessorOrder?`${esc(overtime.predecessorOrder)} → ${esc(task.order)} · `:''}${overtime.setupMinutes} 分钟${overtime.setupStartMinute!=null?` · ${setupDate} ${timeText(overtime.setupStartMinute)}—${timeText(overtime.setupEndMinute)}`:''}</b></div>`:'';
     const extra=Math.max(0,overtime.newEnd-overtime.oldEnd),spanDays=overtime.finalDayIndex-overtime.dayIndex;
     dialog('是否跨天加班连续生产',`${device.shop} · ${overtime.date} → ${overtime.finalDate} · 人工排程调整`,
       `<div class="overtime-cross-warning"><b>当天 24:00 前仍无法完成</b><span>系统已按任务锚点、前置换型和任务节拍计算。若继续调整，需要将该任务按同一生产批次跨过 24:00 连续生产。</span></div><div class="overtime-suggest"><div class="overtime-suggest-main"><span>当前常规班次</span><b>${overtime.oldEndText} 下班</b></div><i>→</i><div class="overtime-suggest-main special"><span>跨天连续加班</span><b>${overtime.date} ${overtime.oldEndText} → ${finalText}</b></div></div><div class="impact-list"><div><span>调整任务</span><b>${esc(task.order)} · ${esc(task.process)}</b></div>${anchor?`<div><span>落点语义</span><b>${options.intent==='swap'?`与 ${esc(anchor.order)} 互换顺序`:`排在 ${esc(anchor.order)} 之后`}</b></div>`:''}${basisHtml}${setupHtml}<div><span>计划开始</span><b>${overtime.date} ${startText}</b></div><div><span>预计完成</span><b>${finalText}</b></div><div><span>连续跨天</span><b>${spanDays} 个日期边界 · 不在 24:00 中断任务</b></div><div><span>需增加加班</span><b>${extra} 分钟（相对当天常规下班）</b></div><div><span>调整口径</span><b>用户确认后，当前日临时延长至 24:00，后续日期从 00:00 接续；连续边界不保留 10px 空白，任务与换型使用同一时间轴</b></div><div><span>正式写入</span><b>仅在点击“保存调整”并通过冲突校验后，跨天加班日历才正式回写</b></div></div>`,()=>{
@@ -1600,7 +1666,7 @@
     if(anchored.blocked){toast(anchored.reason);return}
     const startMinute=anchored.startMinute??startData.startMinute,startText=timeText(startMinute),dateLabel=anchored.date,extra=Math.max(0,anchored.newEnd-anchored.oldEnd),anchorBasis=anchored.anchorBased&&anchor,duration=anchored.duration||taskDurationMinutes(task,device.shop),plannedEnd=Math.min(1440,anchored.requiredEnd||startMinute+duration);
     const basisHtml=anchorBasis?`<div><span>任务锚点</span><b>${options.intent==='swap'?`${esc(anchor.order)} 的计划开始 ${timeText(anchored.anchorEndMinute)}`:`${esc(anchor.order)} 的实际结束 ${timeText(anchored.anchorEndMinute)}`}</b></div>`:'';
-    const setupDate=anchored.setupDayIndex!=null?`${new Date().getFullYear()}-${days[anchored.setupDayIndex].split(' ')[0]}`:'',setupHtml=anchored.setupMinutes?`<div><span>前置换型</span><b>${anchored.predecessorOrder?`${esc(anchored.predecessorOrder)} → ${esc(task.order)} · `:''}${anchored.setupMinutes} 分钟${anchored.setupStartMinute!=null?` · ${setupDate} ${timeText(anchored.setupStartMinute)}—${timeText(anchored.setupEndMinute)}`:''}</b></div>`:'';
+    const setupDate=anchored.setupDayIndex!=null?dayKeys[anchored.setupDayIndex]:'',setupHtml=anchored.setupMinutes?`<div><span>前置换型</span><b>${anchored.predecessorOrder?`${esc(anchored.predecessorOrder)} → ${esc(task.order)} · `:''}${anchored.setupMinutes} 分钟${anchored.setupStartMinute!=null?` · ${setupDate} ${timeText(anchored.setupStartMinute)}—${timeText(anchored.setupEndMinute)}`:''}</b></div>`:'';
     dialog('建议新增当天车间加班',`${device.shop} · ${dateLabel} · 人工排程调整`,
       `<div class="overtime-suggest"><div class="overtime-suggest-main"><span>当前可排时间</span><b>${anchored.oldEndText} 下班</b></div><i>→</i><div class="overtime-suggest-main special"><span>临时预览班次</span><b>${timeText(calendarTicks(days[anchored.dayIndex],device.shop).start)}—${anchored.newEndText}</b></div></div><div class="impact-list"><div><span>调整任务</span><b>${esc(task.order)} · ${esc(task.process)}</b></div>${anchor?`<div><span>落点语义</span><b>${options.intent==='swap'?`与 ${esc(anchor.order)} 互换顺序`:`排在 ${esc(anchor.order)} 之后`}</b></div>`:''}${basisHtml}${setupHtml}<div><span>计划开始</span><b>${dateLabel} ${startText}</b></div><div><span>预计结束</span><b>${dateLabel} ${timeText(plannedEnd)}</b></div><div><span>需增加加班</span><b>${extra} 分钟</b></div><div><span>预览口径</span><b>${anchored.setupMinutes?'先占用换型时间，再按任务节拍计算加工结束；换型与任务共用同一临时加班时间轴':'按任务实际开始与节拍计算加工结束'}</b></div><div><span>当前确认</span><b>先在本次调整页面扩展时间轴并显示特殊刻度，不立即写入车间日历</b></div><div><span>正式写入</span><b>点击“保存调整”并通过冲突校验后，才回写车间日历</b></div></div>`,()=>{
         const before=captureAdjustState();resultAdjustUndo.push(before);if(resultAdjustUndo.length>30)resultAdjustUndo.shift();resultAdjustRedo=[];
@@ -1616,7 +1682,7 @@
           restoreAdjustState(before);resultAdjustUndo.pop();normalizeFrontChangeoverSchedule({allowShift:false});closeSurface();toast('调整后的任务开始时间与任务锚点计算不一致，本次调整已撤销，请重新选择落点');renderLoad();return;
         }
         reconcilePendingOvertimeRules({logRevert:true});normalizeFrontChangeoverSchedule({allowShift:false});syncAdjustDirty();
-        const date=`${new Date().getFullYear()}-${days[finalInfo.dayIndex].split(' ')[0]}`,draft=resultPendingCalendarRules?.[device.shop]?.[date],draftEnd=draft?.end||timeText(baseCalendarWindow(days[finalInfo.dayIndex],device.shop).end||'18:00');
+        const date=dayKeys[finalInfo.dayIndex],draft=resultPendingCalendarRules?.[device.shop]?.[date],draftEnd=draft?.end||timeText(baseCalendarWindow(days[finalInfo.dayIndex],device.shop).end||'18:00');
         const newest=resultAdjustmentLogs.find(x=>x.status==='未保存'&&x.order===task.order);if(newest)newest.calendar=draft?`${date} ${device.shop} ${baseCalendarWindow(days[finalInfo.dayIndex],device.shop).end||'18:00'}→${draftEnd}（待保存加班）`:'—';
         closeSurface();renderLoad();toast(draft?`已临时扩展 ${date} 时间轴至 ${draftEnd}；仅当前页面生效，保存调整后才写入车间日历`:`任务已落回常规班次，临时加班刻度已自动恢复`);if(options.reopenDetail)reopenTaskDetail(index);
       });
@@ -1690,6 +1756,7 @@
   }
   let scheduleLoadStatus='loading';
   function renderLoad(){
+    snapshotGanttRange=null;
     updateResultNavigation();
     if(!days.length&&scheduleLoadStatus!=='ready'&&!isSnapshotView()){
       $('#loadGantt').innerHTML=`<div class="load-empty" role="status">${scheduleLoadStatus==='loading'?'加载中':'排产结果加载失败，请刷新重试'}</div>`;
@@ -1709,7 +1776,7 @@
   function resultTaskRows(filterList){
     const byCode=new Map(devices.map(device=>[device.code,device]));
     const filtered=filterList&&hasResultListFilter();
-    const workshopCodes=filtered?null:new Set(resultDisplayDevices().map(device=>device.code));
+    const workshopCodes=filtered?null:new Set(devices.filter(resultDeviceMatch).map(device=>device.code));
     return loadTasks.flatMap((task,index)=>{
       if(workshopCodes&&!workshopCodes.has(task.device))return [];
       if(filtered&&((resultListOrderNo&&task.order!==resultListOrderNo)||
@@ -1835,51 +1902,90 @@
   function renderLoadGantt(){
     const root=$('#loadGantt');if(!root)return;
     hideResultDetailCard();resultGapDetails.clear();normalizeFrontChangeoverSchedule({allowShift:false});
-    const name=resultWorkshopName(),baseList=resultDisplayDevices();
-    if(!baseList.length){root.innerHTML=`<div class="load-empty">${name}暂无排产任务</div>`;return}
+    const tasksByDevice=new Map(),elapsedByDevice=new Map();
+    loadTasks.forEach((task,index)=>{
+      if(!tasksByDevice.has(task.device))tasksByDevice.set(task.device,[]);
+      tasksByDevice.get(task.device).push({task,index});
+    });
+    elapsedSegments.forEach(segment=>{
+      if(!elapsedByDevice.has(segment.device))elapsedByDevice.set(segment.device,[]);
+      elapsedByDevice.get(segment.device).push(segment);
+    });
+    for(const batch of tasksByDevice.values())batch.sort((a,b)=>a.task.start-b.task.start);
+    for(const batch of elapsedByDevice.values())batch.sort((a,b)=>a.start-b.start);
+    const baseList=resultDisplayDevices(tasksByDevice,elapsedByDevice);
+    if(!baseList.length){root.innerHTML=`<div class="load-empty">${resultWorkshopName()}暂无排产任务</div>`;return}
     const deviceKeyword=(resultDeviceFilter||'').trim().toLowerCase();
     const deviceMatch=d=>!deviceKeyword||[d.code,d.name,d.shop].join(' ').toLowerCase().includes(deviceKeyword);
-    const filteredList=baseList.filter(deviceMatch),list=baseList;
-    const scaleWorkshop=resultWorkshopShop(),axisLayout=axisLayoutMetrics(scaleWorkshop);
-    root.innerHTML=`${resultShiftStripHtml()}<div class="v20-load-board" style="--result-day-columns:${axisLayout.columns};--result-track-width:${Number(axisLayout.trackWidth.toFixed(3))}px;--result-board-width:${Number(axisLayout.boardWidth.toFixed(3))}px"><div class="v20-load-head"><div class="v20-day device-head"><div class="result-device-head-title"><b>设备</b><span id="resultDeviceFilterCount">${filteredList.length}/${baseList.length}</span></div><div class="result-device-search"><span class="result-device-search-icon">⌕</span><input id="resultDeviceFilter" class="result-device-filter" aria-label="设备过滤" autocomplete="off" placeholder="搜索设备编码 / 名称" value="${esc(resultDeviceFilter)}"><button type="button" id="resultDeviceFilterClear" class="result-device-filter-clear ${resultDeviceFilter?'show':''}" title="清空搜索">×</button><div class="result-device-suggest" id="resultDeviceSuggest"></div></div></div>${days.map(d=>{const meta=resultShiftHeader(d,scaleWorkshop);return `<div class="v20-day ${meta.className==='special'?'special-shift':meta.className==='stop'?'stop-shift':''}"><div class="v20-day-meta"><b>${meta.date}</b><em>${meta.weekday}</em><span class="v20-shift-chip ${meta.className}">${meta.text}</span></div>${renderDayTimeScale(d,scaleWorkshop)}</div>`}).join('')}</div><div class="result-device-no-match" id="resultDeviceNoMatch" style="display:${filteredList.length?'none':'flex'}">未找到匹配设备，请调整关键字</div>${list.map(d=>{
-      const tasks=loadTasks.filter(t=>t.device===d.code).sort((a,b)=>a.start-b.start);
-      const gaps=renderFrontTaskGaps(d,tasks);
-      const maintenanceLayouts=maintenanceEvents.filter(event=>event.device===d.code).map(event=>({event,layout:maintenanceLayout(event,d)})).filter(x=>x.layout);
-      const maintenanceHtml=renderMaintenanceEvents(d);
-      const taskHtml=tasks.map((t,taskIndex)=>{
-        const taskEnd=t.start+t.len,cross=Math.floor(t.start+.000001)<Math.ceil(taskEnd-.000001)-1?' cross-day':'';
-        const prev=tasks[taskIndex-1],next=tasks[taskIndex+1];
-        const riskSuggestedDraft=!!t._riskSuggestedDraft,prevRiskSuggestedDraft=!!prev?!!prev._riskSuggestedDraft:false,nextRiskSuggestedDraft=!!next?!!next._riskSuggestedDraft:false;
-        const prevDirect=!!(prev&&!riskSuggestedDraft&&!prevRiskSuggestedDraft&&Math.abs(t.start-(prev.start+prev.len))<.0005),nextDirect=!!(next&&!riskSuggestedDraft&&!nextRiskSuggestedDraft&&Math.abs(next.start-(t.start+t.len))<.0005);
-        const prevChangeover=prev&&!riskSuggestedDraft&&!prevRiskSuggestedDraft?frontChangeoverLayout(d,prev,t):null,nextChangeover=next&&!riskSuggestedDraft&&!nextRiskSuggestedDraft?frontChangeoverLayout(d,t,next):null;
-        const prevMaintenance=!riskSuggestedDraft&&maintenanceLayouts.some(x=>Math.abs(x.layout.end-t.start)<.0005);
-        const nextMaintenance=!riskSuggestedDraft&&maintenanceLayouts.some(x=>Math.abs(x.layout.start-(t.start+t.len))<.0005);
-        // 换型节点是独立的甘特条。即使任务时间连续，只要存在换型节点，
-        // 任务仍保持自身圆角，避免悬浮任务与换型条视觉合并。
-        const joinPrev=!riskSuggestedDraft&&((prevDirect&&!prevChangeover)||prevMaintenance),joinNext=!riskSuggestedDraft&&((nextDirect&&!nextChangeover)||nextMaintenance);
-        // 保留任务与相邻节点之间的白色分隔线，但不再借助 joins-next 去除任务圆角。
-        const taskNextDivider=!riskSuggestedDraft&&(nextDirect||!!(nextChangeover&&nextChangeover.touchesPrev)||nextMaintenance);
-        const changeoverPrevEdge=!riskSuggestedDraft&&!!(prevChangeover&&prevChangeover.touchesNext);
-        const joinClass=`${joinPrev?' joins-prev':''}${joinNext?' joins-next':''}${taskNextDivider?' task-next-divider':''}${changeoverPrevEdge?' changeover-prev-edge':''}${riskSuggestedDraft?' risk-suggested-draft':''}`;
-        const globalIndex=loadTasks.indexOf(t),editable=resultAdjustMode&&taskEditableForAdjust(t),lockReason=resultAdjustMode?taskAdjustLockReason(t):'',changed=resultAdjustMode&&resultAdjustBase&&snapshotTasks(resultAdjustBase)[globalIndex]&&(t.device!==snapshotTasks(resultAdjustBase)[globalIndex].device||Math.abs(taskBaseStart(t)-taskBaseStart(snapshotTasks(resultAdjustBase)[globalIndex]))>.00001);
-        const editClass=resultAdjustMode?(editable?' adjust-editable':' adjust-locked'):'',changedClass=changed?' adjust-changed':'',dimClass=resultHighlightOrder&&t.order!==resultHighlightOrder?' result-task-dimmed':'';
-        const lifecycle=taskLifecycle(t);
-        const title=resultAdjustMode?(editable?`${lifecycle.label}｜可拖动调整时间 / 设备；点击查看详情`:`${lifecycle.label}｜${lockReason}`):`${lifecycle.label}｜点击查看任务详情`;
-        const stateClass=lifecycle.key==='risk'?'risk':lifecycle.key==='dispatched'?'dispatched':lifecycle.key==='blocked'?'blocked':'';
-        const lockedState=resultAdjustMode&&!editable?`<i class="result-task-lock" aria-label="${esc(lifecycle.label)}" title="${esc(lifecycle.label)}">⌑</i>`:'';
-        const segments=[];
-        for(let day=Math.floor(t.start+.000001);day<Math.ceil(taskEnd-.000001);day++){
-          const segmentStart=Math.max(t.start,day),segmentEnd=Math.min(taskEnd,day+1);
-          if(segmentEnd-segmentStart<.000001)continue;
-          const left=axisCss(segmentStart,d.shop),width=axisSpanCss(segmentStart,segmentEnd,d.shop),continued=segmentStart>t.start+.00001;
-          const detailTitle=t.mode==='委外'?`${title}｜委外开始 ${new Date(t.externalStart).toLocaleString()}｜预计回厂 ${new Date(t.externalEnd).toLocaleString()}`:`${title}｜产品 ${t.product}｜${pointText(t.start,d.shop)}—${pointText(taskEnd,d.shop,true)}`;
-          segments.push(`<button class="v20-task ${stateClass} ${taskColorClass(t)}${t.mode==='委外'?' external':''}${t.blocked?' blocked':''}${cross}${joinClass}${editClass}${changedClass}${dimClass}" style="left:${left};width:${width}" data-load-task-index="${globalIndex}" data-task-segment="${day}" data-task-status="${esc(lifecycle.label)}" draggable="${editable?'true':'false'}" title="${esc(detailTitle)}"><b>${esc(t.order)}</b><small>${esc(t.process)}${t.mode==='委外'?' · 委外':''}${t.blocked?' · 待回厂':''} · ${t.qty.toLocaleString()}件${continued?' · 续产':''}</small>${lockedState}</button>`);
+    const filteredList=baseList.filter(deviceMatch);
+    const scaleWorkshop=resultWorkshopShop(),naturalAxis=usesSnapshotTime()||scaleWorkshop==='委外加工';
+    let firstDay=0,lastDay=days.length;
+    if(usesSnapshotTime()){
+      let start=Infinity,end=-Infinity;
+      for(const device of baseList){
+        for(const {task} of tasksByDevice.get(device.code)||[]){
+          start=Math.min(start,task.start,task.setupStart??task.start);
+          end=Math.max(end,task.start+task.len);
         }
-        return segments.join('');
-      }).join('');
-      const rowSearch=[d.code,d.name,d.shop].join(' ').toLowerCase();
-      return `<div class="v20-load-row" data-result-device-row="${d.code}" data-result-device-search="${esc(rowSearch)}" style="display:${deviceMatch(d)?'grid':'none'}"><button class="v20-device v20-device-button" type="button" data-device-open="${d.code}" title="查看 ${d.code} 此次排产全部任务"><b>${d.code}</b><small>${d.name}</small></button><div class="v20-track${resultHighlightOrder?' result-highlight-on':''}" data-result-drop-device="${d.code}">${renderCalendarGrid(d.shop)}${nowLineTrackHtml(d.shop)}${resultAdjustMode?'<i class="result-drop-marker"></i>':''}${gaps}${maintenanceHtml}${taskHtml}${renderCalendarGapMasks(d.shop)}</div></div>`
-    }).join('')}</div>`;
+      }
+      if(Number.isFinite(start)){
+        firstDay=Math.max(0,Math.min(days.length-1,Math.floor(start+.000001)));
+        lastDay=Math.max(firstDay+1,Math.min(days.length,Math.ceil(end-.000001)));
+      }else lastDay=1;
+      snapshotGanttRange={workshop:scaleWorkshop,first:firstDay,last:lastDay};
+    }
+    const axisLayout=axisLayoutMetrics(scaleWorkshop,firstDay,lastDay);
+    renderingAxis=axisLayout;
+    try{
+      const now=nowLineState(scaleWorkshop);
+      const calendarGrid=naturalAxis
+        ?`<span class="v20-calendar-grid result-natural-grid" style="--result-hour-width:${60*AXIS_PX_PER_MINUTE}px;--result-day-width:${1440*AXIS_PX_PER_MINUTE}px"></span>`
+        :renderCalendarGrid(scaleWorkshop);
+      const calendarGaps=naturalAxis?'':renderCalendarGapMasks(scaleWorkshop),nowLine=nowLineTrackHtml(now,scaleWorkshop);
+      root.innerHTML=`${resultShiftStripHtml()}<div class="v20-load-board" style="--result-day-columns:${axisLayout.columns};--result-track-width:${Number(axisLayout.trackWidth.toFixed(3))}px;--result-board-width:${Number(axisLayout.boardWidth.toFixed(3))}px"><div class="v20-load-head"><div class="v20-day device-head"><div class="result-device-head-title"><b>设备</b><span id="resultDeviceFilterCount">${filteredList.length}/${baseList.length}</span></div><div class="result-device-search"><span class="result-device-search-icon">⌕</span><input id="resultDeviceFilter" class="result-device-filter" aria-label="设备过滤" autocomplete="off" placeholder="搜索设备编码 / 名称" value="${esc(resultDeviceFilter)}"><button type="button" id="resultDeviceFilterClear" class="result-device-filter-clear ${resultDeviceFilter?'show':''}" title="清空搜索">×</button><div class="result-device-suggest" id="resultDeviceSuggest"></div></div></div>${days.slice(firstDay,lastDay).map((d,i)=>{const meta=resultShiftHeader(d,scaleWorkshop);return `<div class="v20-day ${meta.className==='special'?'special-shift':meta.className==='stop'?'stop-shift':''}"><div class="v20-day-meta"><b>${meta.date}</b><em>${meta.weekday}</em><span class="v20-shift-chip ${meta.className}" title="${esc(meta.text)}">${esc(meta.caption||meta.text)}</span></div>${renderDayTimeScale(d,i+firstDay,scaleWorkshop,now)}</div>`}).join('')}</div><div class="result-device-no-match" id="resultDeviceNoMatch" style="display:${filteredList.length?'none':'flex'}">未找到匹配设备，请调整关键字</div>${baseList.map(d=>{
+        const entries=tasksByDevice.get(d.code)||[],tasks=entries.map(entry=>entry.task);
+        const gaps=renderFrontTaskGaps(d,tasks);
+        const maintenanceLayouts=maintenanceEvents.filter(event=>event.device===d.code).map(event=>({event,layout:maintenanceLayout(event,d)}))
+          .filter(x=>x.layout&&x.layout.start<lastDay&&x.layout.end>firstDay);
+        const maintenanceHtml=renderMaintenanceEvents(d,tasks,maintenanceLayouts);
+        const elapsedHtml=(elapsedByDevice.get(d.code)||[]).filter(s=>s.end>s.start).map(s=>
+          '<span class="v20-task" title="金蝶状态变更前的计划段" style="left:'+axisCss(s.start,d.shop)+';width:'+axisSpanCss(s.start,s.end,d.shop)+'"><b>'+esc(s.order)+'</b><small>历史计划段</small></span>').join('');
+        const taskHtml=entries.map(({task:t,index:globalIndex},taskIndex)=>{
+          const taskEnd=t.start+t.len,cross=Math.floor(t.start+.000001)<Math.ceil(taskEnd-.000001)-1?' cross-day':'';
+          const prev=tasks[taskIndex-1],next=tasks[taskIndex+1];
+          const riskSuggestedDraft=!!t._riskSuggestedDraft,prevRiskSuggestedDraft=!!prev?!!prev._riskSuggestedDraft:false,nextRiskSuggestedDraft=!!next?!!next._riskSuggestedDraft:false;
+          const prevDirect=!!(prev&&!riskSuggestedDraft&&!prevRiskSuggestedDraft&&Math.abs(t.start-(prev.start+prev.len))<.0005),nextDirect=!!(next&&!riskSuggestedDraft&&!nextRiskSuggestedDraft&&Math.abs(next.start-(t.start+t.len))<.0005);
+          const prevChangeover=prev&&!riskSuggestedDraft&&!prevRiskSuggestedDraft?frontChangeoverLayout(d,prev,t):null,nextChangeover=next&&!riskSuggestedDraft&&!nextRiskSuggestedDraft?frontChangeoverLayout(d,t,next):null;
+          const prevMaintenance=!riskSuggestedDraft&&maintenanceLayouts.some(x=>Math.abs(x.layout.end-t.start)<.0005);
+          const nextMaintenance=!riskSuggestedDraft&&maintenanceLayouts.some(x=>Math.abs(x.layout.start-(t.start+t.len))<.0005);
+          // 换型节点是独立的甘特条。即使任务时间连续，只要存在换型节点，
+          // 任务仍保持自身圆角，避免悬浮任务与换型条视觉合并。
+          const joinPrev=!riskSuggestedDraft&&((prevDirect&&!prevChangeover)||prevMaintenance),joinNext=!riskSuggestedDraft&&((nextDirect&&!nextChangeover)||nextMaintenance);
+          // 保留任务与相邻节点之间的白色分隔线，但不再借助 joins-next 去除任务圆角。
+          const taskNextDivider=!riskSuggestedDraft&&(nextDirect||!!(nextChangeover&&nextChangeover.touchesPrev)||nextMaintenance);
+          const changeoverPrevEdge=!riskSuggestedDraft&&!!(prevChangeover&&prevChangeover.touchesNext);
+          const joinClass=`${joinPrev?' joins-prev':''}${joinNext?' joins-next':''}${taskNextDivider?' task-next-divider':''}${changeoverPrevEdge?' changeover-prev-edge':''}${riskSuggestedDraft?' risk-suggested-draft':''}`;
+          const editable=resultAdjustMode&&taskEditableForAdjust(t),lockReason=resultAdjustMode?taskAdjustLockReason(t):'',changed=resultAdjustMode&&resultAdjustBase&&snapshotTasks(resultAdjustBase)[globalIndex]&&(t.device!==snapshotTasks(resultAdjustBase)[globalIndex].device||Math.abs(taskBaseStart(t)-taskBaseStart(snapshotTasks(resultAdjustBase)[globalIndex]))>.00001);
+          const editClass=resultAdjustMode?(editable?' adjust-editable':' adjust-locked'):'',changedClass=changed?' adjust-changed':'',dimClass=resultHighlightOrder&&t.order!==resultHighlightOrder?' result-task-dimmed':'';
+          const lifecycle=taskLifecycle(t);
+          const title=resultAdjustMode?(editable?`${lifecycle.label}｜可拖动调整时间 / 设备；点击查看详情`:`${lifecycle.label}｜${lockReason}`):`${lifecycle.label}｜点击查看任务详情`;
+          const stateClass=lifecycle.key==='risk'?'risk':lifecycle.key==='dispatched'?'dispatched':lifecycle.key==='blocked'?'blocked':'';
+          const lockedState=resultAdjustMode&&!editable?`<i class="result-task-lock" aria-label="${esc(lifecycle.label)}" title="${esc(lifecycle.label)}">⌑</i>`:'';
+          const segments=[];
+          const times=t.workSegments?.length&&!t._adjusted?t.workSegments:[[t.start,taskEnd]];
+          for(const [begin,end] of times)for(let day=Math.floor(begin+.000001);day<Math.ceil(end-.000001);day++){
+            const segmentStart=Math.max(begin,day),segmentEnd=Math.min(end,day+1);
+            if(segmentEnd-segmentStart<.000001)continue;
+            const left=axisCss(segmentStart,d.shop),width=axisSpanCss(segmentStart,segmentEnd,d.shop),continued=segmentStart>t.start+.00001;
+            const detailTitle=t.mode==='委外'?`${title}｜委外开始 ${new Date(t.externalStart).toLocaleString()}｜预计回厂 ${new Date(t.externalEnd).toLocaleString()}`:`${title}｜产品 ${t.product}｜本段 ${pointText(segmentStart,d.shop)}—${pointText(segmentEnd,d.shop,true)}`;
+            segments.push(`<button class="v20-task ${stateClass} ${taskColorClass(t)}${t.mode==='委外'?' external':''}${cross}${joinClass}${editClass}${changedClass}${dimClass}" style="left:${left};width:${width}" data-load-task-index="${globalIndex}" data-task-segment="${day}" data-task-status="${esc(lifecycle.label)}" draggable="${editable?'true':'false'}" title="${esc(detailTitle)}"><b>${esc(t.order)}</b><small>${esc(t.process)}${t.mode==='委外'?' · 委外':''}${lifecycle.key==='blocked'?' · '+esc(lifecycle.label):''} · ${t.qty.toLocaleString()}件${continued?' · 续产':''}</small>${lockedState}</button>`);
+          }
+          return segments.join('');
+        }).join('');
+        const rowSearch=[d.code,d.name,d.shop].join(' ').toLowerCase();
+        return `<div class="v20-load-row" data-result-device-row="${d.code}" data-result-device-search="${esc(rowSearch)}" style="display:${deviceMatch(d)?'grid':'none'}"><button class="v20-device v20-device-button" type="button" data-device-open="${d.code}" title="查看 ${d.code} 此次排产全部任务"><b>${d.code}</b><small>${d.name}</small></button><div class="v20-track${resultHighlightOrder?' result-highlight-on':''}" data-result-drop-device="${d.code}">${calendarGrid}${nowLine}${resultAdjustMode?'<i class="result-drop-marker"></i>':''}${gaps}${maintenanceHtml}${elapsedHtml}${taskHtml}${calendarGaps}</div></div>`
+      }).join('')}</div>`;
+    }finally{renderingAxis=null}
     bindResultViewSwitch(root);
     const deviceFilter=$('#resultDeviceFilter',root),deviceClear=$('#resultDeviceFilterClear',root),deviceSuggest=$('#resultDeviceSuggest',root),deviceCount=$('#resultDeviceFilterCount',root),deviceNoMatch=$('#resultDeviceNoMatch',root);
     const deviceRows=$$('[data-result-device-row]',root);
@@ -1910,12 +2016,11 @@
     $$('[data-maintenance-id]',root).forEach(button=>button.onclick=evt=>{evt.stopPropagation();const event=maintenanceEvents.find(item=>item.id===button.dataset.maintenanceId);if(event)openMaintenanceDetail(event,button)});
     bindResultDrag(root);
     root.addEventListener('scroll',hideResultDetailCard,{passive:true,once:true});
-    refreshNaturalTimeLines();
-    // 时间轴按真实班次保持分钟级密度；当首个任务位于较晚时刻时，
-    // 初始视口自动定位到任务，避免页面看起来像没有排产，用户仍可横向滚回班次起点。
-    requestAnimationFrame(focusFirstResultTask);
-    setTimeout(focusFirstResultTask,80);
-    setTimeout(focusFirstResultTask,260);
+    root.scrollTop=0;
+    const board=$('.v20-load-board',root);
+    requestAnimationFrame(()=>{
+      if(board===root.querySelector('.v20-load-board'))focusFirstResultTask();
+    });
   }
   function resultDispatchNo(t){
     const idx=Math.max(0,loadTasks.findIndex(x=>x===t||(x.device===t.device&&x.order===t.order&&x.process===t.process&&x.start===t.start)));
@@ -1942,6 +2047,7 @@
   function openLoadTask(t,anchorEl){
     const d=devices.find(x=>x.code===t.device),occupied=taskOccupiedInterval(t,d),meta=resultOrderMeta[t.order]||{sales:t.sales||'—',customer:t.customer||'—',due:t.due||'—'};
     const lifecycle=taskLifecycle(t),statusText=lifecycle.label,titleStatus=statusText;
+    const splitProcessing=t.workSegments?.length>1&&!t._adjusted;
     const sections=[
       {title:'',kind:'primary',rows:[
         {label:'生产订单',value:taskOrderLabel(t),strong:true},{label:'派工号',value:resultDispatchNo(t),strong:true},
@@ -1956,10 +2062,13 @@
     sections.push(
       {title:'计划安排',rows:[
         {label:'生产加工时段',value:`${pointText(t.start,d?.shop||'')} - ${pointText(t.start+t.len,d?.shop||'',true)}`,wide:true,noWrap:true},
+        ...(splitProcessing?[{label:'实际加工段',value:t.workSegments.map(([a,b])=>pointText(a,d?.shop||'')+' — '+pointText(b,d?.shop||'',true)).join('、'),wide:true,wrap:true}]:[]),
+        ...(t.toolingDisplay?.length?[{label:'工装',value:t.toolingDisplay.join('、')}]:[]),
+        ...(t.erpStatus?[{label:'金蝶状态',value:t.erpStatus}]:[]),
         {label:'生产加工时长',value:`${durationDisplayText(taskDurationMinutes(t,d?.shop||''))}`,strong:true},
         ...(occupied.setupMinutes?[{label:'生产前准备时段',value:`${pointText(occupied.start,d?.shop||'')} - ${pointText(occupied.productionStart,d?.shop||'')}`,wide:true,noWrap:true}]:[]),
         {label:'准备时长',value:occupied.setupMinutes?`${occupied.setupMinutes} 分钟 · ${t._adjusted&&t.replanPreparation?'重排工装准备':t.setupReason||'设备准备'}`:'无需额外准备',strong:!!occupied.setupMinutes},
-        {label:'设备总占用时段',value:occupied.setupMinutes?`${pointText(occupied.start,d?.shop||'')} - ${pointText(occupied.productionEnd,d?.shop||'',true)}`:`与生产时段一致`,wide:true,noWrap:true},
+        {label:splitProcessing?'设备占用起止（含班次间隔）':'设备总占用时段',value:occupied.setupMinutes?`${pointText(occupied.start,d?.shop||'')} - ${pointText(occupied.productionEnd,d?.shop||'',true)}`:`与生产时段一致`,wide:true,noWrap:true},
         {label:'设备总占用时长',value:`${durationDisplayText(taskDurationMinutes(t,d?.shop||'')+occupied.setupMinutes)}`,strong:true},
         {label:'工序',value:t.process},
         {label:'计划数量',value:`${t.qty.toLocaleString()} 件`},{label:'设备',value:`${d?.code||t.device} · ${d?.name||'—'}`,wide:true},
@@ -1998,77 +2107,242 @@
       ]}
     ],anchorEl);
   }
-  function filteredActual(){const date=$('#actualDateFilter')?.value||'',st=$('#actualStatusFilter')?.value||'',q=($('#actualSearch')?.value||'').trim().toLowerCase();return actualTasks.filter(r=>status(r)!=='按计划完成' && (!date||r.date===date)&&(!st||status(r)===st)&&(!q||[r.order,r.product,r.process,r.device].join(' ').toLowerCase().includes(q)))}
-  function openPauseDialog(row){
-    const html='<div class="pause-task-form"><div class="v19-grid"><div><small>生产订单</small><b>'+esc(row.order)+'</b></div><div><small>工序 / 设备</small><b>'+esc(row.process)+' / '+esc(row.device)+'</b></div><div><small>计划日期</small><b>'+esc(row.date)+'</b></div><div><small>滚动数量</small><b>'+(rolling(row)?rolling(row).toLocaleString()+' 件':'—')+'</b></div></div><label class="pause-remark-field"><span>暂停备注（64字以内）</span><textarea id="pauseRemarkInput" maxlength="64" rows="3" placeholder="例如：等待客户确认、等待物料或现场暂缓">'+esc(row.remark||'')+'</textarea></label></div>';
-    dialog('暂停计划任务','暂停后，该任务不参与手工或自动重排；备注为可选项。',html,async()=>{try{const remark=$('#pauseRemarkInput')?.value?.trim()||'';const result=await window.BZApi.pauseTask(row.id,{remark});row.id=result.taskId||row.id;row.remark=result.remark||remark;row.paused=true;selected.delete(row.id);closeSurface();renderActual();toast('暂停已提交后端并记录审计')}catch(error){toast(error.message||'暂停任务失败')}});
-    $('#v19DialogConfirm').textContent='保存';
+  function filteredActual(){const date=$('#actualDateFilter')?.value||'',st=$('#actualStatusFilter')?.value||'',q=($('#actualSearch')?.value||'').trim().toLowerCase();return actualTasks.filter(r=>(!date||r.date===date)&&(!st||status(r)===st)&&(!q||[r.order,r.product,r.process,r.device].join(' ').toLowerCase().includes(q)))}
+  function updateActualSelection(rows){
+    const eligible=rows.filter(canManageActual),chosen=eligible.filter(row=>selected.has(row.id));
+    const all=$('#selectAllActual');
+    all.checked=eligible.length>0&&chosen.length===eligible.length;
+    all.indeterminate=chosen.length>0&&chosen.length<eligible.length;
+    all.disabled=actualStatusSaving||!eligible.length;
+    for(const [id,label,count] of [
+      ['pauseSelectedActual','批量暂停',chosen.filter(row=>!row.paused).length],
+      ['resumeSelectedActual','批量恢复',chosen.filter(row=>row.paused).length]
+    ]){
+      const button=$('#'+id);
+      button.hidden=!mayChangeActualStatus();
+      button.textContent=count?`${label}（${count}）`:label;
+      button.disabled=actualStatusSaving||!count;
+    }
+    const replan=$('#buildRollingBtn');
+    replan.hidden=window.BZAccess?.state.ready&&!mayReplanActual();
+    replan.disabled=rollingReplanBusy||actualStatusSaving||!mayReplanActual()||!hasCurrentActuals();
+    replan.setAttribute('aria-busy',String(rollingReplanBusy));
+    renderActualSummary();
+  }
+  function openActualStatusDialog(action,rows){
+    if(actualStatusSaving||!rows.length)return;
+    const pause=action==='pause',label=pause?'暂停':'恢复';
+    const source=actualVersionId,ids=rows.map(row=>row.id);
+    const summary=rows.length===1
+      ?`<p>${esc(rows[0].order)} · ${esc(rows[0].process)} / ${esc(rows[0].device)}</p>`
+      :`<p>将${label} ${rows.length} 条任务。</p>`;
+    const remark=pause?'<label class="pause-remark-field"><span>暂停备注（选填，最多64字）</span><textarea id="pauseRemarkInput" maxlength="64" rows="3"></textarea></label>':'';
+    dialog(label+'计划任务',pause?'暂停后的任务释放原排程时段。':'恢复后进入待排产，生成滚动版本时与所有未暂停的待执行任务一起重排。',summary+remark,
+      ()=>saveActualStatus(action,source,ids));
+    $('#v19DialogConfirm').textContent='确认'+label;
+  }
+  async function saveActualStatus(action,source,ids){
+    if(actualStatusSaving)return;
+    const confirm=$('#v19DialogConfirm');
+    const pause=action==='pause',label=pause?'暂停':'恢复';
+    const current=new Set(actualTasks.filter(row=>canManageActual(row)&&row.paused!==pause).map(row=>row.id));
+    if(source!==actualVersionId||ids.some(id=>!current.has(id))){
+      closeSurface();toast('任务状态已变更，请重新勾选');return;
+    }
+    const remark=$('#pauseRemarkInput')?.value.trim()||'';
+    actualStatusSaving=confirm.disabled=true;
+    renderActual();
+    try{
+      const result=await window.BZApi.batchTaskStatus({action,scheduleVersionId:source,taskIds:ids,remark});
+      closeSurface();selected.clear();actualVersionId='';
+      await window.BZBackendHydration?.refresh?.();
+      const changed=result.items.length;
+      toast(`已${label} ${changed} 条任务`+(pause?'':'，状态为待排产')+(hasCurrentActuals()?'':'，请刷新查看最新任务状态'));
+    }catch(error){
+      if(error.status===409){closeSurface();await window.BZBackendHydration?.refresh?.()}
+      toast(error.message||`${label}任务失败`);
+    }finally{
+      actualStatusSaving=confirm.disabled=false;
+      renderActual();
+    }
   }
   function renderActual() {
-    pruneActualSelection();
     const rows = filteredActual(), body = $('#actualRows');
+    pruneActualSelection(rows);
     if (!body) return;
     body.innerHTML = rows.map(row => {
-      const state = status(row), canRoll = state === '未完成' && !row.paused;
+      const state = status(row), selectable=canManageActual(row)&&!actualStatusSaving;
       const qty = rolling(row);
       return `<tr data-id="${esc(row.id)}" class="${row.paused?'actual-paused':''}">
-        <td><input class="actual-check" type="checkbox" ${selected.has(row.id)&&!row.paused?'checked':''} ${canRoll?'':'disabled'}></td>
-        <td><span class="actual-state ${state==='按计划完成'?'done':state==='未完成'?'gap':'missing'}">${state}</span></td>
+        <td><input class="actual-check" type="checkbox" aria-label="选择 ${esc(row.order)} ${esc(row.process)}" ${selected.has(row.id)?'checked':''} ${selectable?'':'disabled'}></td>
+        <td><span class="actual-state ${state==='未完成'?'gap':'missing'}">${esc(state)}</span></td>
         <td><b>${esc(row.order)}</b><small>${esc(row.product)}</small></td>
         <td><b>${esc(row.process)}</b><small>${esc(row.device)}</small></td>
-        <td><b>${esc(row.date)}</b><small>${esc(row.time)}</small></td>
-        <td>${row.plan.toLocaleString()}</td><td>${row.actual===null?'待确认':row.actual.toLocaleString()}</td>
+        <td><b>${esc(row.date||'—')}</b><small>${esc(row.time)}</small></td>
+        <td>${row.plan.toLocaleString()}</td><td>${row.actual===null?'尚未报工':row.actual.toLocaleString()}${row.actual>row.plan?`<small>超产 ${(row.actual-row.plan).toLocaleString()} 件</small>`:''}</td>
         <td><b class="rolling-qty ${qty?'':'zero'}">${qty?qty.toLocaleString()+' 件':'—'}</b></td>
-        <td class="actual-remark">${esc(row.remark||'—')}</td>
-        <td><div class="actual-actions"><button class="actual-link ${row.paused?'paused':''}" data-detail="${esc(row.id)}">${row.paused?'恢复排程':'暂停'}</button></div></td>
+        <td class="actual-remark">${esc(row.remark||(row.dispatchBatch?'MES 批次 '+row.dispatchBatch:'—'))}</td>
+        <td><div class="actual-actions"><button class="actual-link" data-history="${esc(row.id)}">查看报工明细</button><button class="actual-link ${row.paused?'paused':''}" data-detail="${esc(row.id)}" ${mayChangeActualStatus()?'':'hidden'} ${canManageActual(row)&&!actualStatusSaving?'':'disabled title="当前任务状态不支持操作"'}>${row.paused?'恢复':'暂停'}</button></div></td>
       </tr>`;
     }).join('');
+    body.querySelectorAll('[data-history]').forEach(btn=>btn.onclick=()=>openActualDetail(btn.dataset.history));
     const empty = $('#actualEmpty');
     empty.style.display = rows.length ? 'none' : 'block';
     empty.textContent = actualTasks.length ? '暂无符合条件的计划实绩' : '暂无正式排产任务';
     $$('.actual-check',body).forEach(input => input.onchange = () => {
       const id = input.closest('tr').dataset.id;
-      if (input.checked) selected.add(id);
+      if(input.checked)selected.add(id);
       else selected.delete(id);
-      renderActual();
+      updateActualSelection(rows);
     });
-    $$('[data-detail]',body).forEach(button => button.onclick = async () => {
-      const row = actualTasks.find(item => item.id === button.dataset.detail);
-      if (!row) return;
-      if (!row.paused) return openPauseDialog(row);
-      try {
-        const result = await window.BZApi.resumeTask(row.id);
-        row.id = result.taskId || row.id;
-        row.paused = false;
-        renderActual();
-        toast('恢复已提交后端并记录审计');
-      } catch (error) {
-        toast(error.message || '恢复任务失败');
-      }
+    $$('[data-detail]',body).forEach(button=>button.onclick=()=>{
+      const row=rows.find(item=>item.id===button.dataset.detail);
+      if(row&&canManageActual(row))openActualStatusDialog(row.paused?'resume':'pause',[row]);
     });
-    renderActualSummary();
+    updateActualSelection(rows);
     renderBars(rows);
   }
-  function renderActualSummary(){const plan=actualTasks.reduce((s,r)=>s+r.plan,0),reported=actualTasks.filter(r=>r.actual!==null),actual=reported.reduce((s,r)=>s+r.actual,0),deviation=actualTasks.filter(r=>status(r)!=='按计划完成').length,total=actualTasks.reduce((s,r)=>s+rolling(r),0),chosen=actualTasks.filter(r=>selected.has(r.id)),chosenRolling=chosen.reduce((s,r)=>s+rolling(r),0),progressQty=chosen.filter(r=>status(r)==='未完成').reduce((s,r)=>s+rolling(r),0),reportedPlan=reported.reduce((s,r)=>s+r.plan,0);$('#planQtyKpi').textContent=plan.toLocaleString();$('#actualQtyKpi').textContent=actual.toLocaleString();$('#actualRateKpi').textContent=reportedPlan>0?((actual/reportedPlan)*100).toFixed(1)+'%':'0%';$('#deviationKpi').textContent=deviation;$('#rollingQtyKpi').textContent=total.toLocaleString();$('#selectedRollingQty').textContent=chosenRolling.toLocaleString();const progress=$('#progressUnfinishedQty');if(progress)progress.textContent=progressQty.toLocaleString()+'件';$('#unreportedTasks').textContent=actualTasks.filter(r=>r.actual===null).length+'项'}
-  function renderBars(rows){$('#actualBars').innerHTML=`<div class="actual-bars">${rows.map(r=>{const pct=r.actual===null||r.plan<=0?0:Math.min(100,r.actual/r.plan*100),gap=r.plan>0?rolling(r)/r.plan*100:0;return `<div class="actual-bar-row"><label><b>${r.order} · ${r.process}</b><small>${r.device}</small></label><div class="bar-stack"><span class="bar-track plan"><i style="width:100%"></i></span><span class="bar-track actual"><i style="width:${pct}%"></i></span><span class="bar-track gap"><i style="width:${gap}%"></i></span></div><span>${r.actual===null?'待报工':pct.toFixed(0)+'%'}</span></div>`}).join('')}</div>`}
-  function openActualDetail(id){const r=actualTasks.find(x=>x.id===id),gap=rolling(r);drawer(`${r.order} · 计划实绩详情`,`${r.process} / ${r.device}`,`<div class="v19-grid"><div><small>计划日期</small><b>${r.date}</b></div><div><small>计划时间</small><b>${r.time}</b></div><div><small>计划数量</small><b>${r.plan.toLocaleString()} 件</b></div><div><small>实际完成</small><b>${r.actual===null?'尚未报工':r.actual.toLocaleString()+' 件'}</b></div><div><small>执行状态</small><b>${status(r)}</b></div><div><small>滚动数量</small><b>${gap?gap.toLocaleString()+' 件':'—'}</b></div></div><div class="v19-note"><b>系统结论</b><br>${r.actual===null?'未收到MES报工，进入待确认，不按完成数量0计算。':gap?`计划数量减去实际完成数量后，${gap.toLocaleString()}件进入滚动需求；已开工任务优先保留原设备。`:'任务已完成（含报工剩余量不超过300默认完成），不进入滚动重排。'}</div>`)}
-  async function loadRollingImpact(){
-    const data=await window.BZApi.rollingComparison(versionId||undefined); const items=data.items||[];
-    const chosenIds=new Set([...selected]); const chosen=items.filter(x=>chosenIds.has(x.c_task_id));
-    const selectedOrders=new Set(chosen.map(x=>x.c_order_id)); const affected=items.filter(x=>selectedOrders.has(x.c_order_id));
-    const riskOrders=new Set(items.filter(x=>x.d_customer_due_time&&x.d_plan_end_time&&new Date(x.d_plan_end_time)>new Date(x.d_customer_due_time)).map(x=>x.c_order_id));
-    const selectedResources=new Set(chosen.map(x=>x.c_resource_id).filter(Boolean));
-    const affectedResources=new Set(affected.map(x=>x.c_resource_id).filter(Boolean));
-    const forward=affected.filter(x=>new Date(x.d_plan_start_time)<new Date(chosen[0]?.d_plan_start_time||x.d_plan_start_time)).length;
-    const delayed=Math.max(0,affected.length-forward-chosen.length);
-    return {chosen,qty:chosen.reduce((n,x)=>n+Number(x.rolling_quantity||0),0),affected:affected.length,riskOrders:riskOrders.size,forward,delayed,deviceChanges:Math.max(0,affectedResources.size-selectedResources.size)};
+  function renderActualSummary(){
+    const plan=actualTasks.reduce((sum,row)=>sum+row.plan,0),reported=actualTasks.filter(row=>row.actual!==null);
+    const actual=reported.reduce((sum,row)=>sum+row.actual,0),reportedPlan=reported.reduce((sum,row)=>sum+row.plan,0);
+    const total=actualTasks.reduce((sum,row)=>sum+rolling(row),0),reportedRemaining=reported.reduce((sum,row)=>sum+rolling(row),0);
+    $('#planQtyKpi').textContent=plan.toLocaleString();
+    $('#actualQtyKpi').textContent=actual.toLocaleString();
+    $('#actualRateKpi').textContent=reportedPlan>0?((actual/reportedPlan)*100).toFixed(1)+'%':'0%';
+    $('#deviationKpi').textContent=reported.filter(row=>row.actual!==row.plan).length;
+    $('#rollingQtyKpi').textContent=total.toLocaleString();
+    $('#defaultRollingQty').textContent=total.toLocaleString();
+    $('#progressUnfinishedQty').textContent=reportedRemaining.toLocaleString()+'件';
+    $('#unreportedTasks').textContent=actualTasks.filter(row=>row.actual===null&&rolling(row)>0).length+'项';
   }
-  async function impact(){try{const m=await loadRollingImpact();if(!m.chosen.length){toast('请先选择存在未完成数量的任务');return}dialog('重排影响预览','基于当前选择与最新执行实绩测算',`<div class="impact-grid"><div><b>${m.chosen.length}</b><span>滚动任务</span></div><div><b>${m.qty.toLocaleString()}</b><span>滚动数量</span></div><div><b>${m.affected}</b><span>受影响任务</span></div><div><b>${m.riskOrders}</b><span>延期风险订单</span></div></div><div class="impact-list"><div><span>任务前移</span><b>${m.forward} 项</b></div><div><span>任务延后</span><b>${m.delayed} 项</b></div><div><span>涉及设备</span><b>${m.deviceChanges} 台新增</b></div><div><span>已完成任务</span><b>冻结，不参与重排</b></div><div><span>已开工任务</span><b>优先保留原设备</b></div><div><span>未开工任务</span><b>重新优化</b></div></div>`,null)}catch(e){toast(e.message||'影响分析加载失败')}}
-  async function buildRolling(){const chosen=actualTasks.filter(r=>selected.has(r.id)&&rolling(r)>0),qty=chosen.reduce((s,r)=>s+rolling(r),0);if(!chosen.length){toast('请先选择存在未完成数量的任务');return}const cutoff=$('#reportCutoffTime')?.value||'17:30',autoTime=$('#fixedReplanTime')?.value||'18:00',startMode=$('#rollingStartMode')?.value||'报工截止后的下一可排时间',effect=$('#rollingEffectMode')?.value||'校验通过后自动成为当前正式版本';let m;try{m=await loadRollingImpact()}catch(e){toast(e.message||'影响分析加载失败');return}dialog('确认生成滚动版本',`执行实绩截止 ${cutoff} · 自动滚动 ${autoTime}`,`<div class="impact-grid"><div><b>${chosen.length}</b><span>偏差任务</span></div><div><b>${qty.toLocaleString()}</b><span>未完成数量</span></div><div><b>${m.affected}</b><span>受影响任务</span></div><div><b>后端生成</b><span>新滚动版本</span></div></div><div class="impact-list"><div><span>来源版本</span><b>${version}</b></div><div><span>MES基线</span><b>${cutoff} 前最后一次有效报工</b></div><div><span>计算口径</span><b>计划数量－实际完成数量</b></div><div><span>重排起点</span><b>${startMode}</b></div><div><span>优先级</span><b>读取“滚动排产参数”配置</b></div><div><span>生效方式</span><b>${effect}</b></div></div>`,commitRolling)}
-  async function commitRolling(){pruneActualSelection();if(!selected.size){toast('请先选择存在未完成数量的任务');return}try{const versions=await window.BZApi.versions(),formal=versions.items?.find(v=>v.c_schedule_status==='formal');if(!formal){toast('当前没有正式排产版本');return}const result=await window.BZApi.request('/aps/rolling-versions',{method:'POST',body:JSON.stringify({schedule_version_id:formal.c_schedule_version_id,task_ids:[...selected]})});closeSurface();selected.clear();await window.BZBackendHydration?.refresh?.();toast(`滚动版本 ${result.scheduleVersionNo||result.scheduleVersionId} 已创建，等待后端采纳`)}catch(error){toast(error.message||'滚动版本创建失败')}}
+  function renderBars(rows){$('#actualBars').innerHTML=`<div class="actual-bars">${rows.map(r=>{const pct=r.actual===null||r.plan<=0?0:Math.min(100,r.actual/r.plan*100),gap=r.plan>0?rolling(r)/r.plan*100:0;return `<div class="actual-bar-row"><label><b>${r.order} · ${r.process}</b><small>${r.device}</small></label><div class="bar-stack"><span class="bar-track plan"><i style="width:100%"></i></span><span class="bar-track actual"><i style="width:${pct}%"></i></span><span class="bar-track gap"><i style="width:${gap}%"></i></span></div><span>${r.actual===null?'待报工':pct.toFixed(0)+'%'}</span></div>`}).join('')}</div>`}
+  async function openActualDetail(id){
+    const r=actualTasks.find(x=>x.id===id);if(!r)return;
+    drawer(r.order+' · 报工明细',r.process+' / '+r.device,'<p>'+esc(status(r))+'　计划 '+r.plan.toLocaleString()+'　实报 '+
+      (r.actual===null?'尚未报工':r.actual.toLocaleString())+'　'+quantityGap(r)+'</p><div id="reportEvents" role="status">正在读取报工明细…</div>');
+    const panel=$('#reportEvents');
+    try{
+      const result=await window.BZApi.request('/aps/schedule-tasks/'+encodeURIComponent(r.taskId)+'/reports');
+      panel.innerHTML=result.items.map(e=>'<p>'+esc(e.d_event_time)+'　'+esc(e.source||e.c_event_type)+'　'+esc(e.n_report_quantity)+' 件</p>').join('')||'尚未报工';
+    }catch(error){panel.textContent=error.message}
+  }
+  async function buildRolling(excludedOrders=[]){
+    if(rollingReplanBusy||!mayReplanActual()||!hasCurrentActuals())return;
+    const request={schedule_version_id:actualVersionId,excluded_order_ids:excludedOrders};
+    rollingReplanBusy=true;updateActualSelection(filteredActual());
+    try{
+      const preview=await window.BZApi.replanRolling({...request,preview:true});
+      if(!preview.affectedTaskCount){
+        toast(preview.pausedTaskCount?'当前没有可重排的未暂停任务，需要参排的任务可先恢复':'当前正式计划没有可重排的任务');
+        return;
+      }
+      if(preview.pausedPredecessors?.length)showPausedPredecessors(request,preview);
+      else showRollingPreview(request,preview);
+    }catch(error){
+      if(error.status===409)await window.BZBackendHydration?.refresh?.();
+      toast(error.message||'读取重排范围失败');
+    }finally{rollingReplanBusy=false;updateActualSelection(filteredActual())}
+  }
+  function showPausedPredecessors(request,preview){
+    const tasks=preview.pausedPredecessors;
+    const label=task=>[task.orderNo,task.processName,task.productId].filter(Boolean).join(' · ');
+    const html=tasks.length===1?
+      `<p class="v19-note">${esc(label(tasks[0]))}</p>`:
+      `<label class="rolling-predecessor-picker">暂停的前序任务
+        <select id="rollingPausedPredecessor">${tasks.map(task=>`<option value="${esc(task.taskId)}">${esc(label(task))}</option>`).join('')}</select>
+      </label>`;
+    dialog('前序工序已暂停','要前往暂停的前序任务查看并手动恢复吗？',html,()=>{
+      const taskId=$('#rollingPausedPredecessor')?.value||tasks[0].taskId;
+      locatePausedTask(taskId);
+    });
+    const cancel=$('#v19DialogCancel');
+    cancel.textContent='继续重排';cancel.onclick=()=>showRollingPreview(request,preview);
+    $('#v19DialogConfirm').textContent='前往该任务';
+    $('#rollingPausedPredecessor')?.focus();
+  }
+  function locatePausedTask(taskId){
+    closeSurface();
+    const task=actualTasks.find(row=>row.id===taskId&&row.paused);
+    if(!task){toast('该任务的状态已更新，请重新查看重排范围');return}
+    if(!$('#rolling.show'))$('.side [data-page="rolling"]')?.click();
+    $('#actualSearch').value=task.order;
+    $('#actualDateFilter').value='';
+    $('#actualStatusFilter').value='';
+    renderActual();
+    const row=$('#actualRows tr[data-id="'+CSS.escape(taskId)+'"]');
+    if(!row)return;
+    row.classList.add('actual-row-located');
+    const control=$('[data-detail]:not([hidden]):not(:disabled)',row)||row;
+    if(control===row)row.tabIndex=-1;
+    control.scrollIntoView({block:'center',inline:'nearest'});control.focus({preventScroll:true});
+  }
+  function showRollingPreview(request,preview){
+    const reportAt=preview.latestReportAt?new Date(preview.latestReportAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'暂无已入账报工';
+    dialog('确认生成滚动版本','重排当前正式计划中所有未暂停的待执行任务和可重排余量',`
+        <div class="impact-grid">
+          <div><b>${preview.affectedTaskCount}</b><span>待重排任务</span></div>
+          <div><b>${Number(preview.remainingQuantity).toLocaleString()}</b><span>待重排件数</span></div>
+          <div><b>${preview.affectedOrderCount}</b><span>涉及订单</span></div>
+          <div><b>${preview.pausedTaskCount}</b><span>已暂停</span></div>
+        </div>
+        <div class="impact-list">
+          <div><span>来源版本</span><b>${esc(preview.sourceVersionNo)}</b></div>
+          <div><span>MES 基线</span><b>${esc(reportAt)}</b></div>
+          <div><span>计算口径</span><b>未开工按计划数量，已报工按可重排的余量</b></div>
+          <div><span>重排起点</span><b>确认后的首个可排时段</b></div>
+          <div><span>优先级</span><b>当前生效的排程规则</b></div>
+          <div><span>生效方式</span><b>校验通过后更新正式排程结果</b></div>
+        </div>
+        <p id="rollingReplanError" role="alert" hidden></p>
+        <button id="rollingExcludeBlocked" class="outline" type="button" hidden>移出受阻订单并核对其余任务</button>`,()=>commitRolling(request,preview));
+  }
+  async function commitRolling(request,preview){
+    const button=$('#v19DialogConfirm');
+    if(button.disabled||rollingReplanBusy)return;
+    if(actualVersionId!==request.schedule_version_id){
+      closeSurface();toast('正式计划已变更，请重新核对重排范围');return;
+    }
+    const errorMessage=$('#rollingReplanError');
+    const exclude=$('#rollingExcludeBlocked');
+    errorMessage.hidden=true;
+    exclude.hidden=true;
+    rollingReplanBusy=button.disabled=true;updateActualSelection(filteredActual());
+    button.textContent='正在滚动重排…';
+    try{
+      const result=await window.BZApi.replanRolling({...request,selection_token:preview.selectionToken});
+      closeSurface();selected.clear();actualVersionId='';
+      await window.BZBackendHydration?.refresh?.();
+      toast(`重排完成，正式排程结果已更新为 ${result.scheduleVersionNo}`+
+        (actualVersionId===result.scheduleVersionId?'':'，请刷新页面查看'));
+    }catch(error){
+      const code=error.detail?.code;
+      if(['CANDIDATE_ORDERS_CHANGED','CANDIDATE_BASELINE_STALE','ROLLING_PREVIEW_CHANGED','ROLLING_SOURCE_NOT_FORMAL','ROLLING_TASK_FROZEN','TASK_DISPATCH_PROTECTED','ORDER_TASKS_PAUSED'].includes(code)){
+        closeSurface();await window.BZBackendHydration?.refresh?.();toast(error.message);
+      }else{
+        const issues=error.detail?.conflicts||[];
+        const detail=issues.find(issue=>issue.orderNo&&issue.message)||issues.find(issue=>issue.message);
+        const task=detail&&[detail.orderNo,detail.processName].filter(Boolean).join(' · ');
+        errorMessage.textContent=detail?[task,detail.message].filter(Boolean).join('：'):error.message||'滚动重排失败';
+        errorMessage.hidden=false;
+        const blockedOrders=new Set(issues.map(issue=>issue.orderId).filter(Boolean));
+        if(code==='ROLLING_INFEASIBLE'&&blockedOrders.size&&blockedOrders.size<preview.affectedOrderCount){
+          exclude.hidden=false;
+          exclude.onclick=()=>{
+            closeSurface();buildRolling([...new Set([...request.excluded_order_ids,...blockedOrders])]);
+          };
+        }
+        toast(errorMessage.textContent);
+      }
+    }finally{
+      rollingReplanBusy=button.disabled=false;
+      button.textContent='确认并滚动重排';renderActual();
+    }
+  }
   const mesReportStatus={pending:'待确认',imported:'已入账',conflict:'源明细冲突',absent:'源端已不可见'};
   async function showMesReports(page=1,summary=''){
     const {items,total,pageSize}=await window.BZApi.mesReports(page);
+    const pages=Math.max(1,Math.ceil(total/pageSize));
+    if(page>pages)return showMesReports(pages,summary);
     closeSurface();
     const rows=items.map(({sourceKey,report,status,versionNo,taskId,origin})=>`<tr>
       <td title="${esc(report.reportCode)}"><b>${origin==='manual'?'历史 APS 报工':esc(report.reportCode)}</b><small>${esc(report.voucherDate)}</small></td>
@@ -2077,7 +2351,6 @@
       <td>${esc(report.qty)}</td><td>${taskId?`<b>${esc(versionNo||'—')}</b><small title="${esc(taskId)}">${esc(taskId)}</small>`:'—'}</td><td>${esc(mesReportStatus[status]||status)}</td>
       <td>${status==='pending'?`<button type="button" class="link blue" data-report-key="${esc(sourceKey)}">核对入账</button>`:''}</td>
     </tr>`).join('');
-    const pages=Math.max(1,Math.ceil(total/pageSize));
     dialog('报工明细',summary||`共 ${total} 条报工记录`,rows?`
       <div class="v19-note">按工单、物料和工序匹配排产任务。入账数量来自已同步的 MES 报工单。</div>
       <div class="tablebox mes-reports-tablebox"><table class="actual-table"><thead><tr><th>报工单</th><th>工单 / 物料</th><th>工序</th><th>报工量</th><th>绑定版本 / 任务</th><th>状态</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -2123,7 +2396,13 @@
         const result=await window.BZApi.confirmMesReport(item.sourceKey,{taskId});
         await showMesReports(page,result.duplicate?'此明细已入账，无需重复处理':'报工已入账，计划实绩正在刷新');
         await window.BZBackendHydration?.refresh?.();
-      }catch(error){toast(error.message||'报工入账或页面刷新失败')}
+      }catch(error){
+        if(error.detail?.code==='REPORT_PLAN_CHANGED'||error.detail?.code==='MES_REPORT_TASK_MISMATCH'){
+          closeSurface();toast(error.message);
+          await Promise.all([showMesReports(page,error.message),window.BZBackendHydration?.refresh?.()])
+            .catch(refreshError=>toast(refreshError.message||'报工清单刷新失败'));
+        }else toast(error.message||'报工入账或页面刷新失败')
+      }
       finally{confirm.disabled=false}
     });
     $('#v19DialogConfirm').textContent='确认入账';
@@ -2184,7 +2463,7 @@
   }
   function applyRiskOvertimeToScale(target={}){
     if(target.action!=='overtime'||!target.date||!target.workshop)return;
-    const short=String(target.date).slice(5),dayIndex=days.findIndex(d=>d.startsWith(short));if(dayIndex<0)return;
+    const dayIndex=dayKeys.indexOf(String(target.date));if(dayIndex<0)return;
     const startText=target.startTime||'18:00',endText=target.endTime||timeText(minuteOf(startText)+(Number(target.hours)||0)*60),endMinute=minuteOf(endText);
     applyOvertimeCalendarRule(target.workshop,dayIndex,endMinute,{order:target.order,process:target.process,specialStart:startText});
     const processText=String(target.process||'').trim(),exact=loadTasks.find(t=>t.order===target.order&&processText&&(String(t.process||'').includes(processText)||processText.includes(String(t.process||''))));
@@ -2204,16 +2483,34 @@
     setTimeout(()=>focusRiskAdjustmentTarget(target),100);
   }
 
-  function hydrateActualItems(items){
+  function hydrateActualItems(items,sourceId){
+    actualVersionId=sourceId;
     const codes = new Map((officialBackendSnapshot?.resources || []).map(r => [r.c_resource_id, r.c_resource_code]));
-    actualTasks=(items||[]).map((item,i)=>{const start=item.d_plan_start_time||item.planStart; const d=String(start||'').slice(0,10); return {id:item.c_task_id||item.id||`backend-${i}`,taskId:item.c_task_id,cancelled:item.c_task_status==='cancelled',date:d,order:item.c_order_no||item.c_order_id||item.order||'—',product:item.c_product_id||item.product||'—',process:item.c_process_name||item.c_process_code||item.process||item.c_order_process_id||'—',device:codes.get(item.c_resource_id)||item.c_resource_id||item.device||'—',time:`${String(start||'').slice(11,16)}—${String(item.d_plan_end_time||'').slice(11,16)}`,plan:Number(item.n_plan_quantity||item.plan||0),actual:item.has_report===false||item.actual_quantity==null?null:Number(item.actual_quantity),completed:item.c_task_status==='completed',rollingQuantity:item.rolling_quantity==null?null:Number(item.rolling_quantity),started:['running','dispatched','completed'].includes(item.c_task_status),paused:item.c_task_status==='paused',remark:item.c_task_status==='paused'?(item.c_freeze_reason||''):''};});
+    actualTasks=(items||[]).filter(item=>item.c_task_status!=='cancelled').map((item,i)=>{
+      const start=String(item.d_plan_start_time||item.planStart||''),end=String(item.d_plan_end_time||'');
+      return {
+        id:item.c_task_id||item.id||`backend-${i}`,taskId:item.c_task_id,
+        date:start.slice(0,10),time:start&&end?`${start.slice(11,16)}—${end.slice(11,16)}`:'',
+        order:item.c_order_no||item.c_order_id||item.order||'—',
+        product:item.c_product_id||item.product||'—',
+        process:item.c_process_name||item.c_process_code||item.process||item.c_order_process_id||'—',
+        device:codes.get(item.c_resource_id)||item.c_resource_id||item.device||'—',
+        plan:Number(item.n_plan_quantity||item.plan||0),
+        actual:item.has_report===false||item.actual_quantity==null?null:Number(item.actual_quantity),
+        erpStatus:item.erp_business_status,completed:item.c_order_status==='completed',canRoll:item.can_roll_default===true,
+        canChangePlanStatus:item.can_change_plan_status===true,dispatchBatch:item.dispatch_batch,
+        rollingQuantity:item.rolling_quantity==null?null:Number(item.rolling_quantity),
+        paused:item.c_task_status==='paused',pendingSchedule:item.c_task_status==='pending_schedule',
+        remark:item.c_task_status==='paused'?(item.c_freeze_reason||''):''
+      };
+    });
   }
   function hydrateBackendActuals(scheduleVersionId, items){
     const backendVersion=officialBackendSnapshot?.backendVersion;
     if(!backendVersion||backendVersion.c_schedule_version_id!==scheduleVersionId)return;
     officialBackendSnapshot.actualItems=items.map(item=>({...item}));
     $('#actualBaseline').textContent=`当前计划 ${backendVersion.c_schedule_version_no||'—'} · 后端正式版本`;
-    hydrateActualItems(items);
+    hydrateActualItems(items,scheduleVersionId);
     renderActual();
   }
   function showLoadError(){
@@ -2231,11 +2528,11 @@
     if(mode==='current'){
       if(keepingActuals)actualItems=officialBackendSnapshot.actualItems;
       // 正式数据刷新只更新返回缓存，不能覆盖用户正在查看的候选或历史版本。
-      officialBackendSnapshot={items:(items||[]).map(x=>({...x})),backendVersion,actualItems:(actualItems||[]).map(x=>({...x})),resources:(resources||[]).map(x=>({...x}))};
+      officialBackendSnapshot={elapsedSegments:options.elapsedSegments||[],items:(items||[]).map(x=>({...x})),backendVersion,actualItems:(actualItems||[]).map(x=>({...x})),resources:(resources||[]).map(x=>({...x}))};
       if(!keepingActuals)$('#actualBaseline').textContent=`当前计划 ${backendVersion?.c_schedule_version_no||'—'} · 后端正式版本`;
       if(options.deferActuals&&resultAdjustDirty)return;
       if(isSnapshotView()&&!options.activateCurrent){
-        if(!keepingActuals){hydrateActualItems(actualItems);renderActual()}
+        if(!keepingActuals){hydrateActualItems(actualItems,incomingVersionId);renderActual()}
         return;
       }
       if(options.activateCurrent&&officialResultSnapshot){
@@ -2251,8 +2548,10 @@
     // 每次正式版本刷新都重建日期轴。旧逻辑只在首次加载时填充 days，
     // 导致采纳新版本后仍沿用旧日期范围，后续日期的任务被压到时间轴末端。
     days.splice(0, days.length);
+    dayKeys.splice(0,dayKeys.length);
     const localDateKey=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
-    const dates=(items||[]).flatMap(row=>[row.d_plan_start_time,row.d_plan_end_time,row.d_setup_start_time])
+    const elapsed=mode==='current'?(options.elapsedSegments||[]):[];
+    const dates=[...(items||[]),...elapsed.map(s=>({d_plan_start_time:s.start,d_plan_end_time:s.end}))].flatMap(row=>[row.d_plan_start_time,row.d_plan_end_time,row.d_setup_start_time])
       .filter(Boolean).map(value=>new Date(value)).filter(d=>Number.isFinite(d.getTime())).map(localDateKey).sort();
     const dayOffsets=new Map();
     if(dates.length){
@@ -2260,6 +2559,7 @@
       for(const cursor=new Date(`${dates[0]}T12:00:00`);localDateKey(cursor)<=last;cursor.setDate(cursor.getDate()+1)){
         const key=localDateKey(cursor);
         dayOffsets.set(key,days.length);
+        dayKeys.push(key);
         days.push(`${key.slice(5)} ${['周日','周一','周二','周三','周四','周五','周六'][cursor.getDay()]}`);
       }
     }
@@ -2302,13 +2602,15 @@
       const index=path.indexOf(name);
       return index===path.lastIndexOf(name)?index:-1;
     }
-    const taskRows=(items||[]).map(item=>{const processPath=(item.c_route_process_path||'').split(' → ').map(value=>String(value||'').trim()).filter(Boolean);const resource=(resources||[]).find(r=>r.c_resource_id===item.c_resource_id);const external=item.j_schedule_details?.processingMode==='outsource';const device=external?externalLane(item):(item.c_resource_code||resource?.c_resource_code||item.c_resource_id||'—');const start=toPoint(item.d_plan_start_time,device),end=toPoint(item.d_plan_end_time,device);const process=item.c_process_name||item.c_order_process_id||'—';const pathIndex=positionInPath(item,processPath,process);return {order:item.c_order_no||item.c_order_id||'—',orderId:item.c_order_id||'',sales:item.c_sales_order_no||'—',customer:item.c_customer_name||item.c_customer_id||'—',due:item.d_customer_due_time||'—',product:item.c_product_id||'—',materialName:item.c_product_name||'',process,processPath,mode:external?'委外':'自制',externalStart:external?item.d_plan_start_time:null,externalEnd:external?item.d_plan_end_time:null,before:pathIndex>0?processPath[pathIndex-1]:'—',after:pathIndex<0?'—':processPath[pathIndex+1]||'完工',device,qty:Number(item.n_plan_quantity||item.n_order_quantity||0),start,len:Math.max(1/1440,end-start),tone:item.c_task_status==='delayed'?'risk':'normal',status:item.c_task_status||'pending',taskId:item.c_task_id,_durationMinutes:item.n_processing_minutes==null?undefined:Number(item.n_processing_minutes),persistedStart:start,setupStart:item.d_setup_start_time?toPoint(item.d_setup_start_time,device):undefined,replanPreparation:item.replanPreparation,setupReason:item.c_setup_reason,setupMinutes:Number(item.n_setup_minutes||0),setupPredecessorTaskId:item.c_setup_predecessor_task_id,setupResource:device}});
+    const taskRows=(items||[]).filter(item=>item.c_task_status!=='cancelled'&&item.d_plan_start_time&&item.d_plan_end_time).map(item=>{const processPath=(item.c_route_process_path||'').split(' → ').map(value=>String(value||'').trim()).filter(Boolean);const resource=(resources||[]).find(r=>r.c_resource_id===item.c_resource_id);const external=item.j_schedule_details?.processingMode==='outsource';const device=external?externalLane(item):(item.c_resource_code||resource?.c_resource_code||item.c_resource_id||'—');const start=toPoint(item.d_plan_start_time,device),end=toPoint(item.d_plan_end_time,device);const process=item.c_process_name||item.c_order_process_id||'—';const pathIndex=positionInPath(item,processPath,process);return {order:item.c_order_no||item.c_order_id||'—',orderId:item.c_order_id||'',sales:item.c_sales_order_no||'—',customer:item.c_customer_name||item.c_customer_id||'—',due:item.d_customer_due_time||'—',product:item.c_product_id||'—',materialName:item.c_product_name||'',process,processPath,mode:external?'委外':'自制',externalStart:external?item.d_plan_start_time:null,externalEnd:external?item.d_plan_end_time:null,before:pathIndex>0?processPath[pathIndex-1]:'—',after:pathIndex<0?'—':processPath[pathIndex+1]||'完工',device,qty:Number(item.n_plan_quantity||item.n_order_quantity||0),start,len:Math.max(1/1440,end-start),tone:item.c_task_status==='delayed'?'risk':'normal',status:item.c_task_status||'pending',taskId:item.c_task_id,dispatchStatus:item.c_mes_dispatch_status,dispatchBatch:item.c_mes_first_batch_id,dispatchBlockReason:item.mesBlockReason,_durationMinutes:item.n_processing_minutes==null?undefined:Number(item.n_processing_minutes),persistedStart:start,setupStart:item.d_setup_start_time?toPoint(item.d_setup_start_time,device):undefined,toolingDisplay:item.j_schedule_details?.toolingDisplay||item.j_schedule_details?.toolInstanceIds||[],workSegments:(item.j_work_segments||[]).map(s=>[toPoint(s.start,device),toPoint(s.end,device)]),erpStatus:item.erp_business_status,replanPreparation:item.replanPreparation,setupReason:item.c_setup_reason,setupMinutes:Number(item.n_setup_minutes||0),setupPredecessorTaskId:item.c_setup_predecessor_task_id,setupResource:device}});
     // 当前正式结果也要从任务接口回填订单主档信息，不能只在历史快照里显示销售订单/客户/交期。
     taskRows.forEach(item=>{if(!item.order)return;const current=resultOrderMeta[item.order]||{};resultOrderMeta[item.order]={sales:item.sales&&item.sales!=='—'?item.sales:(current.sales||'—'),customer:item.customer&&item.customer!=='—'?item.customer:(current.customer||'—'),due:item.due&&item.due!=='—'?item.due:(current.due||'—')}});
+    elapsedSegments=elapsed.map(s=>({device:s.c_resource_code,order:s.c_order_no,
+      start:toPoint(s.start,s.c_resource_code),end:toPoint(s.end,s.c_resource_code)}));
     loadTasks=taskRows;
     if(resultListOrderNo&&!loadTasks.some(task=>task.order===resultListOrderNo))resultListOrderNo='';
     if(resultListDeviceCode&&!loadTasks.some(task=>task.device===resultListDeviceCode))resultListDeviceCode='';
-    if(mode==='current'&&!keepingActuals)hydrateActualItems(actualItems);
+    if(mode==='current'&&!keepingActuals)hydrateActualItems(actualItems,incomingVersionId);
     version=backendVersion?.c_schedule_version_no||backendVersion||'—';
     versionId=backendVersion?.c_schedule_version_id||'';
     if(mode!=='current'){
@@ -2324,12 +2626,41 @@
     }
     updateResultHeader();renderLoad();
     if(mode==='current'&&!keepingActuals)renderActual();
-    setTimeout(focusFirstResultTask,0);
     window.dispatchEvent(new CustomEvent('bz:result-context-changed'));
   }
-  window.addEventListener('bz:calendar-runtime-updated',()=>{if($('#result')?.classList.contains('show')){updateResultHeader();renderLoad()}});
-  window.BZResultData=Object.freeze({getState:()=>({version,versionId,mode:resultMode(),days:[...days],tasks:loadTasks.map(t=>({...t})),devices:devices.map(d=>({...d})),workshop:resultWorkshopMode}),loadHistoricalSnapshot,loadBackendSnapshot,getLoadedHistoricalVersion:()=>historicalResultVersion,returnCurrentResult,getWorkshopLabel:resultWorkshopName,setWorkshop:setResultWorkshop,hydrateBackendTasks,hydrateBackendActuals,showLoadError,refresh:()=>{updateResultHeader();renderLoad();renderActual();},openAdjustmentTarget});
+  window.addEventListener('bz:calendar-runtime-updated',()=>{
+    // 班次改变后，从保存的绝对时间重新换算正式任务位置。
+    if(isSnapshotView()||resultAdjustMode||!officialBackendSnapshot?.backendVersion)return;
+    const {items,backendVersion,resources,elapsedSegments}=officialBackendSnapshot;
+    hydrateBackendTasks(items,backendVersion,undefined,resources,{deferActuals:true,elapsedSegments});
+  });
+  function openCapacityPeriod(period){
+    if(isSnapshotView())returnCurrentResult();
+    resultWorkshopMode=workshopModeByName(period.workshop);resultViewMode='gantt';resultDeviceFilter=period.device;
+    updateResultHeader();renderLoad();
+    const row=Array.from(document.querySelectorAll('[data-result-device-row]')).find(node=>node.dataset.resultDeviceRow===period.device);
+    const index=loadTasks.findIndex(task=>task.taskId===period.taskId);
+    const target=index>=0?row?.querySelector('[data-load-task-index="'+index+'"]'):null;
+    (target||row)?.scrollIntoView({block:'center',inline:'center'});target?.focus()
+  }
+  window.BZResultData=Object.freeze({openCapacityPeriod,getState:()=>({version,versionId,mode:resultMode(),days:[...days],tasks:loadTasks.map(t=>({...t})),devices:devices.map(d=>({...d})),workshop:resultWorkshopMode}),loadBackendSnapshot,getLoadedHistoricalVersion:()=>historicalResultVersion,returnCurrentResult,getWorkshopLabel:resultWorkshopName,setWorkshop:setResultWorkshop,hydrateBackendTasks,hydrateBackendActuals,showLoadError,refresh:()=>{updateResultHeader();renderLoad();renderActual();},openAdjustmentTarget});
   function openRollingParams(){const settings=$('[data-page="settings"]');settings?.click();setTimeout(()=>document.querySelector('[data-rule-target="rolling"]')?.click(),0)}
-  function bind(){ensureSurfaces();ensureHistoricalReturn();$$('[data-result-workshop]').forEach(btn=>btn.onclick=e=>{e.preventDefault();e.stopPropagation();const group=btn.closest('.side-nav-group'),parent=group?.querySelector('.result-nav-parent');parent?.onclick?.(e);group?.classList.remove('collapsed');parent?.setAttribute('aria-expanded','true');setResultWorkshop(btn.dataset.resultWorkshop)});$('.result-nav-parent')?.addEventListener('click',()=>setTimeout(updateResultNavigation,0));$('#exportResultBtn')&&($('#exportResultBtn').onclick=exportResult);$('#actualDateFilter').onchange=renderActual;$('#actualStatusFilter').onchange=renderActual;$('#actualSearch').oninput=renderActual;const actualReset=$('#actualFilterReset');if(actualReset)actualReset.onclick=()=>{$('#actualDateFilter').value='';$('#actualStatusFilter').value='';$('#actualSearch').value='';renderActual()};$('#syncActualBtn').onclick=syncActual;if($('#viewMesReportsBtn'))$('#viewMesReportsBtn').onclick=()=>showMesReports().catch(error=>toast(error.message||'加载报工明细失败'));$('#previewImpactBtn')&&($('#previewImpactBtn').onclick=impact);$('#rollingParamBtn')&&($('#rollingParamBtn').onclick=openRollingParams);$('#buildRollingBtn').onclick=buildRolling;$('#selectAllActual').onchange=e=>{filteredActual().forEach(r=>{if(status(r)==='未完成'&&!r.paused)e.target.checked?selected.add(r.id):selected.delete(r.id)});renderActual()}}
+  function bind(){ensureSurfaces();ensureHistoricalReturn();$$('[data-result-workshop]').forEach(btn=>btn.onclick=openResultWorkshop);$('.result-nav-parent')?.addEventListener('click',()=>setTimeout(updateResultNavigation,0));$('#exportResultBtn')&&($('#exportResultBtn').onclick=exportResult);$('#actualDateFilter').onchange=renderActual;$('#actualStatusFilter').onchange=renderActual;$('#actualSearch').oninput=renderActual;const actualReset=$('#actualFilterReset');if(actualReset)actualReset.onclick=()=>{$('#actualDateFilter').value='';$('#actualStatusFilter').value='';$('#actualSearch').value='';renderActual()};$('#syncActualBtn').onclick=syncActual;if($('#viewMesReportsBtn'))$('#viewMesReportsBtn').onclick=()=>showMesReports().catch(error=>toast(error.message||'加载报工明细失败'));$('#rollingParamBtn')&&($('#rollingParamBtn').onclick=openRollingParams);$('#buildRollingBtn').onclick=()=>buildRolling();$('#selectAllActual').onchange=e=>{
+    for(const row of filteredActual().filter(canManageActual)){
+      if(e.target.checked)selected.add(row.id);else selected.delete(row.id);
+    }
+    renderActual();
+  };
+  for(const [id,action,paused] of [['pauseSelectedActual','pause',false],['resumeSelectedActual','resume',true]]){
+    $('#'+id).onclick=()=>openActualStatusDialog(action,filteredActual().filter(row=>selected.has(row.id)&&canManageActual(row)&&row.paused===paused));
+  }}
+  let lastActualPermissions;
+  window.addEventListener('bz:access-updated',()=>{
+    const allowed=[mayChangeActualStatus(),mayReplanActual()].join(',');
+    if(allowed===lastActualPermissions)return;
+    lastActualPermissions=allowed;
+    if(actualTasks.length)renderActual();
+  });
+
   bind();const initialVersionText=$('#resultVersionText');if(initialVersionText)initialVersionText.textContent=version;const initialBadge=$('#pushMesBadge');if(initialBadge)initialBadge.textContent='0';updateResultHeader();renderLoad();renderActual();
 })();

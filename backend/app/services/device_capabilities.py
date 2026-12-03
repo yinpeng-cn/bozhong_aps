@@ -79,7 +79,7 @@ def device_capability_items(rows, catalog):
             continue
         workshop = row['c_workshop_code'] if row['workshopBindingStatus'] == 'active' else '待配置'
         items.append({
-            'sequence': len(items) + 1,
+            'sequence': row.get('sequence', len(items) + 1),
             'deviceCode': row['c_resource_code'] or row['c_resource_id'],
             'deviceName': row['c_resource_name'],
             'status': {'offline': '关机', 'maintenance': '维修'}.get(row['c_resource_status'], '开机'),

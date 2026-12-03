@@ -26,7 +26,7 @@ class OrderCreate(BaseModel):
 
 class ScheduleRunRequest(BaseModel):
     order_ids: list[str] = Field(default_factory=list)
-    rule_version_id: str = 'rule-default'
+    rule_version_id: str | None = None
     algorithm_mode: str = 'quick'
     pending_only: bool = False
     source_version_id: str | None = None
@@ -37,6 +37,11 @@ class AdoptRequest(BaseModel):
 class RollingRequest(BaseModel):
     schedule_version_id: str
     task_ids: list[str] = Field(default_factory=list)
+
+class RollingReplanRequest(RollingRequest):
+    preview: bool = False
+    selection_token: str | None = None
+    excluded_order_ids: list[str] = Field(default_factory=list)
 
 class MesEventRequest(BaseModel):
     eventId: str | None = None

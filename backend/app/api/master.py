@@ -6,11 +6,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.db.session import get_db
+from app.api.pagination import PublicPage
 from app.services.order_window import order_window_sql
 from app.services.adoption_baseline import lock_plan_writer
 from app.security import get_current_user, require_permission, apply_workshop_scope, get_scope_types
 from app.services.customer_grade import CUSTOMER_GRADE_WEIGHTS, save_customer_grade
 from app.services.tooling_audit import record_route_changes, stored_tool_steps
+from app.services.schedule_rules import scheduling_rule, grade_order
 from app.services.ids import new_id
 from app.services.process_wait import normalize_process_wait_hours, process_wait_hours
 from app.services.workshop_binding import WORKSHOPS, validate_scope, normalize_resource_capability, normalize_dimension_range, process_workshops, valid_workshop, workshop_options
@@ -92,16 +94,17 @@ def materials(db: Session=Depends(get_db), user=Depends(require_permission('MAST
     ) x group by material_code order by material_code''')).mappings().all()
     return {'items':[dict(row) for row in rows]}
 
-def _resource_items(db, scope_sql, scope_params, *, display_order=False):
-    order_by = 'r.c_resource_code'
-    if display_order:
-        order_by = """nullif(trim(r.j_capability_data->>'workArea'),'') collate aps_device_display_order nulls last,
-            coalesce(nullif(r.c_resource_code,''),r.c_resource_id) collate aps_device_display_order, r.c_resource_code"""
+DEVICE_DISPLAY_ORDER = """nullif(trim(r.j_capability_data->>'workArea'),'') collate aps_device_display_order nulls last,
+    coalesce(nullif(r.c_resource_code,''),r.c_resource_id) collate aps_device_display_order,
+    r.c_resource_code,r.c_resource_id"""
+
+
+def _resource_items(db, scope_sql, scope_params):
     rows=db.execute(text(f'''select r.c_resource_id,r.c_resource_code,r.c_resource_name,r.c_workshop_code,r.c_resource_type,r.j_capability_data,r.c_resource_status,r.b_enabled,r.d_source_update_time,
-        coalesce((select jsonb_agg(jsonb_build_object('bindingId',b.c_binding_id,'processId',p.c_process_id,'processCode',p.c_process_code,'processName',p.c_process_name,'priority',b.n_priority,'standardTakt',b.n_standard_takt,'taktUnit',b.c_takt_unit,'prepMinutes',b.n_setup_minutes,'bindingData',b.j_binding_data) order by b.n_priority,p.c_process_code)
+        coalesce((select jsonb_agg(jsonb_build_object('bindingId',b.c_binding_id,'revision',coalesce(b.d_update_time,b.d_create_time),'processId',p.c_process_id,'processCode',p.c_process_code,'processName',p.c_process_name,'priority',b.n_priority,'standardTakt',b.n_standard_takt,'taktUnit',b.c_takt_unit,'prepMinutes',b.n_setup_minutes,'bindingData',b.j_binding_data) order by b.n_priority,p.c_process_code)
           from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
           where b.c_resource_id=r.c_resource_id and b.c_status='active' and p.c_status='active'),'[]'::jsonb) as process_bindings
-        from t_res_base_resource r where {scope_sql} order by {order_by}'''), scope_params).mappings().all()
+        from t_res_base_resource r where {scope_sql} order by r.c_resource_code'''), scope_params).mappings().all()
     items=[]
     for row in rows:
         item=dict(row)
@@ -136,13 +139,38 @@ def resources(db: Session=Depends(get_db), user=Depends(require_permission('MAST
 
 
 @router.get('/device-capabilities', summary='查询设备与能力清单')
-def device_capabilities(db: Session=Depends(get_db), user=Depends(require_permission('DEVICE_CAPABILITY_VIEW', action='read'))):
-    scope_sql, scope_params = apply_workshop_scope(db, user['sub'], 'DEVICE_CAPABILITY_VIEW', column='r.c_workshop_code')
-    rows = _resource_items(db, scope_sql, scope_params, display_order=True)
-    catalog = dict(db.execute(text("""select c_process_code,max(c_process_name)
-        from t_mst_route_process group by c_process_code order by c_process_code""")).all())
-    items = device_capability_items(rows, catalog)
-    return {'total': len(items), 'items': items}
+def device_capabilities(paging: PublicPage = Depends(), db: Session = Depends(get_db),
+                        user=Depends(require_permission('DEVICE_CAPABILITY_VIEW', action='read'))):
+    scope, params = apply_workshop_scope(db, user['sub'], 'DEVICE_CAPABILITY_VIEW', column='r.c_workshop_code')
+    predicate, search = paging.sql_filter('code', 'c_resource_name', 'workshop', 'status')
+    # Number the visible ledger before searching so a device keeps its displayed sequence.
+    query = f"""with ledger as (
+        select r.c_resource_id, coalesce(nullif(r.c_resource_code,''),r.c_resource_id) as code,
+            r.c_resource_name, case when r.c_workshop_code=btrim(r.c_workshop_code)
+                and length(r.c_workshop_code) between 1 and 64 and r.c_workshop_code not in ('待配置','全厂','全厂共享','—')
+                then r.c_workshop_code else '待配置' end as workshop,
+            case r.c_resource_status when 'offline' then '关机' when 'maintenance' then '维修' else '开机' end as status,
+            row_number() over(order by {DEVICE_DISPLAY_ORDER}) as sequence
+        from t_res_base_resource r where ({scope}) and r.b_enabled is not false and
+            coalesce(nullif(r.j_capability_data->>'sourceSystem',''),nullif(r.j_capability_data->>'source_system',''),
+                case when left(r.c_resource_code,8)='R-REPLAY' then '联试/回放数据' else '' end)<>'联试/回放数据'
+    ), matches as (select * from ledger where {predicate})
+    select totals.total, page.c_resource_id, page.sequence
+    from (select count(*) as total from matches) totals left join
+        (select * from matches order by sequence limit :limit offset :offset) page on true
+    order by page.sequence"""
+    page = db.execute(text(query), {**params, **search, **paging.bounds()}).mappings().all()
+    positions = {row['c_resource_id']: row['sequence'] for row in page if row['c_resource_id'] is not None}
+    items = []
+    if positions:
+        rows = _resource_items(db, f"({scope}) and r.c_resource_id=any(:ids)", {**params, 'ids': list(positions)})
+        rows.sort(key=lambda row: positions[row['c_resource_id']])
+        for row in rows:
+            row['sequence'] = positions[row['c_resource_id']]
+        catalog = dict(db.execute(text("""select c_process_code,max(c_process_name)
+            from t_mst_route_process group by c_process_code""")).all())
+        items = device_capability_items(rows, catalog)
+    return {**paging.metadata(page[0]['total']), 'items': items}
 
 
 @router.get('/process-workshops')
@@ -349,9 +377,14 @@ def create_resource_process_binding(resource_id: str, payload: dict, db: Session
 def update_resource_process_binding(binding_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
     before=db.execute(text('''select b.*,p.c_process_code,p.c_process_name,r.c_resource_code
         from t_res_process_binding b join t_mst_local_process p on p.c_process_id=b.c_process_id
-        join t_res_base_resource r on r.c_resource_id=b.c_resource_id where b.c_binding_id=:id and b.c_status='active' limit 1'''), {'id':binding_id}).mappings().first()
+        join t_res_base_resource r on r.c_resource_id=b.c_resource_id where b.c_binding_id=:id and b.c_status='active' limit 1 for update of b'''), {'id':binding_id}).mappings().first()
     if not before:
         raise HTTPException(404, detail={'code':'PROCESS_BINDING_NOT_FOUND','message':'设备工序绑定不存在'})
+    if 'expectedRevision' in payload:
+        revision = before['d_update_time'] or before['d_create_time']
+        from datetime import datetime
+        if not revision or datetime.fromisoformat(payload['expectedRevision'].replace('Z','+00:00')) != revision:
+            raise HTTPException(409, detail={'code':'BINDING_CHANGED','message':'机台节拍已由其他人修改，请重新打开并核对最新值'})
     takt, unit, prep = _binding_parameters(payload, before)
     extra = _binding_data(payload, before)
     saved_data = db.execute(text('''update t_res_process_binding set n_standard_takt=:takt,c_takt_unit=:unit,n_setup_minutes=:prep,
@@ -656,6 +689,34 @@ def sync_resource_areas(payload: dict, db: Session=Depends(get_db), user=Depends
     db.execute(text("insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_after_data,c_result_status) values(:log,:user,'RESOURCE_AREA_SYNC','resource_area',:id,cast(:after as jsonb),'success')"),
                {'log':new_id('audit'),'user':user['sub'],'id':new_id('area-sync'),'after':json.dumps({'items':items,'resourceUpdates':updates},ensure_ascii=False,default=str)})
     db.commit(); return {'createdOrUpdated':len(items),'resourceUpdated':len(updates),'status':'saved'}
+
+@router.put('/products/{product_id}/schedule-route')
+def bind_product_route(product_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
+    from app.services.adoption_baseline import lock_adoption_state
+    lock_adoption_state(db)
+    route = db.execute(text("""select c_route_id,c_route_code from t_mst_route_process_route
+        where c_route_id=:id and c_route_status='active' for share"""), {'id':payload.get('routeId')}).mappings().first()
+    if not route:
+        raise HTTPException(409, detail={'code':'ROUTE_NOT_FOUND','message':'所选路线已变更，请重新选择'})
+    from app.api.orders import _require_order_scope
+    orders=db.execute(text('''select c_order_id,c_customer_id from t_ord_base_production_order
+        where c_order_id=any(:ids) order by c_order_id for update'''),{'ids':payload.get('orderIds') or []}).mappings()
+    for order in orders:
+        _require_order_scope(db,user['sub'],order)
+    target = db.execute(text("""update t_ord_base_production_order set c_route_id=:route,c_route_code=:code,
+            n_expected_version=n_expected_version+1,d_update_time=now()
+        where c_product_id=:product and c_order_id=any(:ids) and nullif(c_route_id,'') is null and not b_source_excluded
+            and c_order_status not in ('cancelled','completed','scheduled','dispatched','running')
+        returning c_order_id"""), {'route':route['c_route_id'],'code':route['c_route_code'],
+            'ids':payload.get('orderIds') or [],'product': product_id}).scalars().all()
+    if set(target)!=set(payload.get('orderIds') or []) or not target:
+        raise HTTPException(409, detail={'code':'ROUTE_BINDING_CHANGED','message':'订单或路线关联已更新，请重新检查'})
+    db.execute(text('''insert into t_mst_product_schedule_route values (:product,:route)
+        on conflict(c_product_id) do update set c_route_id=excluded.c_route_id'''),
+        {'product':product_id,'route':route['c_route_id']})
+    db.commit()
+    return {'productId':product_id,'routeId':route['c_route_id'],'orderIds':target}
+
 
 @router.get('/routes')
 def routes(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read')), pool_only: bool=False):
@@ -967,15 +1028,39 @@ def update_route(route_id: str, payload: dict, db: Session=Depends(get_db), user
 def rules(db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_PARAM_VIEW', action='read'))):
     rows=db.execute(text('select c_rule_version_id,c_rule_version_no,c_rule_status,j_rule_snapshot,c_created_by,d_published_time,d_create_time from t_cfg_rule_schedule_rule_version order by d_create_time desc')).mappings().all(); return {'items':[dict(x) for x in rows]}
 
+@router.post('/rules')
+def save_rule(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('RULE_PUBLISH'))):
+    db.execute(text("select pg_advisory_xact_lock(hashtext('aps:rule-publish'))"))
+    current = scheduling_rule(db)
+    if current['c_rule_version_id'] != payload.get('baseVersionId'):
+        raise HTTPException(409, detail={'code':'RULE_BASE_CHANGED','message':'其他计划员已发布新规则，请刷新后核对。'})
+    order = grade_order(payload)
+    if not isinstance(payload.get('automaticRolling'), bool):
+        raise HTTPException(422, detail={'code':'RULE_ROLLING_INVALID','message':'请选择是否允许定时滚动。'})
+    snapshot = {**current['j_rule_snapshot'], 'gradeOrder':order, 'automaticRolling':payload['automaticRolling']}
+    if snapshot == current['j_rule_snapshot']:
+        return {'ruleVersionId':current['c_rule_version_id'],'status':'published','snapshot':snapshot}
+    version = new_id('rule')
+    number = db.execute(text("""select coalesce(max(substring(c_rule_version_no from '^V([0-9]+)')::numeric),0)+1
+        from t_cfg_rule_schedule_rule_version""")).scalar_one()
+    db.execute(text("""insert into t_cfg_rule_schedule_rule_version
+        (c_rule_version_id,c_rule_version_no,c_rule_status,c_created_by,j_rule_snapshot)
+        values(:id,:no,'draft',:user,cast(:snapshot as jsonb))"""),
+        {'id':version, 'no':f'V{number}.0','user':user['sub'],'snapshot':json.dumps(snapshot)})
+    return publish_rule(version, db, user)
+
+
 @router.post('/rules/{rule_id}/publish')
 def publish_rule(rule_id: str, db: Session=Depends(get_db), user=Depends(require_permission('RULE_PUBLISH'))):
+    db.execute(text("select pg_advisory_xact_lock(hashtext('aps:rule-publish'))"))
     row=db.execute(text('select * from t_cfg_rule_schedule_rule_version where c_rule_version_id=:id for update'),{'id':rule_id}).mappings().first()
     if not row: raise HTTPException(404,detail={'code':'RULE_NOT_FOUND','message':'规则版本不存在'})
     snapshot=row.get('j_rule_snapshot') or {}
     if not isinstance(snapshot, dict) or not snapshot:
         raise HTTPException(422, detail={'code':'RULE_SNAPSHOT_REQUIRED','message':'规则发布必须包含完整参数快照'})
-    if not isinstance(snapshot.get('gradeOrder'), list) or not snapshot.get('gradeOrder'):
-        raise HTTPException(422, detail={'code':'RULE_GRADE_ORDER_REQUIRED','message':'规则必须配置客户等级优先级'})
+    grade_order(snapshot)
+    if row['c_rule_status'] == 'archived':
+        raise HTTPException(409, detail={'code':'RULE_ARCHIVED','message':'历史版本请复制参数后发布为新版本。'})
     if 'dueToleranceDays' in snapshot and (not isinstance(snapshot['dueToleranceDays'], (int,float)) or snapshot['dueToleranceDays'] < 0):
         raise HTTPException(422, detail={'code':'RULE_DUE_TOLERANCE_INVALID','message':'交期容差必须为非负数'})
     db.execute(text("update t_cfg_rule_schedule_rule_version set c_rule_status='archived' where c_rule_status='published' and c_rule_version_id<>:id"),{'id':rule_id})

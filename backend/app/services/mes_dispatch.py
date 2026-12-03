@@ -3,6 +3,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from functools import lru_cache
+from math import ceil
 
 import httpx
 from fastapi import HTTPException
@@ -12,7 +13,8 @@ from sqlalchemy.pool import NullPool
 
 from app.config.settings import get_settings
 from app.scheduling.outsource_inputs import dispatch_blocks
-from app.scheduling.tooling_outages import saved_tooling_blocks
+from app.scheduling.constraint_model import ConstraintService
+from app.services.dispatch_boundary import DISPATCH_FACT
 from app.services.ids import new_id
 
 ACCEPTED = {'success', 'accepted', 'received'}
@@ -43,23 +45,21 @@ def refresh_order_execution(db, version, order_ids):
     for order in sorted(set(order_ids)):
         db.execute(text('''with facts as (
             select count(*) total,
-              count(*) filter (where t.c_task_status='completed') completed,
               count(*) filter (where t.c_task_status='running') running,
               count(*) filter (where t.c_task_status in ('dispatched','running','paused','completed') or d.c_status='success') accepted,
               count(*) filter (where d.c_status='failed') failed
-            from t_aps_task_schedule_task t left join t_int_mes_dispatch_task d
+            from v_aps_effective_schedule_task t left join t_int_mes_dispatch_task d
               on d.c_schedule_version_id=t.c_schedule_version_id and d.c_task_id=t.c_task_id
             where t.c_schedule_version_id=:version and t.c_order_id=:order
         ) update t_ord_base_production_order o set c_order_status=case
             when o.c_order_status in ('completed','cancelled','source_excluded') then o.c_order_status
-            when f.total>0 and f.completed=f.total then 'completed'
             when f.running>0 then 'running'
             when o.c_order_status='running' then o.c_order_status
             when f.total>0 and f.accepted=f.total then 'dispatched'
             when f.accepted>0 then 'partially_dispatched'
             when f.failed>0 and o.c_order_status not in ('dispatched','partially_dispatched') then 'dispatch_failed'
             else o.c_order_status end, d_update_time=now()
-            from facts f where o.c_order_id=:order and exists (
+            from facts f where o.c_order_id=:order and f.total>0 and exists (
               select 1 from t_aps_version_schedule_version v
               where v.c_schedule_version_id=:version and v.c_schedule_status='formal')'''),
             {'version': version, 'order': order})
@@ -89,6 +89,23 @@ def acknowledge_tasks(db, version, accepted, rejected=(), batch=None):
         orders=db.execute(text('''select distinct c_order_id from t_aps_task_schedule_task
             where c_schedule_version_id=:version and c_task_id=any(:ids)'''), {'version':version,'ids':changed}).scalars().all()
         refresh_order_execution(db,version,orders)
+    if ids:
+        # A receipt or execution event may arrive after this unchanged task was carried forward.
+        inherited = db.execute(text("""update t_aps_task_schedule_task t set
+            c_task_status=src.c_task_status, b_frozen=t.b_frozen or src.b_frozen,
+            c_freeze_reason=coalesce(t.c_freeze_reason,src.c_freeze_reason),
+            n_expected_version=t.n_expected_version+1,d_update_time=now()
+            from t_aps_task_schedule_task src,t_aps_version_schedule_version v
+            where v.c_schedule_status='formal' and t.c_schedule_version_id=v.c_schedule_version_id
+              and src.c_task_id=any(:ids) and src.c_schedule_version_id<>t.c_schedule_version_id
+              and t.c_order_id=src.c_order_id and t.c_order_process_id=src.c_order_process_id
+              and jsonb_exists(t.j_schedule_details->'executionSourceTaskIds',src.c_task_id)
+              and t.c_task_status not in ('cancelled','completed') and t.c_task_status<>src.c_task_status
+              and (src.c_task_status in ('running','completed','paused') or
+                   (src.c_task_status='dispatched' and t.c_task_status in ('planned','ready')))
+            returning t.c_schedule_version_id,t.c_order_id"""), {'ids':ids}).all()
+        for current in {row[0] for row in inherited}:
+            refresh_order_execution(db,current,[oid for vid,oid in inherited if vid==current])
 
 
 def _validated_results(items, expected):
@@ -247,7 +264,31 @@ def _complete_attempt(db,version,batch,comp,expected,result,reason):
     return accepted,rejected,unknown,status
 
 
+def _dispatch_calendar_issue(db, row):
+    if row.get('resource_enabled') is False:
+        return '原设备已停用，请重新安排设备'
+    details=row.get('j_schedule_details') or {}
+    start,end=row['d_plan_start_time'],row['d_plan_end_time']
+    setup=datetime.fromisoformat(details['setupStart']) if details.get('setupStart') else start
+    service=ConstraintService(db,setup,max(1,ceil((end-setup).total_seconds()/60)))
+    if service.unavailable_blocks(row['c_resource_id']):
+        return '派工时段与当前检修或设备故障重叠'
+    blocks=service.calendar_blocks(row)
+    segments=[(datetime.fromisoformat(s['start']),datetime.fromisoformat(s['end']))
+              for s in details.get('workSegments') or []]
+    # Older tasks lack stored segments. Their endpoints still have to be on shift.
+    if not segments:
+        segments=[(start,start),(end,end)]
+    for left,right in segments:
+        a=(left-setup).total_seconds()/60
+        b=(right-setup).total_seconds()/60
+        if any((begin<b and a<finish) or (a==b and begin<a<finish) for begin,finish in blocks):
+            return '任务加工时段与当前设备班次不符，请重新排程'
+    return None
+
+
 def push_mes(payload,db,user):
+    db.execute(text("select pg_advisory_xact_lock_shared(hashtext('aps:erp-order-lines'))"))
     version=payload.get('scheduleVersionId')
     if not isinstance(version,str) or not version:
         raise HTTPException(422,detail={'code':'VERSION_REQUIRED','message':'必须指定排产版本'})
@@ -280,19 +321,18 @@ def push_mes(payload,db,user):
         return {**stored,'batchId':batch,'duplicate':True}
     if db.execute(text('select c_schedule_status from t_aps_version_schedule_version where c_schedule_version_id=:id'),{'id':version}).scalar()!='formal':
         raise HTTPException(409,detail={'code':'VERSION_NOT_FORMAL','message':'只有当前正式版本允许首次推送MES'})
-    rows=db.execute(text('''select t.*,o.c_order_no,o.c_product_id,op.n_sequence_no,p.c_process_code,p.c_process_name,
-        d.c_status as dispatch_status,d.c_first_batch_id,r.b_enabled as resource_enabled
-        from t_aps_task_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
+    rows=db.execute(text(f'''select t.*,o.c_order_no,o.c_product_id,op.n_sequence_no,p.c_process_code,p.c_process_name,
+        d.c_status as dispatch_status,d.c_first_batch_id,r.c_resource_code,r.c_workshop_code,r.c_timezone,r.j_capability_data,r.b_enabled as resource_enabled
+        from v_aps_effective_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
         left join t_res_base_resource r on r.c_resource_id=t.c_resource_id
         left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
         left join t_mst_route_process p on p.c_process_id=op.c_process_id
-        left join t_int_mes_dispatch_task d on d.c_schedule_version_id=t.c_schedule_version_id and d.c_task_id=t.c_task_id
+        left join lateral ({DISPATCH_FACT}) d on true
         where t.c_schedule_version_id=:version order by t.c_task_id'''),{'version':version}).mappings().all()
     if requested and set(requested)-{r['c_task_id'] for r in rows}:
         raise HTTPException(422,detail={'code':'MES_TASK_BOUNDARY_INVALID','message':'任务不存在或不属于指定排产版本'})
-    blocked_by_outsource = dispatch_blocks(db, rows)
+    dispatch_blocked = dispatch_blocks(db, rows)
     selected=[r for r in rows if not requested or r['c_task_id'] in requested]
-    tooling_blocks = saved_tooling_blocks(db, [r['c_task_id'] for r in selected if r['c_task_status'] in ('planned','ready')])
     fresh=[];results={};unresolved=False
     for row in selected:
         tid=row['c_task_id']
@@ -300,16 +340,18 @@ def push_mes(payload,db,user):
             results[tid]={'taskId':tid,'status':'success','replayed':True}
         elif row['dispatch_status']:
             unresolved=True
-            results[tid]={'taskId':tid,'status':'failed','reason':'已有下发记录，请从原批次补偿核对，禁止换批次重复下发'}
-        elif tid in blocked_by_outsource:
+            results[tid]={'taskId':tid,'status':'failed','batchId':row['c_first_batch_id'],'reason':'已有下发记录，请从原批次补偿核对，禁止换批次重复下发'}
+        elif tid in dispatch_blocked:
             if requested or (row.get('j_schedule_details') or {}).get('processingMode') != 'outsource':
-                results[tid]={'taskId':tid,'status':'failed','reason':blocked_by_outsource[tid]}
-        elif tid in tooling_blocks:
-            results[tid]={'taskId':tid,'status':'failed','reason':tooling_blocks[tid]}
+                results[tid]={'taskId':tid,'status':'failed','reason':dispatch_blocked[tid]}
         elif row.get('resource_enabled') is False and row['c_task_status'] in ('planned','ready'):
             results[tid]={'taskId':tid,'status':'failed','reason':'原设备已停用，请重新安排设备'}
         elif row['c_task_status'] in ('planned','ready'):
-            fresh.append(row)
+            calendar_issue=_dispatch_calendar_issue(db,row)
+            if calendar_issue:
+                results[tid]={'taskId':tid,'status':'failed','reason':calendar_issue}
+            else:
+                fresh.append(row)
         elif requested:
             results[tid]={'taskId':tid,'status':'failed','reason':'任务当前状态不可下发'}
     flags={'statusQueryAttempted':False,'statusQueryFailed':False,'statusQueryUnconfirmed':False}
@@ -348,6 +390,7 @@ def push_mes(payload,db,user):
 
 
 def retry_mes_compensation(compensation_id,db,user):
+    db.execute(text("select pg_advisory_xact_lock_shared(hashtext('aps:erp-order-lines'))"))
     version=db.execute(text('select c_schedule_version_id from t_int_mes_compensation_task where c_compensation_id=:id'),{'id':compensation_id}).scalar()
     if not version:raise HTTPException(404,detail={'code':'COMPENSATION_NOT_FOUND','message':'补偿任务不存在'})
     _lock_dispatch(db,version)
@@ -358,7 +401,7 @@ def retry_mes_compensation(compensation_id,db,user):
     if not requested:raise HTTPException(409,detail={'code':'COMPENSATION_TASK_SET_MISSING','message':'缺少原始任务集合，禁止重试'})
     saved=_json(row['j_payload']);dispatch=saved.get('dispatch')
     if not dispatch:
-        rows=db.execute(text('''select t.*,o.c_order_no,o.c_product_id,op.n_sequence_no,p.c_process_code
+        rows=db.execute(text(f'''select t.*,o.c_order_no,o.c_product_id,op.n_sequence_no,p.c_process_code
             from t_aps_task_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
             left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
             left join t_mst_route_process p on p.c_process_id=op.c_process_id
@@ -379,7 +422,29 @@ def retry_mes_compensation(compensation_id,db,user):
     if remaining:
         # Query the original full boundary; accepted tasks returned by MES are
         # valid even when they no longer need sending. Filter POSTs separately.
-        blocked = saved_tooling_blocks(db, remaining)
+        current=db.execute(text("""select t.*,r.b_enabled as resource_enabled,r.c_resource_code,
+                r.c_workshop_code,r.c_timezone,r.j_capability_data,original.id as original_id
+            from unnest(cast(:ids as text[])) original(id) join v_aps_effective_schedule_task t
+            on t.c_task_id=original.id or (t.j_schedule_details->'executionSourceTaskIds') ? original.id
+            join t_aps_version_schedule_version v using(c_schedule_version_id)
+            join t_res_base_resource r using(c_resource_id) where v.c_schedule_status='formal'"""),
+            {'ids':sorted(remaining)}).mappings().all()
+        blocked={tid:'任务已移出当前计划，仅核对原派工回执' for tid in remaining}
+        steps=db.execute(text("""select t.c_order_id,t.c_task_id,t.c_task_status,t.n_plan_quantity,t.j_schedule_details,
+                op.n_sequence_no,p.c_process_name,p.c_process_code from v_aps_effective_schedule_task t
+            join t_aps_version_schedule_version v using(c_schedule_version_id)
+            join t_ord_route_order_process op using(c_order_process_id)
+            join t_mst_route_process p using(c_process_id)
+            where v.c_schedule_status='formal' and t.c_order_id=any(:orders)"""),
+            {'orders':sorted({r['c_order_id'] for r in current})}).mappings().all()
+        route_blocks=dispatch_blocks(db,steps)
+        for active in current:
+            original=active['original_id']
+            reason=route_blocks.get(active['c_task_id']) or _dispatch_calendar_issue(db,active)
+            if reason:
+                blocked[original]=reason
+            else:
+                blocked.pop(original,None)
         queried,errors,flags=_call_mes(dispatch,settings,query_first=True,known=known,blocked=blocked)
         outcomes.update(queried)
     accepted,rejected,unknown,status=_complete_attempt(db,version,row['c_batch_id'],compensation_id,requested,outcomes,flags.get('reason'))

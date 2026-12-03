@@ -388,6 +388,12 @@
 .v20-calendar-grid{position:absolute;inset:0;z-index:1;pointer-events:none}
 .v20-calendar-grid i{position:absolute;top:0;bottom:0;width:0}
 .v20-calendar-grid .calendar-day-line{border-left:1px solid #dce3eb}
+.result-natural-grid{
+  background:
+    repeating-linear-gradient(90deg,#cbd5e1 0 1px,transparent 1px var(--result-day-width)),
+    repeating-linear-gradient(90deg,#e3e8ef 0 1px,transparent 1px var(--result-hour-width));
+}
+
 .v20-calendar-grid .calendar-time-line{border-left:1px dashed #e3e8ef}
 .v20-track .v20-task{top:14px;height:40px;z-index:2}
 /* V1.9.14 readability guard: widen each calendar day so 08:00-22:00 labels never collide */
@@ -563,7 +569,7 @@
 .v20-track .v20-task{
   z-index:6!important;top:12px!important;height:36px!important;box-sizing:border-box!important;
   border:0!important;border-radius:3px!important;background:#5f86c7!important;color:#fff!important;
-  padding:4px 9px!important;box-shadow:0 1px 4px rgba(58,88,132,.18)!important;
+  padding:4px 0!important;box-shadow:0 1px 4px rgba(58,88,132,.18)!important;
   transition:transform .14s ease,box-shadow .14s ease,filter .14s ease!important;
 }
 .v20-track .v20-task:hover{
@@ -571,8 +577,8 @@
 }
 .v20-track .v20-task.risk{background:#f58003!important;color:#fff!important}
 .v20-track .v20-task.frozen{background:#4e9874!important;color:#fff!important}
-.v20-track .v20-task>b{font-size:11px!important;line-height:13px!important;color:#fff!important;padding-right:4px!important}
-.v20-track .v20-task>small{font-size:10px!important;line-height:12px!important;margin-top:2px!important;color:rgba(255,255,255,.94)!important;padding-right:4px!important}
+.v20-track .v20-task>b{font-size:11px!important;line-height:13px!important;color:#fff!important;padding-inline:7px!important}
+.v20-track .v20-task>small{font-size:10px!important;line-height:12px!important;margin-top:2px!important;color:rgba(255,255,255,.94)!important;padding-inline:7px!important}
 .v20-track .v20-task.joins-prev{border-top-left-radius:0!important;border-bottom-left-radius:0!important}
 .v20-track .v20-task.joins-next{border-top-right-radius:0!important;border-bottom-right-radius:0!important}
 .v20-track .v20-task.joins-next:before{
@@ -739,6 +745,20 @@
 }
 .v20-load-head .v20-day.special-shift{box-shadow:inset 0 3px 0 #e0a13f!important;background:#fffdfa!important}
 .v20-load-head .v20-day.stop-shift{box-shadow:inset 0 3px 0 #d96b6b!important;background:#fffafa!important}
+.v20-load-head .stop-shift .v20-day-meta{
+  height:100%;
+  flex-direction:column;
+  gap:3px;
+}
+.v20-load-head .stop-shift .v20-day-meta>em{display:none}
+.v20-load-head .stop-shift .v20-shift-chip{flex-shrink:0}
+.v20-calendar-grid .calendar-stop-band{
+  position:absolute;
+  top:0;
+  bottom:0;
+  background:#f7f8fa;
+}
+
 /* 旧的第二行班次标签不再参与布局。 */
 .v20-load-head .v20-day>.v20-shift-label{display:none!important}
 
@@ -1317,6 +1337,17 @@
 
 /* V1.9.155 */
 .actual-main .panel-title span{margin-left:0!important;text-align:left!important;}
+.actual-main .panel-title{height:auto;min-height:52px;flex-wrap:wrap;column-gap:12px}
+.actual-batch-actions{margin-left:auto;display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.actual-batch-actions label{display:flex;align-items:center;gap:5px;white-space:nowrap}
+.actual-batch-actions button{white-space:nowrap}
+.actual-batch-actions button:disabled{opacity:.48;cursor:not-allowed}
+#buildRollingBtn:disabled,#v19DialogConfirm:disabled{opacity:.52;cursor:not-allowed}
+#rollingReplanError{margin-top:12px;padding:10px 12px;border:1px solid #f4c8c4;border-radius:5px;background:#fff5f4;color:#9f3028}
+.rolling-predecessor-picker{display:grid;gap:8px;color:#38506e}
+.rolling-predecessor-picker select{width:100%;min-height:34px}
+#actualRows .actual-row-located>td{background:#eaf2ff}
+
 
 /* V1.9.156 rolling demand pool: align with 金工“计划实绩对比”滚动需求池 card */
 .rolling-pool{padding-bottom:0;overflow:hidden;background:#fff}
@@ -1349,7 +1380,7 @@
 
 /* V1.9.158：暂停任务复选框置灰；暂停操作保持“暂停”文案，暂停态显示红底白字胶囊。 */
 .actual-link.paused{display:inline-flex;align-items:center;justify-content:center;min-width:44px;height:24px;padding:0 10px;border-radius:12px!important;background:#e5484d!important;color:#fff!important;font-weight:600;line-height:24px;box-shadow:none}
-.actual-paused .actual-check:disabled{cursor:not-allowed;opacity:.45;filter:grayscale(1)}
+.actual-check:disabled{cursor:not-allowed;opacity:.45;filter:grayscale(1)}
 
 /* V1.9.163 计划实绩 / 风险异常过滤组件 */
 .list-filter-bar{min-height:48px;padding:8px 14px;border-bottom:1px solid var(--line);background:#fbfcfe;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -1415,7 +1446,7 @@
 /* V1.9.254：委外与延期风险使用不同色系；未回厂后续工序显示灰色虚线“待回厂”。 */
 .v20-track .v20-task.external{background:#7651c7!important;border-color:#5637a9!important;border-style:dashed!important;color:#fff!important}
 .v20-track .v20-task.external small{color:#fff!important}
-.v20-track .v20-task.blocked{background:#919ba8!important;border-color:#667381!important;border-style:dashed!important;color:#fff!important;min-width:128px!important}
+.v20-track .v20-task.blocked{background:#919ba8!important;border-color:#667381!important;border-style:dashed!important;color:#fff!important}
 .v20-track .v20-task.blocked small{color:#fff!important}
 .load-legend .external{background:#7651c7!important}
 .load-legend .blocked{background:#919ba8!important}

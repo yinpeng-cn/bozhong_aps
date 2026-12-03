@@ -11,14 +11,28 @@ const materialLines={};
 const gradeRank={S:0,A:1,B:2,C:3};
 let poolSort='default',poolSortAsc=true,lockFilter='unlocked',stageFilter='',poolEditMode=false,poolDragId='',poolEditSnapshot=null,poolProductFilter=null,poolDueFilter=null,poolActivePopup=null,poolPage=1,poolPageSize=20;
 let poolLoadedSearch='';
-const poolSelectedOrders=new Set();
-let poolForceSaving=false;
-let poolForceSelection=null;
+const poolSelectedOrders=new Map();
+let poolBatchSaving=false;
+let poolLockedSelection=null;
 const poolCanEditDetails=()=>poolEditMode&&lockFilter!=='locked';
-const poolCanForceMaterial=(locked,status,ready)=>locked&&!ready&&!['completed','cancelled','source_excluded'].includes(status);
-const poolOrderSelectable=order=>lockFilter==='locked'
-  ?poolCanForceMaterial(poolStageOf(poolKey(order))!=='unlocked',order[12],materialState(order).startsWith('已齐套'))
-  :poolStageOf(poolKey(order))==='unlocked';
+function lockedOrderActions(locked,status,ready){
+  const active=locked&&!['completed','cancelled','source_excluded'].includes(status);
+  return {unlock:active&&!['scheduled','dispatched','partially_dispatched','running'].includes(status),force:active&&!ready};
+}
+function rowActions(order){
+  return lockedOrderActions(poolMeta[poolKey(order)]?.locked,order[12],materialState(order).startsWith('已齐套'));
+}
+function poolOrderSelectable(order){
+  if(lockFilter!=='locked')return poolStageOf(poolKey(order))==='unlocked';
+  const actions=rowActions(order);
+  return actions.force||actions.unlock;
+}
+function selectPoolRow(id){
+  poolSelectedOrders.set(id,lockFilter==='locked'?rowActions(poolFindOrder(id)):null);
+}
+function selectedFor(action){
+  return [...poolSelectedOrders].filter(([,actions])=>actions?.[action]).map(([id])=>id);
+}
 const poolGradeDrafts=new Map();
 const poolOperationLogs=[];let poolCurrentOperator='—';
 let poolAuditPage=1,poolAuditPageSize=20,poolAuditKeyword='';
@@ -109,14 +123,15 @@ function setPoolEditUi(){
   const lockedView=lockFilter==='locked', edit=$('#poolEdit');
   $('#pool').classList.toggle('pool-editing',poolEditMode);
   edit.classList.toggle('hide',poolEditMode);
-  edit.title=lockedView?'多选已锁缺料订单并强制齐套':'';
-  $('#poolEditHint').textContent=lockedView?'表头可全选筛选结果，勾选后强制齐套':'拖动调整顺序，修改等级将应用到同一客户的订单';
+  edit.title=lockedView?'批量解锁或处理缺料订单':'';
+  $('#poolEditHint').textContent=lockedView?'勾选后可批量解锁或强制齐套，按钮显示各自可处理的数量':'拖动调整顺序，修改等级将应用到同一客户的订单';
   for(const id of ['poolCancelEdit','poolEditHint','poolSelectPage','poolSelectionActions']){
     $('#'+id)?.classList.toggle('hide',!poolEditMode);
   }
   $('#poolSaveEdit').classList.toggle('hide',!poolCanEditDetails());
   $('#poolLockSelected').classList.toggle('hide',lockedView);
   $('#poolForceMaterial').classList.toggle('hide',!lockedView);
+  $('#poolUnlockSelected').classList.toggle('hide',!lockedView);
   $$('#pool th[data-sort]').forEach(th=>th.classList.toggle('sort-disabled',poolEditMode));
   if(poolEditMode)closePoolFilterPopup();
   updatePoolSortUI();
@@ -261,10 +276,14 @@ function poolGradeCell(order){
   return `<select class="pool-grade-edit" aria-label="${poolEscape(customerId)} 客户等级" data-customer="${poolEscape(customerId)}">${options}</select>`;
 }
 
-async function refreshPoolAfterOrderChange(){
+async function refreshPoolAfterOrderChange({showReady=false}={}){
   window.dispatchEvent(new CustomEvent('bz:order-state-changed'));
   try{
-    await window.BZPoolLoader?.reset?.();
+    const filter=$('#materialFilter');
+    if(showReady&&$('#pool.show')&&lockFilter==='locked'&&filter.value==='shortage'){
+      filter.value='ready';
+      await window.BZPoolLoader?.setMaterialGroup('ready');
+    }else await window.BZPoolLoader?.reset?.();
   }catch(error){
     console.warn('[APS] order count refresh failed',error);
     toast('订单状态已保存，请刷新计划池查看最新数量');
@@ -272,89 +291,97 @@ async function refreshPoolAfterOrderChange(){
 }
 
 const poolSelectionInputs=()=>$$('#orders .pool-order-select');
-function syncPoolForceSelection(){
+function syncPoolLockedSelection(){
   if(!poolEditMode||lockFilter!=='locked'){
-    poolForceSelection=null;
+    poolLockedSelection=null;
     return null;
   }
   const search=$('#search').value.trim(),grade=$('#customerGrade').value;
+  const material=$('#materialFilter').value;
   const criteria={
-    query:{lock_status:'locked',material_group:'shortage',include_readiness:false,
+    query:{lock_status:'locked',include_readiness:false,...(material?{material_group:material}:{}),
       ...(stageFilter?{stage_status:stageFilter}:{}),...(search?{search}:{}),...(grade?{grade}:{})},
-    material:$('#materialFilter').value,
     category:$('#category').value,
     products:[...(poolProductFilter||[])],
     due:poolDueFilter
   };
   const key=JSON.stringify(criteria);
-  if(poolForceSelection?.key!==key){
+  if(poolLockedSelection?.key!==key){
     poolSelectedOrders.clear();
-    poolForceSelection={key,criteria,matches:null,pending:false};
+    poolLockedSelection={key,criteria,matches:null,pending:false};
   }
-  return poolForceSelection;
+  return poolLockedSelection;
 }
 
 function updatePoolSelectionUi(){
-  const forceScope=syncPoolForceSelection();
+  const lockedScope=syncPoolLockedSelection();
   const inputs=poolSelectionInputs();
   let checked=0;
   for(const input of inputs){
     const row=input.closest('tr');
     input.checked=poolSelectedOrders.has(row.dataset.order);
-    input.disabled=poolForceSaving||!!forceScope?.pending;
+    input.disabled=poolBatchSaving||!!lockedScope?.pending;
     row.classList.toggle('pool-row-selected',input.checked);
     if(input.checked)checked++;
   }
   const selectPage=$('#poolSelectPage'),clear=$('#poolClearSelection'),lock=$('#poolLockSelected'),force=$('#poolForceMaterial');
-  const count=poolSelectedOrders.size,busy=poolForceSaving||!!forceScope?.pending||$('#poolSaveEdit').disabled;
-  if(forceScope){
+  const count=poolSelectedOrders.size,busy=poolBatchSaving||!!lockedScope?.pending||$('#poolSaveEdit').disabled;
+  if(lockedScope){
     const total=window.BZPoolLoader?.total?.()??orders.length;
     const allRowsLoaded=total<=orders.length;
-    const matches=allRowsLoaded?inputs.map(input=>input.closest('tr').dataset.order):forceScope.matches;
+    const matches=allRowsLoaded?inputs.map(input=>input.closest('tr').dataset.order):lockedScope.matches;
     selectPage.checked=!!matches?.length&&checked===inputs.length&&matches.every(id=>poolSelectedOrders.has(id));
     selectPage.indeterminate=count>0&&!selectPage.checked;
-    selectPage.disabled=busy||!!window.BZPoolLoader?.state.loading||forceScope.criteria.material==='ready'||!total||(allRowsLoaded&&!inputs.length);
+    selectPage.disabled=busy||!!window.BZPoolLoader?.state.loading||!total||(allRowsLoaded&&!inputs.length);
   }else{
     selectPage.checked=inputs.length>0&&checked===inputs.length;
     selectPage.indeterminate=checked>0&&checked<inputs.length;
     selectPage.disabled=busy||!inputs.length;
   }
-  const scopeLabel=forceScope?'筛选结果':'本页';
-  const selectLabel=forceScope?.pending?'正在全选筛选结果':(selectPage.checked?'取消全选':'全选')+scopeLabel;
+  const scopeLabel=lockedScope?'筛选结果':'本页';
+  const selectLabel=lockedScope?.pending?'正在全选筛选结果':(selectPage.checked?'取消全选':'全选')+scopeLabel;
   selectPage.setAttribute('aria-label',selectLabel);
   selectPage.title=selectLabel;
   clear.disabled=lock.disabled=busy||!count;
   lock.textContent=count?`全部锁定（${count}）`:'全部锁定';
-  force.disabled=busy||!count;
-  force.textContent=count?`强制齐套（${count}）`:'强制齐套';
+  const unlock=$('#poolUnlockSelected'),unlockCount=selectedFor('unlock').length,forceCount=selectedFor('force').length;
+  unlock.disabled=busy||!unlockCount;
+  unlock.textContent=unlockCount?`批量解锁（${unlockCount}）`:'批量解锁';
+  force.disabled=busy||!forceCount;
+  force.textContent=forceCount?`强制齐套（${forceCount}）`:'强制齐套';
 }
 
-async function selectPoolForceResults(scope){
+async function selectPoolLockedResults(scope){
   const allRowsLoaded=(window.BZPoolLoader?.total?.()??orders.length)<=orders.length;
   scope.pending=!allRowsLoaded;
   if(scope.pending)updatePoolSelectionUi();
   const {query,category,products,due}=scope.criteria;
   try{
-    let matches;
+    const matches=new Map();
     if(allRowsLoaded){
-      matches=poolSelectionInputs().map(input=>input.closest('tr').dataset.order);
+      for(const input of poolSelectionInputs()){
+        const id=input.closest('tr').dataset.order;
+        matches.set(id,rowActions(poolFindOrder(id)));
+      }
     }else{
       const result=await window.BZApi.allOrders(query);
-      matches=(result.items||[]).filter(row=>
-        poolCanForceMaterial(row.b_locked,row.c_order_status,isMaterialCompleteValue(row.c_material_ready_status))&&
-        (!category||String(row.c_product_category||'未分类')===category)&&
-        (!products.length||products.includes(poolProductName(row)))&&poolDueMatches(row.d_customer_due_time,due)
-      ).map(row=>row.c_order_id);
+      for(const row of result.items||[]){
+        const actions=lockedOrderActions(row.b_locked,row.c_order_status,isMaterialCompleteValue(row.c_material_ready_status));
+        if((actions.unlock||actions.force)&&(!category||String(row.c_product_category||'未分类')===category)&&
+            (!products.length||products.includes(poolProductName(row)))&&poolDueMatches(row.d_customer_due_time,due)){
+          matches.set(row.c_order_id,actions);
+        }
+      }
     }
-    if(syncPoolForceSelection()!==scope)return;
-    scope.matches=[...new Set(matches)];
+    if(syncPoolLockedSelection()!==scope)return;
+    scope.matches=[...matches.keys()];
     poolSelectedOrders.clear();
-    scope.matches.forEach(id=>poolSelectedOrders.add(id));
-    if(!scope.matches.length)toast('当前筛选结果没有可强制齐套的订单');
+    for(const [id,actions] of matches)poolSelectedOrders.set(id,actions);
+    if(!matches.size)toast('当前筛选结果没有可批量处理的订单');
   }catch(error){
-    if(syncPoolForceSelection()===scope)reportPoolLoadError(error);
+    if(syncPoolLockedSelection()===scope)reportPoolLoadError(error);
   }finally{
-    if(poolForceSelection===scope){
+    if(poolLockedSelection===scope){
       scope.pending=false;
       updatePoolSelectionUi();
     }
@@ -410,7 +437,9 @@ function renderOrders(list){
   const pageRows=sortPool(list),filteredTotal=pageRows.length;
   for(const order of orders){
     const id=poolKey(order);
-    if(poolSelectedOrders.has(id)&&!poolOrderSelectable(order))poolSelectedOrders.delete(id);
+    if(!poolSelectedOrders.has(id))continue;
+    if(!poolOrderSelectable(order))poolSelectedOrders.delete(id);
+    else if(lockFilter==='locked')poolSelectedOrders.set(id,rowActions(order));
   }
   const loadedTotal=orders.length,hasServerSearch=!!window.BZPoolLoader?.state?.search,backendTotal=Number((hasServerSearch?window.BZPoolLoader?.total?.():window.BZPoolLoader?.overallTotal?.())||window.BZPoolLoader?.total?.()||0),total=backendTotal||loadedTotal;
   const loadedCounts=poolStageCounts(),serverStageCounts=window.BZPoolLoader?.stageCounts?.()||{};
@@ -434,7 +463,7 @@ function renderOrders(list){
       button.classList.toggle('on',button.dataset.stage===stageFilter);
     }
   }
-  const mode=$('#poolSequenceMode');if(mode)mode.textContent=poolCanEditDetails()?'编辑模式：按住行内空白处拖动调序':poolEditMode?'编辑模式：批量强制齐套':poolSort==='manual'?'当前按人工生产顺序显示':'急单优先，同组按客户交期从晚到早';
+  const mode=$('#poolSequenceMode');if(mode)mode.textContent=poolCanEditDetails()?'编辑模式：按住行内空白处拖动调序':poolEditMode?'编辑模式：批量处理已锁订单':poolSort==='manual'?'当前按人工生产顺序显示':'急单优先，同组按客户交期从晚到早';
   $('#orders').innerHTML=pageRows.map(o=>{const m=poolMeta[poolKey(o)],complete=materialState(o).startsWith('已齐套'),material=materialState(o),stage=poolStageOf(poolKey(o)),summaryStage=stage==='unlocked'?'unlocked':'locked',displayStage=lockFilter==='locked'?stage:summaryStage,draft=poolEditSnapshot?.items.get(poolKey(o)),seq=draft?.sequence??(m.engineSeq||poolSequence(poolKey(o))),urgent=draft?.urgent??(o[15]==='是');const checkbox=poolEditMode&&poolOrderSelectable(o)?`<input type="checkbox" class="pool-order-select" aria-label="选择订单 ${poolEscape(poolKey(o))}">`:'';const seqCell=`<span class="pool-select-seq${poolEditMode?' editing':''}">${checkbox}<em>${seq}</em></span>`;const urgentCell=poolCanEditDetails()?`<select class="urgent-edit ${urgent?'is-urgent':''}" data-id="${poolKey(o)}"><option value="否" ${urgent?'':'selected'}>否</option><option value="是" ${urgent?'selected':''}>是</option></select>`:`<span class="urgent-chip ${urgent?'yes':'no'}">${urgent?'是':'否'}</span>`;const customer=poolReadable(o[3],o._customerSource),product=poolReadable(o[2],o._productSource);let statusCell='';if(stage==='unlocked'){statusCell=`<button class="plan-state-chip unlocked lock-toggle" data-id="${poolKey(o)}" title="点击锁定订单">未锁</button>`}else if(stage==='locked'||stage==='previewed'){
     const chip=lockFilter==='locked'?stage:'locked';
     const title=chip==='previewed'?'已生成预排，采纳后进入已排产。点击可解锁':'已锁定，点击可解锁';
@@ -461,7 +490,7 @@ function renderOrders(list){
     for(const input of poolSelectionInputs()){
       input.onchange=()=>{
         const id=input.closest('tr').dataset.order;
-        if(input.checked)poolSelectedOrders.add(id);else poolSelectedOrders.delete(id);
+        if(input.checked)selectPoolRow(id);else poolSelectedOrders.delete(id);
         updatePoolSelectionUi();
       };
     }
@@ -512,9 +541,51 @@ window.addEventListener('bz:result-context-changed',()=>renderRisks());
 window.setTimeout(()=>renderRisks(),0);
 function renderCapacity(){if(!$('#capacity'))return;$('#capacity').innerHTML='<div class=\"empty-row\">暂无后端产能数据</div>'}
 function renderIssues(){if(!$('#issues'))return;$('#issues').innerHTML='<div class=\"empty-row\">暂无后端异常数据</div>'}
-function renderInterfaceRows(rows, {compensation=false}={}){const root=$('#interfaces');if(!root)return;root.innerHTML=rows.length?rows.map(r=>{const status=r.c_status||r.c_request_status||'—',time=r.d_last_attempt_time||r.d_request_time,action=compensation?(status==='success'?`<button class="op interface-comp-close" data-id="${r.c_compensation_id}">关闭</button>`:`<button class="op interface-comp-retry" data-id="${r.c_compensation_id}">重试</button>`):'<button class="op interface-row-log">日志</button>';return `<tr><td>${r.c_interface_no||'MES补偿'}</td><td>${r.c_direction||'OUT'}</td><td>${r.c_batch_id||r.c_business_batch_id||'—'}</td><td>${String(time||'—').replace('T',' ').slice(0,16)}</td><td>${r.n_http_status||'—'}</td><td>${r.n_retry_count||0}</td><td>${status}</td><td>${tag(status==='success'?'正常':status==='closed'?'已关闭':'异常',status==='success'||status==='closed'?'ok':'warn')}</td><td>${action}</td></tr>`}).join(''):'<tr><td colspan="9" class="empty-row">'+(compensation?'暂无待处理的 MES 补偿任务':'暂无后端接口日志')+'</td></tr>'}
-async function renderInterfaces(){const root=$('#interfaces');if(!root)return;try{const result=await window.BZApi?.integrationLogs?.();renderInterfaceRows((result?.items||[]).slice(0,20));}catch(error){root.innerHTML='<tr><td colspan="9" class="empty-row">接口日志加载失败</td></tr>';}}
-async function renderCompensations(){try{const result=await window.BZApi?.mesCompensations?.();renderInterfaceRows((result?.items||[]).slice(0,20),{compensation:true});const root=$('#interfaces');root?.querySelectorAll('.interface-comp-retry').forEach(button=>button.onclick=async()=>{button.disabled=true;try{const result=await window.BZApi.retryMesCompensation(button.dataset.id);toast(`补偿重试完成：${result.status||'已处理'}`);await renderCompensations();await renderInterfaces();}catch(error){button.disabled=false;toast(error.message||'补偿重试失败')}});root?.querySelectorAll('.interface-comp-close').forEach(button=>button.onclick=async()=>{button.disabled=true;try{await window.BZApi.closeMesCompensation(button.dataset.id);toast('补偿任务已关闭并记录审计');await renderCompensations();}catch(error){button.disabled=false;toast(error.message||'关闭补偿失败')}});}catch(error){const root=$('#interfaces');if(root)root.innerHTML='<tr><td colspan="9" class="empty-row">补偿队列加载失败</td></tr>';toast(error.message||'补偿队列加载失败')}}
+function renderInterfaceRows(rows,{compensation=false}={}){
+  const root=$('#interfaces');if(!root)return;
+  root.replaceChildren();
+  if(!rows.length){
+    const cell=root.insertRow().insertCell();cell.colSpan=9;cell.className='empty-row';
+    cell.textContent=compensation?'暂无 MES 补偿记录':'暂无接口日志';return
+  }
+  for(const item of rows){
+    const row=root.insertRow(),status=item.c_status||item.c_request_status||'—';
+    const time=item.d_last_attempt_time||item.d_request_time||'';
+    for(const value of [item.c_interface_no||'MES补偿',item.c_direction||'OUT',item.c_batch_id||item.c_business_batch_id,
+      String(time).replace('T',' ').slice(0,16),item.n_http_status,item.n_retry_count??0,status,item.c_reason||item.c_error_message]){
+      row.insertCell().textContent=value??'—'
+    }
+    const cell=row.insertCell(),button=document.createElement('button');button.className='op';
+    if(compensation){
+      if(status==='closed'||!window.BZAccess?.can('MES_COMPENSATION_RETRY','write'))continue;
+      const done=status==='success';button.textContent=done?'关闭':'重试';
+      button.classList.add(done?'interface-comp-close':'interface-comp-retry');button.dataset.id=item.c_compensation_id
+    }else{
+      button.textContent='日志';button.onclick=()=>{
+        const dialog=document.createElement('dialog'),heading=document.createElement('h3'),summary=document.createElement('pre'),back=document.createElement('button');
+        heading.textContent='批次 '+(item.c_business_batch_id||'—');summary.textContent=JSON.stringify(item.j_response_summary||{},null,2);
+        back.textContent='返回';back.onclick=()=>dialog.close();dialog.append(heading,summary,back);
+        document.body.append(dialog);dialog.onclose=()=>dialog.remove();dialog.showModal()
+      }
+    }
+    cell.append(button)
+  }
+}
+async function renderInterfaces(batch){const root=$('#interfaces');if(!root||!window.BZApi?.accessToken())return;try{const result=await window.BZApi?.integrationLogs?.(batch);renderInterfaceRows(result?.items||[]);}catch(error){root.innerHTML='<tr><td colspan="9" class="empty-row">接口日志加载失败</td></tr>';}}
+async function renderCompensations(batch){try{const result=await window.BZApi?.mesCompensations?.('',batch);renderInterfaceRows(result?.items||[],{compensation:true});const root=$('#interfaces');root?.querySelectorAll('.interface-comp-retry').forEach(button=>button.onclick=async()=>{button.disabled=true;try{const result=await window.BZApi.retryMesCompensation(button.dataset.id);toast(`补偿重试完成：${result.status||'已处理'}`);if(batch&&result.status==='success')return returnToDispatch();await renderCompensations(batch);}catch(error){button.disabled=false;toast(error.message||'补偿重试失败')}});root?.querySelectorAll('.interface-comp-close').forEach(button=>button.onclick=async()=>{button.disabled=true;try{await window.BZApi.closeMesCompensation(button.dataset.id);toast('补偿任务已关闭并记录审计');if(batch)return returnToDispatch();await renderCompensations();}catch(error){button.disabled=false;toast(error.message||'关闭补偿失败')}});}catch(error){const root=$('#interfaces');if(root)root.innerHTML='<tr><td colspan="9" class="empty-row">补偿队列加载失败</td></tr>';toast(error.message||'补偿队列加载失败')}}
+function returnToDispatch(){
+  document.getElementById('returnDispatch')?.remove();
+  show('result');window.BZMesPushState?.reopen()
+}
+window.BZOpenDispatchRecord=async(batch,compensation)=>{
+  if(!batch||!window.BZAccess?.can(compensation?'MES_COMPENSATION_VIEW':'INTERFACE_LOG_VIEW'))return;
+  show('settings');showSettingsView('interface');
+  let back=document.getElementById('returnDispatch');
+  if(!back){back=document.createElement('button');back.id='returnDispatch';back.className='outline';
+    document.querySelector('.interface-subtools').append(back)}
+  back.textContent='返回派工';back.onclick=returnToDispatch;
+  if(compensation)await renderCompensations(batch);else await renderInterfaces(batch)
+};
 function renderCal(){const root=$('#cal');if(root)root.innerHTML='<div class=\"empty-row\">暂无后端日历数据</div>'}
 function renderGantt(){if(!$('#gantt'))return}
 const activePageStorageKey='bz.activePage';
@@ -609,8 +680,9 @@ async function runPromise(){
 function materialArrivalInputValue(value){if(!value)return '';const date=new Date(value);return Number.isNaN(date.getTime())?'':date.toLocaleString('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).replace(' ','T');}
 function requiredMaterialArrival(){const input=$('#forceArrivalTime'),value=input?.value;if(!value){toast('请填写预计到料时间');input?.focus();return null}const date=new Date(value+'+08:00');if(Number.isNaN(date.getTime())){toast('请填写有效的预计到料时间');input?.focus();return null}return date.toISOString();}
 function openPoolBatchMaterial(){
-  if(!poolEditMode||lockFilter!=='locked'||poolForceSaving||syncPoolForceSelection()?.pending||!poolSelectedOrders.size)return;
-  const orderIds=[...poolSelectedOrders];
+  if(!poolEditMode||lockFilter!=='locked'||poolBatchSaving||syncPoolLockedSelection()?.pending||!poolSelectedOrders.size)return;
+  const orderIds=selectedFor('force');
+  if(!orderIds.length)return;
   openDrawer('批量强制齐套',`<section class="detail">
     <h3>已选 ${orderIds.length} 条缺料订单</h3>
     <form class="adjust-form" id="poolForceForm">
@@ -621,12 +693,12 @@ function openPoolBatchMaterial(){
   const form=$('#poolForceForm'),submit=$('button[type="submit"]',form);
   form.onsubmit=async event=>{
     event.preventDefault();
-    if(poolForceSaving)return;
+    if(poolBatchSaving)return;
     const expectedArrivalTime=requiredMaterialArrival();
     const reason=$('#forceReason').value.trim();
     if(!expectedArrivalTime)return;
     if(!reason){toast('请填写强制齐套原因');$('#forceReason').focus();return}
-    poolForceSaving=submit.disabled=true;
+    poolBatchSaving=submit.disabled=true;
     updatePoolSelectionUi();
     try{
       const result=await window.BZApi.request('/aps/orders/material-exceptions/batch',{
@@ -643,10 +715,10 @@ function openPoolBatchMaterial(){
       setPoolEditUi();
       applyPoolFilters();
       if($('#drawerBody').contains(form))close();
-      await refreshPoolAfterOrderChange();
+      await refreshPoolAfterOrderChange({showReady:true});
       toast(`已强制齐套 ${updated.size} 单${already.size?`，另有 ${already.size} 单已齐套`:''}`);
     }catch(error){toast(error.message||'批量强制齐套失败')}
-    finally{poolForceSaving=submit.disabled=false;updatePoolSelectionUi()}
+    finally{poolBatchSaving=submit.disabled=false;updatePoolSelectionUi()}
   };
   $('#forceArrivalTime').focus();
 }
@@ -658,13 +730,26 @@ async function openMaterialDetail(id,orderNo){
   try{readiness=await window.BZApi.request(`/aps/orders/${encodeURIComponent(id)}/material-readiness`)}catch(error){if(orderNo)throw error;toast(error.message||'物料齐套明细加载失败')}
   const status=readiness.status||previous,items=Array.isArray(readiness.items)?readiness.items:[],complete=['READY','齐套','已齐套'].includes(status);
   const rows=items.length?items.map(x=>`<tr><td><b>${poolEscape(x.materialCode||'—')}</b></td><td>${poolEscape(x.materialName||'—')}</td><td>${Number(x.requiredQuantity||0).toLocaleString()}</td><td>${Number(x.availableQuantity||0).toLocaleString()}</td><td class="${Number(x.shortage||0)>0?'redtext':''}">${Number(x.shortage||0).toLocaleString()}</td><td>${poolEscape(x.arrivalDate||'—')}</td></tr>`).join(''):`<tr><td colspan="6" class="empty-row">${readiness.source==='BOM_INVENTORY'?'BOM 中暂无物料明细':'尚未维护该产品的 BOM 物料清单'}</td></tr>`;
-  const forceSection=complete?'':`<section class="detail force-complete"><h3>人工调整 · 强制齐套</h3><p class="force-warning"><b>注意：</b>强制齐套只对当前生产订单生效，不修改 ERP 库存、采购结果或物料主数据；必须填写现场确认原因并留痕。</p><div class="adjust-form"><label>覆盖范围<input value="仅当前生产订单" readonly></label><label>原齐套结果<input value="缺料 · ${poolEscape(status)}" readonly></label><label class="full">预计到料时间（北京时间，必填）<input id="forceArrivalTime" type="datetime-local" step="60" required value="${materialArrivalInputValue(readiness.expectedArrivalTime)}"><small>排程开工时间不早于预计到料时间，非工作时段顺延至可用班次。</small></label><label class="full">强制齐套原因<textarea id="forceReason" maxlength="200" placeholder="例如：线下已备料、替代料已确认或库存数据延迟"></textarea></label><button class="primary force-material">确认强制齐套</button></div></section>`;
+  const forceSection=complete||!window.BZAccess?.can('ORDER_LOCK','write')?'':`<section class="detail force-complete"><h3>人工调整 · 强制齐套</h3><p class="force-warning"><b>注意：</b>强制齐套只对当前生产订单生效，不修改 ERP 库存、采购结果或物料主数据；必须填写现场确认原因并留痕。</p><div class="adjust-form"><label>覆盖范围<input value="仅当前生产订单" readonly></label><label>原齐套结果<input value="缺料 · ${poolEscape(status)}" readonly></label><label class="full">预计到料时间（北京时间，必填）<input id="forceArrivalTime" type="datetime-local" step="60" required value="${materialArrivalInputValue(readiness.expectedArrivalTime)}"><small>排程开工时间不早于预计到料时间，非工作时段顺延至可用班次。</small></label><label class="full">强制齐套原因<textarea id="forceReason" maxlength="200" placeholder="例如：线下已备料、替代料已确认或库存数据延迟"></textarea></label><button class="primary force-material">确认强制齐套</button></div></section>`;
   openDrawer(`${orderNo||id} · 物料齐套详情`,`<section class="material-summary ${complete?'complete':'short'}"><span><small>系统齐套判定</small><b>${complete?'已齐套':'缺料 / 数据不完整'}</b></span><span><small>物料明细</small><b>${items.length} 项</b></span><span><small>数据来源</small><b>BOM + 库存数据库</b></span><span><small>排程处理</small><b>${complete?'可进入执行排程':'保留在计划池，暂不进入执行排程'}</b></span></section><section class="detail material-detail"><h3>订单物料齐套明细</h3><div class="material-table"><table><thead><tr><th>物料编码</th><th>物料名称</th><th>需求数量</th><th>当前可用数量</th><th>缺口数量</th><th>预计到料</th></tr></thead><tbody>${rows}</tbody></table></div></section>${readiness.expectedArrivalTime?`<section class="detail"><h3>预计到料与排程限制</h3><p>预计到料时间：<b>${materialArrivalInputValue(readiness.expectedArrivalTime).replace('T',' ')}</b>（北京时间）</p><p>排程开工时间不早于此时间。</p></section>`:''}${forceSection}`,{hidePrimary:true});
   const forceButton=$('.force-material');
-  if(forceButton)forceButton.onclick=async()=>{const expectedArrivalTime=requiredMaterialArrival();if(!expectedArrivalTime)return;const reason=$('#forceReason')?.value.trim();if(!reason){toast('请先填写强制齐套原因');$('#forceReason')?.focus();return}try{await window.BZApi.request(`/aps/orders/${encodeURIComponent(id)}/material-exception`,{method:'POST',body:JSON.stringify({enabled:true,reason,expectedArrivalTime,lockAfterException:true})});await refreshPoolAfterOrderChange();close();toast(`${id} 已强制齐套并自动进入已锁订单`)}catch(error){toast(error.message||'强制齐套保存失败')}};
+  if(forceButton)forceButton.onclick=async()=>{const ticket=window.BZEngineIssues?.capture('pool',id);const expectedArrivalTime=requiredMaterialArrival();if(!expectedArrivalTime)return;const reason=$('#forceReason')?.value.trim();if(!reason){toast('请先填写强制齐套原因');$('#forceReason')?.focus();return}try{await window.BZApi.request(`/aps/orders/${encodeURIComponent(id)}/material-exception`,{method:'POST',body:JSON.stringify({enabled:true,reason,expectedArrivalTime,lockAfterException:true})});await refreshPoolAfterOrderChange({showReady:true});close();window.BZEngineIssues?.saved(ticket);toast(`${id} 已强制齐套并自动进入已锁订单`)}catch(error){toast(error.message||'强制齐套保存失败')}};
   return true;
 }
-function openOrder(i){const o=orders[i],m=poolMeta[poolKey(o)],complete=materialState(o).startsWith('已齐套'),productionNo=poolDisplayNo(o),salesNo=o._salesSame?`无独立销售订单号（源编号：${o._salesSource||o[1]}）`:o[1],outsource=window.BZOutsourceFlow?.orderSection?.(o)||'';openDrawer(`${productionNo} · ${o[2]}`,`<section class="detail"><h3>订单信息</h3><div><p><small>生产订单</small><b>${productionNo}</b></p><p><small>销售订单</small><b>${salesNo}</b></p><p><small>客户 / 等级</small><b>${o[3]} · <span class="grade-chip ${o[13].toLowerCase()}">${o[13]}</span></b></p><p><small>客户交期</small><b>${o[7]}</b></p><p><small>生产单据类型</small><b>${m.billTypeName||'未维护'}</b></p><p><small>计划开工时间</small><b>${m.plannedStartTime||'未维护'}</b></p><p><small>计划完工时间</small><b>${m.plannedFinishTime||'未维护'}</b></p><p><small>产品 / 规格</small><b>${o[2]} · ${m.spec}</b></p><p><small>固定工艺路线</small><b>${m.routeCode||'产品未维护路线'}</b></p><p><small>计划数量</small><b>${o[6]}</b></p><p><small>订单类型</small><b>${o[14]}</b></p><p><small>计划状态</small><b>${poolStageText(poolKey(o))}</b></p></div></section><section class="detail"><h3>物料齐套</h3><div><p><small>齐套状态</small><b>${complete?'已齐套':`缺料 · ${o[9]}`}</b></p><p><small>数据来源</small><b>${m.materialExceptionAuthorized?'ERP 齐套结果 · 授权例外放行':'ERP/BOM/库存结果'}</b></p><p><small>更新时间</small><b>${m.updatedAt||'—'}</b></p><p><small>排程处理</small><b>${poolMaterialTreatment(poolKey(o))}</b></p></div></section>${outsource}${m.materialExceptionAuthorized?`<section class="detail force-audit"><h3>缺料例外放行记录</h3><div><p><small>授权原因</small><b>${m.materialException?.reason||'授权缺料订单进入本次排程'}</b></p><p><small>操作人</small><b>${m.materialException?.operator||poolCurrentOperator}</b></p><p><small>操作时间</small><b>${m.materialException?.time||'—'}</b></p><p><small>执行边界</small><b>仅当前生产订单；排产结果保留物料风险标识</b></p></div></section>`:''}`,{primaryHandler:()=>locateOrderInResult(o[0])});window.BZOutsourceFlow?.bindOrderSection?.(o)}
+function openOrder(i){const o=orders[i],m=poolMeta[poolKey(o)],complete=materialState(o).startsWith('已齐套'),productionNo=poolDisplayNo(o),salesNo=o._salesSame?`无独立销售订单号（源编号：${o._salesSource||o[1]}）`:o[1],outsource=window.BZOutsourceFlow?.orderSection?.(o)||'';openDrawer(`${productionNo} · ${o[2]}`,`<section class="detail"><h3>订单信息</h3><div><p><small>生产订单</small><b>${productionNo}</b></p><p><small>销售订单</small><b>${salesNo}</b></p><p><small>客户 / 等级</small><b>${o[3]} · <span class="grade-chip ${o[13].toLowerCase()}">${o[13]}</span></b></p><p><small>客户交期</small><b>${o[7]}</b></p><p><small>生产单据类型</small><b>${m.billTypeName||'未维护'}</b></p><p><small>计划开工时间</small><b>${m.plannedStartTime||'未维护'}</b></p><p><small>计划完工时间</small><b>${m.plannedFinishTime||'未维护'}</b></p><p><small>产品 / 规格</small><b>${o[2]} · ${m.spec}</b></p><p><small>固定工艺路线</small><b>${m.routeCode||'产品未维护路线'}</b></p><p><small>计划数量</small><b>${o[6]}</b></p><p><small>订单类型</small><b>${o[14]}</b></p><p><small>计划状态</small><b>${poolStageText(poolKey(o))}</b></p></div></section><section class="detail"><h3>物料齐套</h3><div><p><small>齐套状态</small><b>${complete?'已齐套':`缺料 · ${o[9]}`}</b></p><p><small>数据来源</small><b>${m.materialExceptionAuthorized?'ERP 齐套结果 · 授权例外放行':'ERP/BOM/库存结果'}</b></p><p><small>更新时间</small><b>${m.updatedAt||'—'}</b></p><p><small>排程处理</small><b>${poolMaterialTreatment(poolKey(o))}</b></p></div></section>${outsource}${m.materialExceptionAuthorized?`<section class="detail force-audit"><h3>缺料例外放行记录</h3><div><p><small>授权原因</small><b>${m.materialException?.reason||'授权缺料订单进入本次排程'}</b></p><p><small>操作人</small><b>${m.materialException?.operator||poolCurrentOperator}</b></p><p><small>操作时间</small><b>${m.materialException?.time||'—'}</b></p><p><small>执行边界</small><b>仅当前生产订单；排产结果保留物料风险标识</b></p></div></section>`:''}`,{primaryHandler:()=>locateOrderInResult(o[0])});window.BZOutsourceFlow?.bindOrderSection?.(o);
+  const status=document.createElement('p');status.id='openOrderSourceState';status.dataset.orderId=poolKey(o);
+  $('#drawerBody').prepend(status);refreshOpenOrderStatus()
+}
+async function refreshOpenOrderStatus(){
+  const node=$('#openOrderSourceState');
+  if(!node||!$('#drawer.show')||!$('#pool.show'))return;
+  try{
+    const row=await window.BZApi.request('/aps/orders/'+encodeURIComponent(node.dataset.orderId)+'/source-status');
+    if(node.isConnected&&row.status)node.textContent='金蝶业务状态　'+row.status
+  }catch(error){if(node.isConnected)node.textContent=error.message}
+}
+window.addEventListener('bz:backend-data-refreshed',refreshOpenOrderStatus);
+window.addEventListener('focus',refreshOpenOrderStatus);
 function openMaterialDetailLegacy(id){const o=poolFindOrder(id),m=poolMeta[id],forced=m.forcedComplete,released=!!m.materialExceptionAuthorized,eligible=poolMaterialEligible(id);const rows=materialLines[id]||[];const original=forced?forced.original:o[9],complete=isMaterialCompleteValue(o[9]);openDrawer(`${id} · 物料齐套详情`,`<section class="material-summary ${complete?'complete':released?'exception':'short'}"><span><small>系统齐套判定</small><b>${materialState(o)}</b></span><span><small>原始齐套率</small><b>${original}</b></span><span><small>数据来源</small><b>${forced?'人工覆盖 ERP 结果':released?'ERP · 授权例外放行':'ERP · 当前生产订单'}</b></span><span><small>排程处理</small><b>${poolMaterialTreatment(id)}</b></span></section><section class="detail material-detail"><h3>订单物料齐套明细</h3><div class="material-table"><table><thead><tr><th>物料</th><th>需求数量</th><th>可用数量</th><th>缺口</th><th>预计到料</th></tr></thead><tbody>${rows.map(r=>`<tr><td><b>${r[0]}</b></td><td>${r[1]}</td><td>${r[2]}</td><td class="${r[3]!=='—'?'redtext':''}">${r[3]}</td><td>${r[4]}</td></tr>`).join('')}</tbody></table></div></section>${forced?`<section class="detail force-audit"><h3>人工强制齐套记录</h3><div><p><small>调整原因</small><b>${forced.reason}</b></p><p><small>覆盖范围</small><b>仅当前生产订单</b></p><p><small>操作人</small><b>${forced.operator}</b></p><p><small>操作时间</small><b>${forced.time}</b></p></div><button class="outline cancel-force">取消强制齐套</button></section>`:released?`<section class="detail force-audit"><h3>缺料例外放行记录</h3><div><p><small>授权原因</small><b>${m.materialException?.reason||'授权缺料订单进入本次排程'}</b></p><p><small>覆盖范围</small><b>仅当前生产订单</b></p><p><small>操作人</small><b>${m.materialException?.operator||poolCurrentOperator}</b></p><p><small>操作时间</small><b>${m.materialException?.time||'—'}</b></p><p><small>执行边界</small><b>允许进入排产，但保留物料风险标识</b></p></div><button class="outline cancel-material-release">撤销例外放行</button></section>`:!complete?`<section class="detail force-complete"><h3>人工调整 · 强制齐套</h3><p class="force-warning"><b>注意：</b>强制齐套后，APS 将把当前生产订单判定为已齐套并允许进入排程；不会修改 ERP 库存、采购结果或物料主数据。</p><div class="adjust-form"><label>覆盖范围<input value="仅当前生产订单" readonly></label><label>原齐套结果<input value="缺料 · ${o[9]}" readonly></label><label class="full">预计到料时间（北京时间，必填）<input id="forceArrivalTime" type="datetime-local" step="60" required value="${materialArrivalInputValue(m.expectedArrivalTime)}"><small>排程开工时间不早于预计到料时间，非工作时段顺延至可用班次。</small></label><label class="full">强制齐套原因<textarea id="forceReason" placeholder="请填写已确认可替代、线下备料、库存数据延迟等具体原因"></textarea></label><button class="primary force-material">确认强制齐套</button></div></section>`:''}`,{hidePrimary:true});if($('.force-material'))$('.force-material').onclick=async()=>{const expectedArrivalTime=requiredMaterialArrival();if(!expectedArrivalTime)return;const reason=$('#forceReason').value.trim();if(!reason){toast('请先填写强制齐套原因');$('#forceReason').focus();return}await window.BZApi.request(`/aps/orders/${encodeURIComponent(id)}/material-exception`,{method:'POST',body:JSON.stringify({enabled:true,reason,expectedArrivalTime})});await window.BZBackendHydration?.refresh?.();close();toast(`${id} 已写入后端缺料例外放行`)};if($('.cancel-force'))$('.cancel-force').onclick=()=>{o[9]=forced.original;delete m.forcedComplete;close();applyPoolFilters();toast(`${id} 已取消强制齐套，恢复 ERP 原始齐套结果`)};if($('.cancel-material-release'))$('.cancel-material-release').onclick=()=>{delete m.materialExceptionAuthorized;delete m.materialException;close();applyPoolFilters();toast(`${id} 已撤销缺料例外放行，恢复为暂不进入执行排程`)}}
 function openSortAdjust(id){const o=poolFindOrder(id),m=poolMeta[id];if(!o)return;openDrawer(`${id} · 人工调整排程顺序`,`<section class="detail"><h3>订单信息</h3><div><p><small>客户 / 等级</small><b>${o[3]} · ${o[13]}级</b></p><p><small>客户交期</small><b>${o[7]}</b></p><p><small>产品 / 规格</small><b>${o[2]} · ${m.spec||'—'}</b></p><p><small>计划状态</small><b>${poolStageText(poolKey(o))}</b></p></div></section><section class="detail"><h3>人工调整</h3><div class="adjust-form"><label>调整方式<select><option>上移1位</option><option>置顶</option><option>下移1位</option></select></label><label>有效范围<select><option>仅本次排程</option><option>至计划发布</option></select></label><label>调整原因<textarea></textarea></label><button class="primary save-adjust">保存调整并留痕</button></div></section>`);$('.save-adjust').onclick=async()=>{try{const sequence=Math.max(1,poolSequence(id)-1);await window.BZApi.request('/aps/orders/pool-edit',{method:'POST',body:JSON.stringify({items:[{orderId:id,sequence,urgent:o[15]==='是',expectedVersion:o[19]}]})});close();await window.BZBackendHydration?.refresh?.();toast('人工调整已保存到后端并记录审计')}catch(error){toast(error.message||'人工调整保存失败')}}}
 function openSortRule(){openDrawer('排程顺序与少换模规则',`<section class="detail"><h3>计划池显示顺序</h3><div class="sort-explain"><p><i>1</i><b>客户等级</b><span>S → A → B → C</span></p><p><i>2</i><b>客户交期</b><span>同等级内按交期正序</span></p><p><i>3</i><b>人工调整</b><span>作为排程输入，完整留痕</span></p></div></section><section class="detail"><h3>排程引擎优化参数</h3><div class="adjust-form"><label>同产品同规格交期阈值<input value="3 天"></label><label>集中排产目标<input value="减少换模、换型和调机次数" readonly></label><label>跨客户等级集中<select><option>不允许</option><option>允许，但不得影响高等级订单</option></select></label><label>保护规则<input value="不得造成更高等级或更早交期订单延期" readonly></label><button class="primary save-rule">保存并发布 V1.4</button></div></section>`);$('.save-rule').onclick=async()=>{try{const data=await window.BZApi.rules();const draft=(data.items||[]).find(x=>x.c_rule_status!=='published')||(data.items||[])[0];if(!draft){toast('暂无可发布排程规则');return}await window.BZApi.request(`/aps/rules/${encodeURIComponent(draft.c_rule_version_id)}/publish`,{method:'POST'});close();toast(`排程规则 ${draft.c_rule_version_no||draft.c_rule_version_id} 已发布`)}catch(error){toast(error.message||'排程规则发布失败')}}}
@@ -887,7 +972,7 @@ if($('#poolReset'))$('#poolReset').onclick=async()=>{
 };
 initPoolHeaderInteractions();
 if($('#poolEdit'))$('#poolEdit').onclick=()=>{
-  if(window.BZPoolLoader?.state.loading||poolForceSaving)return;
+  if(window.BZPoolLoader?.state.loading||poolBatchSaving)return;
   poolEditMode=true;
   if(poolCanEditDetails()){
     poolGradeDrafts.clear();
@@ -897,12 +982,12 @@ if($('#poolEdit'))$('#poolEdit').onclick=()=>{
   setPoolEditUi();applyPoolFilters();
 };
 if($('#poolOperationLog'))$('#poolOperationLog').onclick=()=>openPoolOperationLog();
-if($('#poolCancelEdit'))$('#poolCancelEdit').onclick=()=>{if(poolForceSaving)return;if(poolEditSnapshot){poolSequenceOrder=[...poolEditSnapshot.order];poolSort=poolEditSnapshot.sort;poolSortAsc=poolEditSnapshot.asc}poolGradeDrafts.clear();poolSelectedOrders.clear();poolEditMode=false;poolEditSnapshot=null;setPoolEditUi();applyPoolFilters();toast('已取消本次计划池调整')};
+if($('#poolCancelEdit'))$('#poolCancelEdit').onclick=()=>{if(poolBatchSaving)return;if(poolEditSnapshot){poolSequenceOrder=[...poolEditSnapshot.order];poolSort=poolEditSnapshot.sort;poolSortAsc=poolEditSnapshot.asc}poolGradeDrafts.clear();poolSelectedOrders.clear();poolEditMode=false;poolEditSnapshot=null;setPoolEditUi();applyPoolFilters();toast('已取消本次计划池调整')};
 $('#poolSelectPage').onclick=event=>event.stopPropagation();
 $('#poolSelectPage').onchange=event=>{
-  const forceScope=syncPoolForceSelection();
-  if(forceScope){
-    if(event.target.checked)selectPoolForceResults(forceScope);
+  const lockedScope=syncPoolLockedSelection();
+  if(lockedScope){
+    if(event.target.checked)selectPoolLockedResults(lockedScope);
     else{
       poolSelectedOrders.clear();
       updatePoolSelectionUi();
@@ -911,12 +996,30 @@ $('#poolSelectPage').onchange=event=>{
   }
   for(const input of poolSelectionInputs()){
     const id=input.closest('tr').dataset.order;
-    if(event.target.checked)poolSelectedOrders.add(id);else poolSelectedOrders.delete(id);
+    if(event.target.checked)selectPoolRow(id);else poolSelectedOrders.delete(id);
   }
   updatePoolSelectionUi();
 };
 $('#poolClearSelection').onclick=()=>{poolSelectedOrders.clear();updatePoolSelectionUi();};
-$('#poolLockSelected').onclick=()=>savePoolEdit([...poolSelectedOrders]);
+$('#poolLockSelected').onclick=()=>savePoolEdit([...poolSelectedOrders.keys()]);
+$('#poolUnlockSelected').onclick=async()=>{
+  if(!poolEditMode||lockFilter!=='locked'||poolBatchSaving||syncPoolLockedSelection()?.pending)return;
+  const orderIds=selectedFor('unlock');
+  if(!orderIds.length)return;
+  poolBatchSaving=true;
+  updatePoolSelectionUi();
+  try{
+    const result=await window.BZApi.request('/aps/orders/unlock/batch',{method:'POST',body:JSON.stringify({orderIds})});
+    poolSelectedOrders.clear();
+    poolEditMode=false;
+    setPoolEditUi();
+    applyPoolFilters();
+    await refreshPoolAfterOrderChange();
+    const changed=result.unlockedOrderIds.length;
+    toast(`已解锁 ${changed} 单`+(changed<orderIds.length?`，另有 ${orderIds.length-changed} 单此前已解锁`:''));
+  }catch(error){toast(error.message||'批量解锁失败')}
+  finally{poolBatchSaving=false;updatePoolSelectionUi()}
+};
 $('#poolForceMaterial').onclick=openPoolBatchMaterial;
 $('#poolSaveEdit').onclick=()=>savePoolEdit();
 async function savePoolEdit(lockOrderIds=[]){
@@ -958,7 +1061,9 @@ async function savePoolEdit(lockOrderIds=[]){
     setPoolEditUi();applyPoolFilters();
     if(customerGrades.length)window.BZCustomerGrade?.reflectSavedGrades(customerGrades);
     if(lockOrderIds.length){
-      await refreshPoolAfterOrderChange();
+      window.dispatchEvent(new CustomEvent('bz:order-state-changed'));
+      try{await selectPoolLockTab('locked');}
+      catch(error){toast('订单已锁定，已锁列表加载失败，请刷新计划池');return;}
       toast(`选中的 ${lockOrderIds.length} 条订单已锁定`);
       return;
     }
@@ -973,7 +1078,7 @@ async function savePoolEdit(lockOrderIds=[]){
 if($('#engineRule'))$('#engineRule').onclick=()=>show('settings');
 if($('#run'))$('#run').onclick=()=>run(false);if($('.roll'))$('.roll').onclick=()=>run(true);
 $('#view').onclick=()=>{$('#modal').classList.remove('show');show('result')};
-$('#sync').onclick=async()=>{try{await window.BZBackendHydration?.syncErp?.();await window.BZBackendHydration?.refresh?.();}catch(error){toast(error.message||'K3 全量同步触发失败')}};
+$('#sync').onclick=async()=>{try{await window.BZBackendHydration?.syncErp?.('orders');await window.BZBackendHydration?.refresh?.();}catch(error){toast(error.message||'K3 全量同步触发失败')}};
 if($('#importPoolDataBtn'))$('#importPoolDataBtn').onclick=importPoolSupplement;
 if($('#exportRiskBtn'))$('#exportRiskBtn').onclick=exportRisks;
 if($('#tabCloseBtn'))$('#tabCloseBtn').onclick=()=>{show('pool');toast('已关闭当前页签，返回生产计划池')};
@@ -997,6 +1102,7 @@ $$('.interface-action').forEach(b=>b.onclick=async()=>{
 });
 $('#saveSettingsRule').onclick=async()=>{try{const rules=await window.BZApi.rules();const published=(rules.items||[]).find(r=>r.c_rule_status==='published')||(rules.items||[])[0];if(!published){toast('后端暂无可发布的排程规则');return}const result=await window.BZApi.request(`/aps/rules/${encodeURIComponent(published.c_rule_version_id)}/publish`,{method:'POST',body:'{}'});promiseRuleVersion=published.c_rule_version_no||published.c_rule_version_id;const state=document.querySelector('#promiseParamState');if(state)state.textContent=`当前生效 · ${promiseRuleVersion}`;toast(`规则 ${promiseRuleVersion} 已由后端发布`)}catch(error){toast(error.message||'规则发布失败')}};$$('.suggestions li button').forEach(b=>b.onclick=function(){if(this.textContent==='采纳'){this.textContent='已采纳';this.disabled=true;toast('已加入滚动排产约束')}});
 window.BZPrototypeState={
+  openOrderById(id){const index=orders.findIndex(row=>poolKey(row)===id);if(index<0)return false;openOrder(index);return true},
   openMaterialDetail,
   hydrateMaster({customers:customerItems=[],resources:resourceItems=[]}={}){
     devices.splice(0,devices.length,...resourceItems.map(x=>{const c=x.j_capability_data||{},processes=Array.isArray(c.processCodes)?c.processCodes.filter(Boolean).join('/'):(c.process||'—');return [x.c_resource_code||x.c_resource_id,x.c_resource_name||'—',x.c_workshop_code||'—',processes,c.range||'—',c.capacity||'—',c.changeover||'—',x.c_resource_status==='available'?'运行':x.c_resource_status==='maintenance'?'保养':'停机',c.load||'—']}));
@@ -1039,11 +1145,19 @@ window.BZPrototypeState={
   },
   refresh(){applyPoolFilters(false);if(promiseAvailable)renderPromise();}
 };
+window.addEventListener('bz:order-state-changed',({detail})=>{
+  if(detail?.orderId){
+    poolSelectedOrders.delete(detail.orderId);
+    if(poolLockedSelection)poolLockedSelection.matches=null;
+    updatePoolSelectionUi();
+  }
+});
 window.addEventListener('bz:customer-grade-saved',({detail})=>{
   for(const order of orders){if(order._gradeCustomerId===detail.customerId)order[13]=detail.grade;}
   applyPoolFilters(false);
 });
 window.addEventListener('bz:pool-visible-page',event=>{const page=Number(event.detail?.page)||1;if(page!==poolPage){poolPage=page;const loaded=orders.length,total=Number(window.BZPoolLoader?.total?.()||loaded);renderPoolPager(Math.max(total,loaded),loaded);}});
+window.addEventListener('bz:login-success', () => renderInterfaces());
 setPoolEditUi();applyPoolFilters(false);renderDevices();window.BZCustomerGrade?.render?.();bindRiskFilters();renderRisks();renderCapacity();renderIssues();renderInterfaces();renderCal();renderGantt();if(promiseAvailable)renderPromise();
 // Restore the last top-level workspace after a full page refresh. The HTML
 // default remains the plan pool for first-time visitors, while returning users

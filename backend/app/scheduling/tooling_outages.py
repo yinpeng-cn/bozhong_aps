@@ -18,8 +18,7 @@ def editable_inherited_tooling(db, rows):
         cross join lateral ({REPORT_PROGRESS_SQL}) progress
         where t.c_task_id=any(:tasks) and (progress.report_event_count > 0 or exists(
             select 1 from t_int_mes_dispatch_task d
-            where d.c_status in ('success','pending')
-              and d.c_task_id=any(array_prepend(t.c_task_id::text, array(select jsonb_array_elements_text(
+            where d.c_task_id=any(array_prepend(t.c_task_id::text, array(select jsonb_array_elements_text(
                   coalesce(t.j_schedule_details->'executionSourceTaskIds','[]'::jsonb))))))
         )
     """), {'tasks': sorted(candidates)}).scalars()

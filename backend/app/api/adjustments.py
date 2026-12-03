@@ -5,6 +5,11 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.security import get_current_user, require_permission, require_any_permission
+from app.scheduling.rolling_progress import inherited_details
+from app.scheduling.work_details import valid_schedule_details
+from app.services.dispatch_boundary import DISPATCH_FACT, PENDING_SCHEDULE, can_change_plan_status, require_unreserved
+from app.services.schedule_visibility import visible_tasks
+from app.services.sync_transaction import DeferredCommitSession
 from app.services.ids import new_id
 from app.services.adoption_baseline import current_adoption_baseline, save_adoption_baseline, lock_plan_writer, lock_adoption_state
 from app.scheduling.version_validation import validate_version
@@ -29,13 +34,14 @@ def list_adjustment_requests(status: str | None = None, db: Session = Depends(ge
 @router.post('/{task_id}/adjustment-requests')
 def request_adjustment(task_id: str, payload: dict, db: Session = Depends(get_db),
                        user=Depends(require_permission('TASK_ADJUST_REQUEST'))):
-    task = db.execute(text('''select t.*,v.c_schedule_status from t_aps_task_schedule_task t
+    task = db.execute(text('''select t.*,v.c_schedule_status from v_aps_effective_schedule_task t
         join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
         where t.c_task_id=:id'''), {'id': task_id}).mappings().first()
     if not task:
         raise HTTPException(404, detail={'code': 'TASK_NOT_FOUND', 'message': '任务不存在'})
     if task['c_schedule_status'] != 'formal':
         raise HTTPException(409, detail={'code': 'SOURCE_VERSION_NOT_EDITABLE', 'message': '只能申请调整当前正式排产版本'})
+    require_unreserved(db, task_id)
     if task['b_frozen'] or task['c_task_status'] in ('running', 'completed', 'dispatched'):
         raise HTTPException(409, detail={'code': 'TASK_FROZEN', 'message': '任务已冻结，不能申请人工调整'})
     start = _adjustment_datetime(payload.get('planStartTime') or task['d_plan_start_time'], 'planStartTime')
@@ -80,13 +86,16 @@ def approve_adjustment(request_id: str, payload: dict | None = None, db: Session
         raise HTTPException(404, detail={'code': 'ADJUSTMENT_REQUEST_NOT_FOUND', 'message': '调整申请不存在'})
     if request['c_request_status'] != 'pending':
         raise HTTPException(409, detail={'code': 'ADJUSTMENT_REQUEST_CLOSED', 'message': '调整申请已处理'})
+    lock_adoption_state(db)
     after = request['j_after_data'] if isinstance(request['j_after_data'], dict) else json.loads(request['j_after_data'] or '{}')
     current_version = db.execute(text('select n_expected_version from t_aps_task_schedule_task where c_task_id=:id'), {'id': request['c_task_id']}).scalar()
     result = adjust_task(request['c_task_id'], {
         'planStartTime': after.get('planStartTime'), 'planEndTime': after.get('planEndTime'),
         'resourceId': after.get('resourceId'), 'expectedVersion': (payload or {}).get('expectedVersion') or current_version or 1,
         'preview': False,
-    }, db, user)
+    }, DeferredCommitSession(db), user)
+    if not result.get('saved'):
+        raise HTTPException(409, detail=result.get('conflict') or {'message':'任务调整未保存'})
     # An approved request is an executable change: promote the validated
     # candidate immediately so the request cannot be marked applied while the
     # formal plan still points at the pre-approval snapshot.
@@ -151,40 +160,108 @@ def _manual_adjustment_conflict(db, task, task_id, start, end, resource_id):
         changed_ids={task_id},rebuild=True)
     return validation
 
-def _status_candidate(task_id: str, new_status: str, db: Session, user_id: str, pause_remark: str = ''):
+def _change_plan_status(db, user_id, task_ids, action, *, source_id=None, remark=''):
     lock_adoption_state(db)
-    task=db.execute(text('select * from t_aps_task_schedule_task where c_task_id=:id'), {'id':task_id}).mappings().first()
-    if not task: raise HTTPException(404, detail={'code':'TASK_NOT_FOUND','message':'任务不存在'})
-    source=db.execute(text("select * from t_aps_version_schedule_version where c_schedule_version_id=:id and c_schedule_status='formal' for update"), {'id':task['c_schedule_version_id']}).mappings().first()
-    if not source: raise HTTPException(409, detail={'code':'SOURCE_VERSION_NOT_EDITABLE','message':'只有当前正式排产版本允许变更状态'})
-    version=new_id('statusver'); no=('PAUSE-' if new_status=='paused' else 'RESUME-')+version[-8:]
-    db.execute(text("insert into t_aps_version_schedule_version(c_schedule_version_id,c_schedule_version_no,c_schedule_version_type,c_schedule_status,c_rule_version_id,c_data_baseline_id,c_created_by) values(:id,:no,'manual_status','candidate',:rule,:base,:user)"), {'id':version,'no':no,'rule':source['c_rule_version_id'],'base':source['c_data_baseline_id'],'user':user_id})
-    rows=db.execute(text('select * from t_aps_task_schedule_task where c_schedule_version_id=:version'), {'version':task['c_schedule_version_id']}).mappings().all()
-    target_task_id = None
+    source = db.execute(text("""select c_schedule_version_id,c_rule_version_id,c_data_baseline_id
+        from t_aps_version_schedule_version where c_schedule_status='formal'
+        order by d_adopted_time desc nulls last limit 1 for update""")).mappings().first()
+    if not source or (source_id and source['c_schedule_version_id'] != source_id):
+        raise HTTPException(409, detail={'code': 'SOURCE_VERSION_NOT_EDITABLE', 'message': '正式排产版本已变更，请刷新后重试'})
+    current = source['c_schedule_version_id']
+    cte, params, _ = visible_tasks(db, user_id, effective_only=True, permission_code='TASK_ADJUST', action='write')
+    targets = db.execute(text(cte + f""" select t.*,o.c_order_status,
+        dispatch.c_status as dispatch_status,dispatch.c_first_batch_id as dispatch_batch
+        from visible_tasks t join t_ord_base_production_order o using(c_order_id)
+        left join lateral ({DISPATCH_FACT}) dispatch on true
+        where t.c_schedule_version_id=:version and t.c_task_id=any(:ids)"""),
+        {**params, 'version': current, 'ids': task_ids}).mappings().all()
+    if len(targets) != len(task_ids):
+        raise HTTPException(409, detail={'code': 'TASK_SELECTION_CHANGED', 'message': '有任务已变更或超出操作范围，请刷新后重试'})
+    pause = action == 'pause'
+    for task in targets:
+        if task['dispatch_batch'] or task['dispatch_status']:
+            raise HTTPException(409, detail={'code': 'TASK_DISPATCH_PROTECTED', 'taskId': task['c_task_id'],
+                'message': '所选任务中有任务已进入 MES 派工，请在原批次核对。'})
+        if not can_change_plan_status(task) or (task['c_task_status'] == 'paused') == pause:
+            raise HTTPException(409, detail={'code': 'TASK_STATE_CHANGED', 'taskId': task['c_task_id'],
+                'message': '所选任务中有任务状态已变更、已冻结或已结案，请刷新后重试'})
+    if pause and len(remark) > 64:
+        raise HTTPException(422, detail={'code': 'PAUSE_REMARK_TOO_LONG', 'message': '暂停备注不能超过64个字符'})
+
+    new_status = 'paused' if pause else PENDING_SCHEDULE
+    version = new_id('statusver')
+    number = ('PAUSE-' if pause else 'RESUME-') + version[-8:]
+    db.execute(text("""insert into t_aps_version_schedule_version
+        (c_schedule_version_id,c_schedule_version_no,c_schedule_version_type,c_schedule_status,c_rule_version_id,c_data_baseline_id,c_created_by)
+        values(:id,:number,'manual_status','candidate',:rule,:base,:user)"""),
+        {'id': version, 'number': number, 'rule': source['c_rule_version_id'], 'base': source['c_data_baseline_id'], 'user': user_id})
+    rows = db.execute(text('''select t.*, r.c_workshop_code as resource_workshop
+        from v_aps_effective_schedule_task t left join t_res_base_resource r using(c_resource_id)
+        where t.c_schedule_version_id=:version'''), {'version': current}).mappings().all()
+    target_ids, copied, changed = set(task_ids), [], {}
     for row in rows:
-        copied_task_id = new_id('task')
-        if row['c_task_id'] == task_id:
-            target_task_id = copied_task_id
-        is_target = row['c_task_id'] == task_id
-        reason = (pause_remark or '暂停') if is_target and new_status == 'paused' else (None if is_target and new_status == 'planned' else row['c_freeze_reason'])
-        db.execute(text("""insert into t_aps_task_schedule_task(c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_resource_id,d_plan_start_time,d_plan_end_time,n_plan_quantity,c_task_status,c_freeze_reason,b_frozen,n_expected_version,j_schedule_details)
-            values(:task,:version,:order,:process,:resource,:start,:end,:qty,:status,:reason,:frozen,1,cast(:details as jsonb))"""), {'task':copied_task_id,'version':version,'order':row['c_order_id'],'process':row['c_order_process_id'],'resource':row['c_resource_id'],'start':row['d_plan_start_time'],'end':row['d_plan_end_time'],'qty':row['n_plan_quantity'],'status':new_status if is_target else row['c_task_status'],'reason':reason,'frozen':row['b_frozen'],'details':json.dumps(row.get('j_schedule_details') or {})})
-    # Pause/resume is an operational status change initiated from the current
-    # plan page.  Promote the immutable snapshot immediately so a refresh sees
-    # the same state; a separate adopt click is not exposed by that workflow.
-    db.execute(text("update t_aps_version_schedule_version set c_schedule_status='archived' where c_schedule_status='formal'"))
-    db.execute(text("update t_aps_version_schedule_version set c_schedule_status='formal',d_adopted_time=now(),d_update_time=now() where c_schedule_version_id=:id"), {'id': version})
-    return version, no, target_task_id
+        old_id = row['c_task_id']
+        copy_id = new_id('task')
+        is_target = old_id in target_ids
+        cleared_slot = is_target and not pause
+        details = inherited_details(row)
+        if is_target:
+            changed[old_id] = copy_id
+        if cleared_slot:
+            if row['d_plan_start_time'] and not valid_schedule_details(row):
+                details.pop('processingMinutes', None)
+            for field in ('resourceId', 'start', 'end', 'setupStart', 'setupMinutes', 'toolInstanceIds', 'workSegments'):
+                details.pop(field, None)
+            if not details.get('workshopCode') and row['resource_workshop']:
+                details['workshopCode'] = row['resource_workshop']
+        reason = ((remark or '暂停') if pause else None) if is_target else row['c_freeze_reason']
+        copied.append({'task': copy_id, 'version': version, 'order': row['c_order_id'],
+            'process': row['c_order_process_id'], 'resource': None if cleared_slot else row['c_resource_id'],
+            'start': None if cleared_slot else row['d_plan_start_time'], 'end': None if cleared_slot else row['d_plan_end_time'],
+            'qty': row['n_plan_quantity'], 'status': new_status if is_target else row['c_task_status'],
+            'reason': reason, 'frozen': row['b_frozen'], 'details': json.dumps(details)})
+    db.execute(text("""insert into t_aps_task_schedule_task
+        (c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_resource_id,d_plan_start_time,d_plan_end_time,
+         n_plan_quantity,c_task_status,c_freeze_reason,b_frozen,n_expected_version,j_schedule_details)
+        values(:task,:version,:order,:process,:resource,:start,:end,:qty,:status,:reason,:frozen,1,cast(:details as jsonb))"""), copied)
+    db.execute(text("""insert into t_aud_log_operation_log
+        (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status)
+        values(:log,:user,:action,'schedule_task',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"""),
+        [{'log': new_id('audit'), 'user': user_id, 'action': 'TASK_PAUSE' if pause else 'TASK_RESUME',
+          'id': task['c_task_id'], 'before': json.dumps({'status': task['c_task_status']}),
+          'after': json.dumps({'status': new_status, 'scheduleVersionId': version, 'remark': remark if pause else ''})}
+         for task in targets])
+    db.execute(text("update t_aps_version_schedule_version set c_schedule_status='archived' where c_schedule_version_id=:id"),
+               {'id': current})
+    db.execute(text("""update t_aps_version_schedule_version set c_schedule_status='formal',d_adopted_time=now(),d_update_time=now()
+        where c_schedule_version_id=:id"""), {'id': version})
+    db.commit()
+    return {'scheduleVersionId': version, 'scheduleVersionNo': number, 'status': new_status,
+            'items': [{'previousTaskId': task_id, 'taskId': changed[task_id]} for task_id in task_ids]}
+
+
+@router.post('/status/batch')
+def batch_task_status(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('TASK_ADJUST'))):
+    action, source_id, task_ids = payload.get('action'), payload.get('scheduleVersionId'), payload.get('taskIds')
+    if action not in ('pause', 'resume') or not isinstance(source_id, str) or not source_id.strip():
+        raise HTTPException(422, detail={'code': 'TASK_STATUS_INPUT_INVALID', 'message': '请选择有效的暂停或恢复操作及正式排产版本'})
+    if not isinstance(task_ids, list) or not task_ids or any(not isinstance(i, str) or not i.strip() for i in task_ids):
+        raise HTTPException(422, detail={'code': 'TASK_IDS_REQUIRED', 'message': '请选择任务'})
+    ids = list(dict.fromkeys(i.strip() for i in task_ids))
+    return _change_plan_status(db, user['sub'], ids, action, source_id=source_id.strip(),
+                               remark=str(payload.get('remark') or '').strip())
+
 
 @router.post('/{task_id}/adjust')
 def adjust_task(task_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('TASK_ADJUST'))):
-    lock_plan_writer(db)
+    lock_adoption_state(db)
     adoption_baseline=current_adoption_baseline(db)
-    task=db.execute(text('select * from t_aps_task_schedule_task where c_task_id=:id'),{'id':task_id}).mappings().first()
+    task=db.execute(text('select * from v_aps_effective_schedule_task where c_task_id=:id'),{'id':task_id}).mappings().first()
     if not task: raise HTTPException(404,detail={'code':'TASK_NOT_FOUND','message':'任务不存在'})
     current_formal=db.execute(text("select c_schedule_version_id from t_aps_version_schedule_version where c_schedule_status='formal' order by d_adopted_time desc nulls last limit 1")).scalar()
     if current_formal != task['c_schedule_version_id']:
         raise HTTPException(409, detail={'code':'SOURCE_VERSION_NOT_EDITABLE','message':'人工调整只允许当前正式排产版本'})
+    require_unreserved(db, task_id)
     if task['b_frozen'] or task['c_task_status'] in ('running','completed','dispatched'):
         raise HTTPException(409,detail={'code':'TASK_FROZEN','message':'任务已冻结，不能人工调整'})
     start=_adjustment_datetime(payload.get('planStartTime') or task['d_plan_start_time'], 'planStartTime')
@@ -207,24 +284,25 @@ def adjust_task(task_id: str, payload: dict, db: Session=Depends(get_db), user=D
     new_version=new_id('adjver'); new_no='ADJ-'+new_version[-8:]
     db.execute(text("insert into t_aps_version_schedule_version(c_schedule_version_id,c_schedule_version_no,c_schedule_version_type,c_schedule_status,c_rule_version_id,c_data_baseline_id,c_created_by) values(:id,:no,'manual_adjust','candidate',:rule,:base,:user)"),{'id':new_version,'no':new_no,'rule':source['c_rule_version_id'],'base':source['c_data_baseline_id'],'user':user['sub']})
     save_adoption_baseline(db, new_version, adoption_baseline)
-    all_tasks=db.execute(text('select * from t_aps_task_schedule_task where c_schedule_version_id=:version order by d_plan_start_time'),{'version':task['c_schedule_version_id']}).mappings().all()
+    all_tasks=db.execute(text('select * from v_aps_effective_schedule_task where c_schedule_version_id=:version order by d_plan_start_time'),{'version':task['c_schedule_version_id']}).mappings().all()
     for row in all_tasks:
         is_target=row['c_task_id']==task_id
-        db.execute(text("insert into t_aps_task_schedule_task(c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_resource_id,d_plan_start_time,d_plan_end_time,n_plan_quantity,c_task_status,c_freeze_reason,b_frozen,n_expected_version,j_schedule_details) values(:task,:version,:order,:process,:resource,:start,:end,:qty,:status,:reason,:frozen,1,cast(:details as jsonb))"),{'task':new_id('task'),'version':new_version,'order':row['c_order_id'],'process':row['c_order_process_id'],'resource':resource if is_target else row['c_resource_id'],'start':start if is_target else row['d_plan_start_time'],'end':end if is_target else row['d_plan_end_time'],'qty':row['n_plan_quantity'],'status':row['c_task_status'],'reason':row['c_freeze_reason'],'frozen':row['b_frozen'],'details':json.dumps(validation['details'].get(task_id,{}) if is_target else row.get('j_schedule_details') or {})})
+        db.execute(text("insert into t_aps_task_schedule_task(c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_resource_id,d_plan_start_time,d_plan_end_time,n_plan_quantity,c_task_status,c_freeze_reason,b_frozen,n_expected_version,j_schedule_details) values(:task,:version,:order,:process,:resource,:start,:end,:qty,:status,:reason,:frozen,1,cast(:details as jsonb))"),{'task':new_id('task'),'version':new_version,'order':row['c_order_id'],'process':row['c_order_process_id'],'resource':resource if is_target else row['c_resource_id'],'start':start if is_target else row['d_plan_start_time'],'end':end if is_target else row['d_plan_end_time'],'qty':row['n_plan_quantity'],'status':row['c_task_status'],'reason':row['c_freeze_reason'],'frozen':row['b_frozen'],'details':json.dumps(validation['details'].get(task_id,{}) if is_target else inherited_details(row))})
     updated=1
     db.execute(text("insert into t_aud_log_operation_log (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values (:log,:user,'TASK_ADJUST','schedule_task',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"),{'log':new_id('audit'),'user':user['sub'],'id':task_id,'before':json.dumps(result['before'],default=str),'after':json.dumps(result['after'],default=str)})
     db.commit(); result['saved']=True; result['scheduleVersionId']=new_version; result['scheduleVersionNo']=new_no; return result
 
 @router.post('/{task_id}/rollback')
 def rollback_task(task_id: str, db: Session=Depends(get_db), user=Depends(require_permission('TASK_ADJUST'))):
-    lock_plan_writer(db)
+    lock_adoption_state(db)
     adoption_baseline=current_adoption_baseline(db)
     log=db.execute(text("select j_before_data,j_after_data from t_aud_log_operation_log where c_business_id=:id and c_action_code='TASK_ADJUST' order by d_create_time desc limit 1"),{'id':task_id}).mappings().first()
     if not log: raise HTTPException(404,detail={'code':'ADJUSTMENT_NOT_FOUND','message':'没有可撤销的人工调整'})
-    before=log['j_before_data']; task=db.execute(text('select * from t_aps_task_schedule_task where c_task_id=:id'),{'id':task_id}).mappings().first()
+    before=log['j_before_data']; task=db.execute(text('select * from v_aps_effective_schedule_task where c_task_id=:id'),{'id':task_id}).mappings().first()
     if not task: raise HTTPException(404, detail={'code':'TASK_NOT_FOUND','message':'任务不存在'})
     source=db.execute(text("select * from t_aps_version_schedule_version where c_schedule_version_id=:id and c_schedule_status='formal'"),{'id':task['c_schedule_version_id']}).mappings().first()
     if not source: raise HTTPException(409, detail={'code':'SOURCE_VERSION_NOT_EDITABLE','message':'只有当前正式排产版本允许撤销调整'})
+    require_unreserved(db, task_id)
     restore_start=_adjustment_datetime(before.get('start'),'start')
     restore_end=_adjustment_datetime(before.get('end'),'end')
     validation=validate_version(db,task['c_schedule_version_id'],proposal={
@@ -235,42 +313,31 @@ def rollback_task(task_id: str, db: Session=Depends(get_db), user=Depends(requir
     new_version=new_id('rollback'); new_no='RBK-'+new_version[-8:]
     db.execute(text("insert into t_aps_version_schedule_version(c_schedule_version_id,c_schedule_version_no,c_schedule_version_type,c_schedule_status,c_rule_version_id,c_data_baseline_id,c_created_by) values(:id,:no,'rollback','candidate',:rule,:base,:user)"),{'id':new_version,'no':new_no,'rule':source['c_rule_version_id'],'base':source['c_data_baseline_id'],'user':user['sub']})
     save_adoption_baseline(db, new_version, adoption_baseline)
-    rows=db.execute(text('select * from t_aps_task_schedule_task where c_schedule_version_id=:version'),{'version':task['c_schedule_version_id']}).mappings().all()
+    rows=db.execute(text('select * from v_aps_effective_schedule_task where c_schedule_version_id=:version'),{'version':task['c_schedule_version_id']}).mappings().all()
     for row in rows:
         target=row['c_task_id']==task_id
         db.execute(text("""insert into t_aps_task_schedule_task(c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_resource_id,d_plan_start_time,d_plan_end_time,n_plan_quantity,c_task_status,c_freeze_reason,b_frozen,n_expected_version,j_schedule_details)
-            values(:task,:version,:order,:process,:resource,:start,:end,:qty,:status,:reason,:frozen,1,cast(:details as jsonb))"""), {'task':new_id('task'),'version':new_version,'order':row['c_order_id'],'process':row['c_order_process_id'],'resource':before.get('resourceId') if target else row['c_resource_id'],'start':restore_start if target else row['d_plan_start_time'],'end':restore_end if target else row['d_plan_end_time'],'qty':row['n_plan_quantity'],'status':row['c_task_status'],'reason':row['c_freeze_reason'],'frozen':row['b_frozen'],'details':json.dumps(validation['details'].get(task_id,{}) if target else row.get('j_schedule_details') or {})})
+            values(:task,:version,:order,:process,:resource,:start,:end,:qty,:status,:reason,:frozen,1,cast(:details as jsonb))"""), {'task':new_id('task'),'version':new_version,'order':row['c_order_id'],'process':row['c_order_process_id'],'resource':before.get('resourceId') if target else row['c_resource_id'],'start':restore_start if target else row['d_plan_start_time'],'end':restore_end if target else row['d_plan_end_time'],'qty':row['n_plan_quantity'],'status':row['c_task_status'],'reason':row['c_freeze_reason'],'frozen':row['b_frozen'],'details':json.dumps(validation['details'].get(task_id,{}) if target else inherited_details(row))})
     db.execute(text("insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values(:log,:user,'TASK_ROLLBACK','schedule_task',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':task_id,'before':json.dumps(before,default=str),'after':json.dumps({'scheduleVersionId':new_version,'restored':before},default=str)})
     db.commit(); return {'taskId':task_id,'status':'rolled_back','scheduleVersionId':new_version,'scheduleVersionNo':new_no}
 
 @router.post('/{task_id}/pause')
 def pause_task(task_id: str, payload: dict | None = None, db: Session=Depends(get_db), user=Depends(require_permission('TASK_ADJUST'))):
-    lock_adoption_state(db)
-    before=db.execute(text('select c_task_status from t_aps_task_schedule_task where c_task_id=:id'),{'id':task_id}).scalar()
-    if before in (None,'completed','running','dispatched'): raise HTTPException(409,detail={'code':'TASK_CANNOT_PAUSE','message':'任务当前状态不允许暂停'})
-    remark=str((payload or {}).get('remark') or '').strip()
-    if len(remark) > 64:
-        raise HTTPException(422, detail={'code':'PAUSE_REMARK_TOO_LONG','message':'暂停备注不能超过64个字符'})
-    version,no,new_task_id=_status_candidate(task_id,'paused',db,user['sub'],remark)
-    db.execute(text("insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values(:log,:user,'TASK_PAUSE','schedule_task',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':task_id,'before':json.dumps({'status':before},default=str),'after':json.dumps({'status':'paused'},default=str)})
-    db.commit(); return {'taskId':new_task_id or task_id,'previousTaskId':task_id,'status':'paused','remark':remark,'scheduleVersionId':version,'scheduleVersionNo':no}
+    remark = str((payload or {}).get('remark') or '').strip()
+    result = _change_plan_status(db, user['sub'], [task_id], 'pause', remark=remark)
+    return {**result['items'][0], 'status': result['status'], 'remark': remark,
+            'scheduleVersionId': result['scheduleVersionId'], 'scheduleVersionNo': result['scheduleVersionNo']}
+
 
 @router.post('/{task_id}/resume')
 def resume_task(task_id: str, db: Session=Depends(get_db), user=Depends(require_permission('TASK_ADJUST'))):
     lock_adoption_state(db)
-    task=db.execute(text('select * from t_aps_task_schedule_task where c_task_id=:id'),{'id':task_id}).mappings().first()
-    if not task:
-        raise HTTPException(404,detail={'code':'TASK_NOT_FOUND','message':'任务不存在'})
-    if task['c_task_status'] != 'paused':
-        # A caller may still hold the pre-pause ID. Resolve it to the matching
-        # paused task in the current formal snapshot for backward compatibility.
-        current=db.execute(text("""select t.* from t_aps_task_schedule_task t
-            join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
-            where v.c_schedule_status='formal' and t.c_order_id=:order and t.c_order_process_id=:process and t.c_task_status='paused'
-            order by t.d_create_time desc limit 1"""), {'order':task['c_order_id'],'process':task['c_order_process_id']}).mappings().first()
-        if not current:
-            raise HTTPException(409, detail={'code':'TASK_NOT_PAUSED','message':'任务当前不是暂停状态'})
-        task_id=str(current['c_task_id'])
-    version,no,new_task_id=_status_candidate(task_id,'planned',db,user['sub'])
-    db.execute(text("insert into t_aud_log_operation_log(c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_before_data,j_after_data,c_result_status) values(:log,:user,'TASK_RESUME','schedule_task',:id,cast(:before as jsonb),cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':task_id,'before':json.dumps({'status':'paused'}),'after':json.dumps({'status':'planned'})})
-    db.commit(); return {'taskId':new_task_id or task_id,'previousTaskId':task_id,'status':'planned','scheduleVersionId':version,'scheduleVersionNo':no}
+    # Old callers can hold the original task ID from before the snapshot changed.
+    current = db.execute(text("""select t.c_task_id from v_aps_effective_schedule_task t
+        join t_aps_version_schedule_version v using(c_schedule_version_id)
+        where v.c_schedule_status='formal' and t.c_task_status='paused'
+          and (t.c_task_id=:id or t.j_schedule_details->'executionSourceTaskIds' ? :id)
+        order by (t.c_task_id=:id) desc,t.d_create_time desc limit 1"""), {'id': task_id}).scalar()
+    result = _change_plan_status(db, user['sub'], [current or task_id], 'resume')
+    return {**result['items'][0], 'status': result['status'],
+            'scheduleVersionId': result['scheduleVersionId'], 'scheduleVersionNo': result['scheduleVersionNo']}

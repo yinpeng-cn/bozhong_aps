@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 import httpx
+from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import text
@@ -174,7 +175,7 @@ def _finish_erp_sync_log(
                j_response_summary=cast(:response as jsonb),
                c_error_code=:error_code,
                c_error_message=:error_message,
-               d_response_time=now()
+               d_response_time=clock_timestamp()
          where c_interface_no='IF-ERP-FULL'
            and c_business_batch_id=:batch_id
            and c_request_status='running'
@@ -198,13 +199,12 @@ def _status_text(value) -> str:
 
 
 def _erp_order_business_status(item: dict) -> str | None:
-    labels = {'1':'计划','2':'计划确认','3':'下达','4':'开工','5':'完工','6':'结案','7':'结算'}
-    for field in ('businessStatus', 'businessStatusName', 'FStatus', '生产订单状态', '业务状态'):
+    labels = {'1':'计划','2':'计划确认','3':'下达','4':'开工','5':'已完工','6':'结案','7':'结算',
+              '完工':'已完工','已结案':'结案','已结算':'结算'}
+    for field in ('FStatus', 'businessStatus', 'businessStatusName', '生产订单状态', '业务状态'):
         value = _status_text(item.get(field))
-        if value in labels:
-            return labels[value]
-        if value in labels.values():
-            return value
+        if value in labels or value in labels.values():
+            return labels.get(value, value)
     return None
 
 
@@ -220,28 +220,9 @@ def _order_sync_gate(item: dict, *, window=None) -> tuple[bool, str | None]:
     bill_type_name = str(item.get('billTypeName') or '').strip()
     if (bill_type_code and bill_type_code not in {'SCDD03_SYS','SCDD031_SYS'}) or (not bill_type_code and bill_type_name and bill_type_name not in {'直接入库-半成品普通生产','直接入库-包装普通生产'}):
         return False, '单据类型不属于直接入库-半成品/包装普通生产'
-    flags = {
-        '完工': ('isCompleted', 'completed', 'isFinished', 'finished', '完工'),
-        '结案': ('isClosed', 'closed', '结案'),
-        '结算': ('isSettled', 'settled', '结算'),
-    }
-    for label, keys in flags.items():
-        if any(item.get(key) is True for key in keys):
-            return False, f'订单已{label}'
-    terminal = {
-        '5': '完工', '完工': '完工', '已完工': '完工', '完成': '完工', '已完成': '完工', 'completed': '完工', 'finished': '完工',
-        '6': '结案', '结案': '结案', '已结案': '结案', '关闭': '结案', '已关闭': '结案', 'closed': '结案', 'close': '结案',
-        '7': '结算', '结算': '结算', '已结算': '结算', 'settled': '结算',
-    }
-    # Only business-status fields use the numeric K3 enumeration.  A numeric
-    # close/settlement flag has a separate dictionary and must not be guessed.
-    for key in ('businessStatus', 'businessStatusName', 'FStatus', 'orderStatus', 'status', '生产订单状态', '业务状态',
-                'closeStatus', 'closedStatus', 'settlementStatus', 'orderCloseStatus', '结案状态', '关闭状态'):
-        value = _status_text(item.get(key))
-        if key in ('closeStatus', 'closedStatus', 'settlementStatus', 'orderCloseStatus', '结案状态', '关闭状态') and value in {'5','6','7'}:
-            continue
-        if value in terminal:
-            return False, f'订单已{terminal[value]}'
+    status = _erp_order_business_status(item)
+    if status in ('已完工', '结案', '结算'):
+        return False, status
     if below_minimum_order_quantity(item.get('orderQuantity')):
         return False, '订单数量小于500'
     try:
@@ -314,19 +295,22 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
                and c_idempotency_key=:key
              limit 1
         '''), {'key': f'IF-ERP-FULL:{batch}'}).mappings().first()
-        if previous_row and previous_row['c_request_status'] != 'running':
+        if previous_row and previous_row['c_request_status'] == 'success':
+            _previous(db, 'IF-ERP-FULL', batch, payload)
             previous = previous_row['j_response_summary']
             if isinstance(previous, str):
                 previous = json.loads(previous or '{}')
             return {**(previous or {}), 'duplicate': True}
         latest=db.execute(text("""select j_request_summary->>'sourceUpdatedAt'
-            from t_int_log_interface_log where c_interface_no='IF-ERP-FULL'
+            from t_int_log_interface_log where c_interface_no='IF-ERP-FULL' and c_request_status='success'
             order by d_request_time desc,n_record_seq desc limit 1""")).scalar()
         if latest and source <= _iso_time(latest):
             raise HTTPException(409, detail={'code':'FULL_SYNC_SNAPSHOT_STALE','message':'该全量快照早于或等于已提交快照，请重新读取金蝶数据'})
+        db.execute(text("select pg_advisory_xact_lock(hashtext('aps:erp-order-lines'))"))
         db.execute(text('lock table t_ord_base_production_order in share row exclusive mode'))
         # Existing manual material decisions remain part of the current workflow.
-        materials=db.execute(text('select c_order_id,c_material_ready_status,d_expected_arrival_time from t_ord_base_production_order')).mappings().all()
+        db.execute(text('''create temp table erp_prior_materials on commit drop as
+            select c_order_id,c_material_ready_status,d_expected_arrival_time from t_ord_base_production_order'''))
         session=DeferredCommitSession(db)
         handlers=[('customers',sync_customers),('products',sync_products),('routes',sync_routes),
                   ('resources',sync_resources),('calendar',sync_calendar),('shiftTemplates',save_calendar_templates),
@@ -340,26 +324,28 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
             if entity=='shiftTemplates': request={'shiftTemplates':items}
             if entity=='orders': request['sourceUpdatedAt'] = source.isoformat()
             results[entity]=handler(request,db=session,user=user)
-        if materials:
-            db.execute(text('''update t_ord_base_production_order set c_material_ready_status=:status,
-                d_expected_arrival_time=:arrival where c_order_id=:id'''),
-                [{'id':row['c_order_id'],'status':row['c_material_ready_status'],'arrival':row['d_expected_arrival_time']} for row in materials])
+        db.execute(text('''update t_ord_base_production_order o set
+            c_material_ready_status=m.c_material_ready_status,d_expected_arrival_time=m.d_expected_arrival_time
+            from pg_temp.erp_prior_materials m where o.c_order_id=m.c_order_id
+            and (o.c_material_ready_status,o.d_expected_arrival_time) is distinct from
+                (m.c_material_ready_status,m.d_expected_arrival_time)'''))
         window = erp_order_window(source)
         eligible = []
         membership_only = []
         for key, item in zip(order_ids, entities['orders']):
-            if _order_sync_gate(item, window=window)[0]:
+            if not item.get('statusOnly') and _order_sync_gate(item, window=window)[0]:
                 (membership_only if item.get('membershipOnly') is True else eligible).append(key)
         if membership_only:
             eligible.extend(db.execute(text('select c_order_id from t_ord_base_production_order where c_order_id=any(:ids)'),
                                        {'ids':membership_only}).scalars())
         # Absence changes membership only; keep all execution records and states.
         membership=db.execute(text('''update t_ord_base_production_order
-            set b_source_excluded=not (c_order_id=any(:ids)),d_update_time=now()
+            set b_source_excluded=true,c_source_exclusion_reason='本次全量未出现',d_update_time=now()
             where d_source_update_time is not null and d_source_update_time<=:source
-              and b_source_excluded is distinct from (not (c_order_id=any(:ids)))'''),{'ids':eligible,'source':source})
+              and not b_source_excluded and not (c_order_id=any(:ids))'''),{'ids':eligible,'source':source})
         result={'batchId':batch,'status':'success','mode':'atomic-merge','entities':results,
                 'eligibleOrders':len(eligible),'poolMembershipChanged':membership.rowcount,
+                'syncScope':'orders' if payload.get('syncScope')=='orders' else 'full',
                 'executionHistoryPreserved':True}
         finished = _finish_erp_sync_log(
             db, batch, status='success', http_status=200,
@@ -385,7 +371,8 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
 
 
 @router.post('/erp/k3/full-sync')
-def trigger_k3_full_sync(db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
+def trigger_k3_full_sync(db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE')),
+                         scope: Literal['full', 'orders'] = 'full'):
     """Trigger the real K3 full load through the local Node-RED flow.
 
     The browser never writes ERP entities directly.  It only asks Node-RED to
@@ -402,7 +389,7 @@ def trigger_k3_full_sync(db: Session = Depends(get_db), user=Depends(require_per
     if not db.execute(text("select pg_try_advisory_xact_lock(hashtext('aps:erp-k3-trigger'))")).scalar():
         raise HTTPException(409, detail={'code': 'ERP_SYNC_RUNNING', 'message': 'ERP 全量同步正在启动，请稍后再试'})
     running = db.execute(text('''
-        select c_business_batch_id,d_request_time
+        select c_business_batch_id,d_request_time,j_request_summary->>'scope' as scope
           from t_int_log_interface_log
          where c_interface_no='IF-ERP-FULL' and c_request_status='running'
          order by d_request_time desc, n_record_seq desc
@@ -415,6 +402,8 @@ def trigger_k3_full_sync(db: Session = Depends(get_db), user=Depends(require_per
         elapsed = (datetime.now(timezone.utc) - started).total_seconds() if started else 0
         if elapsed < timeout_seconds or not _can_expire_erp_sync(db):
             db.rollback()
+            if scope == 'full' and running['scope'] == 'orders':
+                raise HTTPException(409, detail={'code':'ERP_SYNC_RUNNING','message':'订单同步进行中，请在完成后同步全部基础资料'})
             return {
                 'accepted': True,
                 'joined': True,
@@ -435,14 +424,14 @@ def trigger_k3_full_sync(db: Session = Depends(get_db), user=Depends(require_per
         'log': new_id('ilog'),
         'key': f'IF-ERP-FULL:{batch_id}',
         'batch': batch_id,
-        'summary': json.dumps({'batchId': batch_id, 'trigger': 'k3-full-sync', 'timeoutSeconds': timeout_seconds}, ensure_ascii=False),
+        'summary': json.dumps({'batchId': batch_id, 'trigger': 'k3-full-sync', 'scope': scope, 'timeoutSeconds': timeout_seconds}, ensure_ascii=False),
     })
     db.commit()
     try:
         response = httpx.post(
             trigger_url,
             headers={'Authorization': f'Bearer {trigger_token}'},
-            json={'batchId': batch_id},
+            json={'batchId': batch_id, 'scope': scope},
             timeout=float(os.getenv('NODERED_TRIGGER_TIMEOUT_SECONDS', settings.nodered_trigger_timeout_seconds)),
         )
     except httpx.HTTPError as exc:
@@ -544,6 +533,7 @@ def erp_sync_status(db: Session = Depends(get_db), user=Depends(require_permissi
         'batchId': row['c_business_batch_id'],
         'sourceUpdatedAt': request.get('sourceUpdatedAt'),
         'eligibleOrders': response.get('eligibleOrders'),
+        'syncScope': response.get('syncScope') or request.get('scope'),
         'poolMembershipChanged': response.get('poolMembershipChanged'),
         'elapsedSeconds': elapsed_seconds,
         'timeoutSeconds': timeout_seconds,
@@ -596,13 +586,13 @@ class MesReportConfirmation(BaseModel):
 def mes_reports(page: int=Query(1, ge=1, le=10000), page_size: int=Query(25, ge=1, le=100),
                 db: Session=Depends(get_db), user=Depends(require_permission('MES_PUSH'))):
     from app.services.mes_openapi_reports import list_reports
-    return list_reports(db, page, page_size)
+    return list_reports(db, page, page_size,user['sub'])
 
 
 @router.get('/mes/reports/{source_key}/tasks')
 def mes_report_tasks(source_key: str, db: Session=Depends(get_db), user=Depends(require_permission('MES_PUSH'))):
     from app.services.mes_openapi_reports import report_candidates
-    return report_candidates(db, source_key)
+    return report_candidates(db, source_key,user['sub'])
 
 
 @router.post('/mes/reports/{source_key}/confirm', dependencies=[Depends(lock_plan_writer)])
@@ -888,10 +878,13 @@ def sync_routes(payload: dict, db: Session = Depends(get_db), user=Depends(requi
 def sync_material_readiness(payload: dict, db: Session = Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
     items=payload.get('items') or []; batch=str(payload.get('batchId') or new_id('batch')); prev=_previous(db,'IF-ORD-005',batch,payload)
     if prev: return prev
-    updated=ignored=0; touched_orders=set()
+    updated=ignored=0; latest_source_by_order={}
     for item in items:
         source=_iso_time(item.get('sourceUpdateTime'))
-        order_id=item.get('orderId'); touched_orders.add(order_id)
+        order_id=item.get('orderId')
+        previous_source = latest_source_by_order.setdefault(order_id, None)
+        if source and (previous_source is None or source > previous_source):
+            latest_source_by_order[order_id] = source
         current=db.execute(text('select d_source_update_time from t_ord_base_production_order where c_order_id=:id'),{'id':order_id}).scalar()
         if current and (source is None or source <= current): ignored += 1; continue
         material_id=item.get('materialId') or item.get('materialCode')
@@ -909,13 +902,13 @@ def sync_material_readiness(payload: dict, db: Session = Depends(get_db), user=D
                 where t_ord_material_readiness_detail.d_source_update_time is null or (excluded.d_source_update_time is not null and excluded.d_source_update_time > t_ord_material_readiness_detail.d_source_update_time)"""),
                 {'order':order_id,'material':material_id,'required':required,'available':available,'shortage':shortage,'status':item.get('materialReadyStatus') or 'UNKNOWN','arrival':_iso_time(item.get('expectedArrivalTime')),'source':source})
         updated += 1
-    for order_id in touched_orders:
+    for order_id, latest_source in latest_source_by_order.items():
         if not order_id: continue
         order=db.execute(text('select c_product_id from t_ord_base_production_order where c_order_id=:id'),{'id':order_id}).scalar()
         bom=db.execute(text("select coalesce(j_bom_data->'items','[]'::jsonb) from t_mst_product_product where c_product_id=:product"),{'product':order}).scalar() or []
         details=db.execute(text("select c_material_id,n_required_quantity,n_available_quantity,n_shortage_quantity,c_material_ready_status,max(d_expected_arrival_time) over () arrival from t_ord_material_readiness_detail where c_order_id=:id"),{'id':order_id}).mappings().all()
         status=calculate_material_status(bom, details)
-        db.execute(text("update t_ord_base_production_order set c_material_ready_status=:status,d_expected_arrival_time=(select max(d_expected_arrival_time) from t_ord_material_readiness_detail where c_order_id=:id),d_source_update_time=coalesce(d_source_update_time,:source),d_update_time=now() where c_order_id=:id"),{'status':status,'id':order_id,'source':max((_iso_time(x.get('sourceUpdateTime')) for x in items if x.get('orderId')==order_id and x.get('sourceUpdateTime')),default=None)})
+        db.execute(text("update t_ord_base_production_order set c_material_ready_status=:status,d_expected_arrival_time=(select max(d_expected_arrival_time) from t_ord_material_readiness_detail where c_order_id=:id),d_source_update_time=coalesce(d_source_update_time,:source),d_update_time=now() where c_order_id=:id"),{'status':status,'id':order_id,'source':latest_source})
     result={'batchId':batch,'total':len(items),'updated':updated,'ignored':ignored}; _log(db,'IF-ORD-005','IN',batch,{'count':len(items),'payloadHash':_payload_hash(payload)},result); db.commit(); return result
 
 @router.post('/erp/material-inventory/sync', dependencies=[Depends(lock_plan_writer)])
@@ -1017,7 +1010,21 @@ def delete_calendar(workshop: str, calendar_date: str, db: Session = Depends(get
 @router.get('/calendar/templates')
 def calendar_templates(db: Session = Depends(get_db), user=Depends(require_permission('SCHEDULE_PARAM_VIEW', action='read'))):
     shifts=db.execute(text('select * from t_res_shift_template order by c_shift_id')).mappings().all()
-    stops=db.execute(text('select * from t_res_shutdown_plan order by d_start_time')).mappings().all()
+    from app.services.schedule_visibility import visible_tasks
+    cte, params, _ = visible_tasks(db, user['sub'],current_formal=True)
+    stops=db.execute(text(cte + """ select s.*, coalesce(impact.items,'[]'::jsonb) as impacts
+        from t_res_shutdown_plan s left join lateral (
+            select jsonb_agg(jsonb_build_object('order',o.c_order_no,'device',r.c_resource_code,
+                'version',v.c_schedule_version_no,'status',v.c_schedule_status)
+                order by t.d_plan_start_time,t.c_task_id) as items
+            from visible_tasks t join t_res_base_resource r using(c_resource_id)
+            join t_ord_base_production_order o using(c_order_id)
+            join t_aps_version_schedule_version v using(c_schedule_version_id)
+            where v.c_schedule_status in ('formal','candidate') and t.c_task_status not in ('cancelled','completed')
+              and r.c_workshop_code=s.c_workshop_code and t.d_plan_end_time>s.d_start_time
+              and least(t.d_plan_start_time,nullif(t.j_schedule_details->>'setupStart','')::timestamptz)<s.d_end_time
+              and s.c_status not in ('cancelled','completed','已取消','已结束')
+        ) impact on true order by s.d_start_time"""),params).mappings().all()
     return {'shiftTemplates':[dict(x) for x in shifts], 'shutdownPlans':[dict(x) for x in stops]}
 
 @router.post('/calendar/templates', dependencies=[Depends(lock_plan_writer)])
@@ -1042,9 +1049,14 @@ def save_calendar_templates(payload: dict, db: Session = Depends(get_db), user=D
         if not workshop: raise HTTPException(422,detail={'code':'SHUTDOWN_WORKSHOP_REQUIRED','message':'停机计划必须填写车间'})
         start=_iso_time(item.get('start')); end=_iso_time(item.get('end'))
         if not start or not end or end <= start: raise HTTPException(422,detail={'code':'SHUTDOWN_TIME_INVALID','message':'停机开始时间必须早于结束时间'})
-        overlap=db.execute(text("select c_shutdown_id from t_res_shutdown_plan where c_workshop_code=:workshop and c_shutdown_id<>coalesce(:id,'') and d_start_time < :end and d_end_time > :start limit 1"),{'workshop':workshop,'id':item.get('id'),'start':start,'end':end}).scalar()
-        if overlap: raise HTTPException(422,detail={'code':'SHUTDOWN_OVERLAP','message':'同一车间停机计划存在时间重叠','conflictId':overlap})
-        db.execute(text('''insert into t_res_shutdown_plan(c_shutdown_id,c_workshop_code,d_start_time,d_end_time,c_shift_scope,c_reason,c_status,j_extra_data) values(:id,:workshop,:start,:end,:scope,:reason,:status,cast(:extra as jsonb)) on conflict(c_shutdown_id) do update set c_workshop_code=excluded.c_workshop_code,d_start_time=excluded.d_start_time,d_end_time=excluded.d_end_time,c_shift_scope=excluded.c_shift_scope,c_reason=excluded.c_reason,c_status=excluded.c_status,j_extra_data=excluded.j_extra_data,d_update_time=now()'''), {'id':item.get('id'),'workshop':workshop,'start':start,'end':end,'scope':item.get('shifts'),'reason':item.get('reason'),'status':item.get('status','pending'),'extra':json.dumps(item,ensure_ascii=False,default=str)})
+        status = item.get('status') or 'planned'
+        status = {'待生效':'planned', 'pending':'planned', '已生效':'active', '生效中':'active',
+                  '已取消':'cancelled', '已结束':'completed'}.get(status, status)
+        if status not in ('planned', 'approved', 'active', 'cancelled', 'completed'):
+            raise HTTPException(422, detail={'code':'SHUTDOWN_STATUS_INVALID','message':'停产状态无效，请刷新后重新保存'})
+        overlap=db.execute(text("select c_shutdown_id from t_res_shutdown_plan where c_status not in ('cancelled','completed','已取消','已结束') and c_workshop_code=:workshop and c_shutdown_id<>coalesce(:id,'') and d_start_time < :end and d_end_time > :start limit 1"),{'workshop':workshop,'id':item.get('id'),'start':start,'end':end}).scalar()
+        if overlap and status in ('planned','approved','active'): raise HTTPException(422,detail={'code':'SHUTDOWN_OVERLAP','message':'同一车间停机计划存在时间重叠','conflictId':overlap})
+        db.execute(text('''insert into t_res_shutdown_plan(c_shutdown_id,c_workshop_code,d_start_time,d_end_time,c_shift_scope,c_reason,c_status,j_extra_data) values(:id,:workshop,:start,:end,:scope,:reason,:status,cast(:extra as jsonb)) on conflict(c_shutdown_id) do update set c_workshop_code=excluded.c_workshop_code,d_start_time=excluded.d_start_time,d_end_time=excluded.d_end_time,c_shift_scope=excluded.c_shift_scope,c_reason=excluded.c_reason,c_status=excluded.c_status,j_extra_data=excluded.j_extra_data,d_update_time=now()'''), {'id':item.get('id'),'workshop':workshop,'start':start,'end':end,'scope':item.get('shifts'),'reason':item.get('reason'),'status':status,'extra':json.dumps(item,ensure_ascii=False,default=str)})
     change_id=new_id('calendar-change')
     audit_payload={'summary':f"保存班次模板 {len(payload.get('shiftTemplates') or [])} 套、停产计划 {len(payload.get('shutdownPlans') or [])} 条",'shiftTemplates':len(payload.get('shiftTemplates') or []),'deviceOvertimeRows':sum(len(item.get('deviceOvertime') or item.get('j_device_overtime') or []) for item in (payload.get('shiftTemplates') or []) if isinstance(item,dict)),'shutdownPlans':len(payload.get('shutdownPlans') or [])}
     for action, count in (('SHIFT_TEMPLATE_SAVE',len(payload.get('shiftTemplates') or [])),('SHUTDOWN_PLAN_SAVE',len(payload.get('shutdownPlans') or []))):

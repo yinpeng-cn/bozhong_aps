@@ -229,11 +229,38 @@ def _item(row):
             'eventId': row['c_event_id'], 'taskId': row['c_task_id']}
 
 
-def list_reports(db, page, page_size):
-    total = db.execute(text('''select (select count(*) from t_int_mes_report_inbox)
-        + (select count(*) from t_mes_actual_execution where j_event_data->>'source'='aps-quantity-report'
-           and c_event_type='report')''')).scalar_one()
-    rows = db.execute(text('''with reports as (
+# Prefer the matching sales reference before filtering out released tasks. A
+# voucher for a closed line must not fall back to its still-active sibling.
+REPORT_TASK_MATCHES = """
+    select work.*, o.c_order_line_no as "orderLine", o.c_sales_order_no as "salesOrder", o.c_order_no as "orderNo",
+        coalesce(work.task_released, o.j_route_snapshot->>'erpBusinessStatus' in ('已完工','完工','结案','结算'), false) as released,
+        dense_rank() over (order by coalesce(o.c_sales_order_no=(input.report->>'saleOrderCode'), false) desc,
+                                    (work."taskId" is not null) desc) as match_rank
+    from t_ord_base_production_order o
+    left join lateral (
+        select t.c_task_id as "taskId", v.c_schedule_version_no as "versionNo",
+            t.d_plan_start_time as "planStart", t.d_plan_end_time as "planEnd",
+            r.c_resource_code as "resourceCode", p.c_process_name as "processName",
+            v.c_schedule_status='formal' as is_formal, active.c_task_id is null as task_released
+        from visible_tasks t join t_aps_version_schedule_version v using(c_schedule_version_id)
+        join t_ord_route_order_process op using(c_order_process_id)
+        join t_mst_route_process p using(c_process_id)
+        left join t_res_base_resource r on r.c_resource_id=t.c_resource_id
+        left join t_int_mes_dispatch_task d using(c_schedule_version_id,c_task_id)
+        left join v_aps_effective_schedule_task active on active.c_task_id=t.c_task_id
+        where t.c_order_id=o.c_order_id and p.c_process_code=input.report->>'processCode'
+          and t.c_task_status not in ('cancelled','pending_schedule') and (v.c_schedule_status='formal'
+              or (v.c_schedule_status='archived' and (d.c_status<>'failed'
+                  or (active.c_task_id is null and v.d_adopted_time is not null))))
+    ) work on true
+    where o.c_order_no=input.report->>'manufactureOrderCode' and o.c_product_id=input.report->>'itemCode'
+"""
+
+
+def list_reports(db, page, page_size, user_id):
+    from app.services.schedule_visibility import visible_tasks
+    cte,params,restricted=visible_tasks(db,user_id)
+    reports=cte+''', reports as (
         select c_source_key,j_report,b_conflict,b_present,c_event_id,c_task_id,
             j_report->>'voucherDate' as report_day,'mes' as origin from t_int_mes_report_inbox
         union all
@@ -241,8 +268,24 @@ def list_reports(db, page, page_size):
             'voucherDate',(e.d_event_time at time zone 'Asia/Shanghai')::date),false,true,
             e.c_event_id,e.c_task_id,((e.d_event_time at time zone 'Asia/Shanghai')::date)::text,'manual'
         from t_mes_actual_execution e where e.j_event_data->>'source'='aps-quantity-report' and e.c_event_type='report'
-    ), page_rows as (
-        select * from reports order by (c_event_id is null and b_present) desc,report_day desc nulls last,c_source_key
+    ), scoped_reports as (
+        select b.* from reports b where (not :restricted or exists(
+            select 1 from visible_tasks t join t_ord_base_production_order o using(c_order_id)
+            join t_ord_route_order_process op using(c_order_process_id)
+            join t_mst_route_process p using(c_process_id)
+            where t.c_task_id=b.c_task_id or (b.c_task_id is null
+              and o.c_order_no=b.j_report->>'manufactureOrderCode' and o.c_product_id=b.j_report->>'itemCode'
+              and p.c_process_code=b.j_report->>'processCode')))
+        and (b.c_event_id is not null or not b.b_present or b.b_conflict or not exists (
+            select 1 from (select b.j_report as report) input
+            cross join lateral (''' + REPORT_TASK_MATCHES + ''') matches
+            where matches.match_rank=1 having bool_and(matches.released)
+        ))
+    )'''
+    params.update(restricted=restricted,limit=page_size,offset=(page-1)*page_size)
+    total=db.execute(text(reports+' select count(*) from scoped_reports'),params).scalar_one()
+    rows=db.execute(text(reports+''', page_rows as (
+        select * from scoped_reports order by (c_event_id is null and b_present) desc,report_day desc nulls last,c_source_key
         limit :limit offset :offset
     )
     select b.*,v.c_schedule_version_no,o.c_order_no,o.c_product_id,p.c_process_code,p.c_process_name
@@ -252,7 +295,7 @@ def list_reports(db, page, page_size):
     left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
     left join t_mst_route_process p on p.c_process_id=op.c_process_id
     order by (b.c_event_id is null and b.b_present) desc,b.report_day desc nulls last,b.c_source_key
-    '''), {'limit': page_size, 'offset': (page - 1) * page_size}).mappings()
+    '''), params).mappings()
     items = []
     for row in rows:
         item = {**_item(row), 'versionNo': row['c_schedule_version_no'], 'origin': row['origin']}
@@ -272,45 +315,40 @@ def _get_report(db, source_key, *, lock=False):
     return row
 
 
-def matching_tasks(db, row, task_id=None):
-    report = row['j_report']
-    if not all(report.get(k) for k in ('manufactureOrderCode', 'itemCode', 'processCode')):
-        return []
-    rows = db.execute(text('''
-        select t.c_task_id as "taskId",v.c_schedule_version_no as "versionNo",
-            t.d_plan_start_time as "planStart",t.d_plan_end_time as "planEnd",
-            r.c_resource_code as "resourceCode", o.c_order_line_no as "orderLine",
-            o.c_sales_order_no as "salesOrder", o.c_order_no as "orderNo", p.c_process_name as "processName"
-        from t_aps_task_schedule_task t
-        join t_aps_version_schedule_version v using (c_schedule_version_id)
-        left join t_int_mes_dispatch_task d using (c_schedule_version_id,c_task_id)
-        join t_ord_base_production_order o using (c_order_id)
-        join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
-        join t_mst_route_process p on p.c_process_id=op.c_process_id
-        left join t_res_base_resource r on r.c_resource_id=t.c_resource_id
-        where (v.c_schedule_status='formal' or (v.c_schedule_status='archived' and d.c_status<>'failed'))
-          and t.c_task_status not in ('cancelled','completed')
-          and o.c_order_no=:order_no and o.c_product_id=:item_code and p.c_process_code=:process
-        order by (v.c_schedule_status='formal') desc, t.d_plan_start_time desc, t.c_task_id
-    '''), {'order_no': report['manufactureOrderCode'], 'item_code': report['itemCode'],
-           'process': report['processCode']}).mappings()
-    candidates = [dict(task) for task in rows]
-    # Kingdee may identify the sales demand while MES identifies the sales order.
-    # When both carry the same reference it can disambiguate repeated MO lines.
-    sales = report.get('saleOrderCode')
-    if sales:
-        candidates = [task for task in candidates if task['salesOrder'] == sales] or candidates
-    return [task for task in candidates if task_id is None or task['taskId'] == task_id]
+def matching_tasks(db, row, user_id, task_id=None):
+    from app.services.schedule_visibility import visible_tasks
+    cte, scope, _ = visible_tasks(db, user_id)
+    rows = db.execute(text(cte + """
+        select "taskId","versionNo","planStart","planEnd","resourceCode","orderLine","salesOrder","orderNo","processName",released
+        from (select cast(:report as jsonb) as report) input
+        cross join lateral (""" + REPORT_TASK_MATCHES + """) matches
+        where matches.match_rank=1 and matches."taskId" is not null
+        order by matches.is_formal desc, matches."planStart" desc, matches."taskId"
+    """), {**scope, 'report': _dump(row['j_report'])}).mappings()
+    candidates = []
+    for match in rows:
+        if task_id is not None and match['taskId'] != task_id:
+            continue
+        if match['released']:
+            if task_id is not None:
+                raise _error(409, 'REPORT_PLAN_CHANGED', '订单列表已更新，本次未提交')
+            continue
+        candidates.append({k: v for k, v in match.items() if k != 'released'})
+    return candidates
 
 
-def report_candidates(db, source_key):
+def report_candidates(db, source_key, user_id):
     row = _get_report(db, source_key)
-    return {'items': matching_tasks(db, row) if _item(row)['status'] == 'pending' else []}
+    return {'items': matching_tasks(db, row,user_id) if _item(row)['status'] == 'pending' else []}
 
 
 def confirm_report(db, source_key, task_id, event_time, user):
     row = _get_report(db, source_key, lock=True)
     if row['c_event_id']:
+        from app.services.schedule_visibility import visible_tasks
+        cte,params,_=visible_tasks(db,user['sub'])
+        if not db.execute(text(cte+' select 1 from visible_tasks where c_task_id=:id'),{**params,'id':row['c_task_id']}).scalar():
+            raise _error(404,'MES_REPORT_NOT_FOUND','找不到该报工明细')
         if row['c_task_id'] != task_id or (event_time is not None and row['d_event_time'] != event_time):
             raise _error(409, 'MES_REPORT_ALREADY_IMPORTED', '该明细已入账，不能改绑或重复入账')
         return {'eventId': row['c_event_id'], 'taskId': task_id, 'duplicate': True}
@@ -321,7 +359,7 @@ def confirm_report(db, source_key, task_id, event_time, user):
         event_time = datetime.now(timezone.utc)
     if event_time.tzinfo is None or event_time.utcoffset() is None or event_time > datetime.now(timezone.utc):
         raise _error(422, 'MES_REPORT_TIME_INVALID', '请填写带时区且不晚于当前的实际报工时间')
-    if not matching_tasks(db, row, task_id):
+    if not matching_tasks(db, row,user['sub'],task_id):
         raise _error(409, 'MES_REPORT_TASK_MISMATCH', '找不到与该报工明细对应的正式排产任务，请刷新后核对')
     report = row['j_report']
     if report['qty'] is None:

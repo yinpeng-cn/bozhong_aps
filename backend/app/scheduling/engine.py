@@ -1,17 +1,20 @@
 from app.services.order_quantity import below_minimum_order_quantity
 from app.services.execution_completion import REPORT_PROGRESS_SQL, remaining_to_schedule
+from app.services.dispatch_boundary import DISPATCH_FACT, is_plan_paused
 from app.services.workshop_binding import process_workshops
 from datetime import datetime, timedelta, timezone
 import json
 from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from app.services.schedule_rules import scheduling_rule, grade_order
 from app.services.ids import new_id
 from app.services.adoption_baseline import current_adoption_baseline, save_adoption_baseline, lock_plan_writer
 from app.services.order_schedule_state import PREVIEWED_ORDER_SQL
 from app.services.customer_grade import current_customer_grade
 from app.scheduling.outsource_inputs import route_snapshot, effective_order_steps, load_order_policies, process_policy, outside_allowed, committed_parts, RECEIVED, device_bindings, device_changeovers, device_times
 from app.scheduling.configuration_diagnostics import ConfigurationDiagnostics, attach_run_issues, missing_route_issue, process_target
+from app.scheduling.occupancy import occupies_plan_capacity
 from app.scheduling.outsource_capacity import assess_outsource
 from app.scheduling.work_details import schedule_details
 from app.scheduling.risks import persist_deadline_risks
@@ -39,14 +42,13 @@ def _batch_scope(db, source_version_id):
 
 def _batch_formal_tasks(db, order_ids):
     rows = db.execute(text(f"""select t.c_task_id,t.c_order_id,t.c_order_process_id,t.n_plan_quantity,t.c_task_status,
+            t.b_frozen,t.c_freeze_reason,t.j_schedule_details,dispatch.c_status as dispatch_status,
             coalesce(t.j_schedule_details->>'processingMode','inhouse')='outsource' as outsourced,
             t.c_task_status in ('dispatched','running','in_progress','completed','cancelled','paused')
             or t.b_frozen or t.c_freeze_reason is not null or progress.report_event_count > 0
-            or exists(select 1 from t_int_mes_dispatch_task d
-                where d.c_task_id=any(array_prepend(t.c_task_id::text, array(select jsonb_array_elements_text(
-                          coalesce(t.j_schedule_details->'executionSourceTaskIds','[]'::jsonb)))))
-                  and d.c_status in ('success','pending')) as protected
-        from t_aps_task_schedule_task t join t_aps_version_schedule_version v using (c_schedule_version_id)
+            or dispatch.c_task_id is not null as protected
+        from v_aps_effective_schedule_task t join t_aps_version_schedule_version v using (c_schedule_version_id)
+        left join lateral ({DISPATCH_FACT}) dispatch on true
         cross join lateral ({REPORT_PROGRESS_SQL}) progress
         where v.c_schedule_status='formal' and t.c_order_id=any(:ids)"""), {'ids':order_ids}).mappings()
     by_order = defaultdict(list)
@@ -58,7 +60,7 @@ def _batch_formal_tasks(db, order_ids):
 def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started,
                           baseline, run_id, version_id, version_no, operations,
                           resource_rows, order_count, conflicts,
-                          order_snapshot, batch_id, source_version_id, replaceable, retained):
+                          order_snapshot, batch_id, source_version_id, replaceable, retained, rule_snapshot):
     """Persist a primary result produced by the shared CP-SAT contract.
 
     Database/version handling stays here; variable construction and hard
@@ -74,7 +76,7 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
     # the complete feasible set globally.
     # Changing a variant or reordering its operations can replace every order-
     # process ID. Repreparation follows the rescheduled order, including its new steps.
-    previously_planned = set(db.execute(text('''select distinct t.c_order_id from t_aps_task_schedule_task t
+    previously_planned = set(db.execute(text('''select distinct t.c_order_id from v_aps_effective_schedule_task t
         join t_aps_version_schedule_version v using (c_schedule_version_id)
         where t.c_order_id=any(:orders) and v.d_adopted_time is not null and t.c_task_status<>'cancelled' '''),
         {'orders':order_ids}).scalars())
@@ -118,27 +120,31 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
     planning_horizon = max(14 * 1440, planning_minutes * 4, int(release_minutes) + 1 + max(1440, planning_minutes * 4))
     formal_rows = db.execute(text(f"""
         select t.*,op.n_sequence_no,o.c_product_id,o.c_order_no,o.c_route_id,o.c_route_code,
-            p.c_process_code,p.c_process_name,p.j_process_constraints,progress.last_production_report_at as _actual_completion_at
-        from t_aps_task_schedule_task t
+            p.c_process_code,p.c_process_name,p.j_process_constraints,dispatch.c_status as dispatch_status,
+            progress.last_production_report_at as _actual_completion_at
+        from v_aps_effective_schedule_task t
         join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
         left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
         left join t_ord_base_production_order o on o.c_order_id=t.c_order_id
         left join t_mst_route_process p on p.c_process_id=op.c_process_id
+        left join lateral ({DISPATCH_FACT}) dispatch on t.c_task_status='paused'
         left join lateral ({REPORT_PROGRESS_SQL}) progress on t.c_task_status='completed' and t.c_order_id=any(:orders)
         where v.c_schedule_status='formal'
           and (t.c_order_id=any(:orders) or t.c_task_status in ('planned','ready','paused')
                or (t.j_schedule_details->>'processingMode'='outsource' and
                 (t.d_plan_end_time at time zone 'Asia/Shanghai')::date >= (cast(:started as timestamptz) at time zone 'Asia/Shanghai')::date)
-               or t.d_plan_end_time>:started or t.c_task_id in (select distinct on (ft.c_resource_id) ft.c_task_id from t_aps_task_schedule_task ft join t_aps_version_schedule_version fv on fv.c_schedule_version_id=ft.c_schedule_version_id where fv.c_schedule_status='formal' and ft.d_plan_end_time<=:started order by ft.c_resource_id,ft.d_plan_end_time desc))
+               or t.d_plan_end_time>:started or t.c_task_id in (select distinct on (ft.c_resource_id) ft.c_task_id from v_aps_effective_schedule_task ft join t_aps_version_schedule_version fv on fv.c_schedule_version_id=ft.c_schedule_version_id where fv.c_schedule_status='formal' and ft.d_plan_end_time<=:started
+                   and ft.c_task_status <> 'cancelled' and (ft.c_task_status <> 'paused' or ft.b_frozen)
+                   order by ft.c_resource_id,ft.d_plan_end_time desc))
     """), {'started': started, 'orders':requested_order_ids if source_version_id else []}).mappings().all()
     workshops = process_workshops(db)
 
     def solve_tasks(excluded):
-        formal = [row for row in formal_rows if row['c_task_id'] not in excluded]
+        formal = [row for row in formal_rows if row['c_task_id'] not in excluded and occupies_plan_capacity(row)]
         snapshot = build_planning_snapshot(process_workshops=workshops, data_baseline_id=baseline,
             rule_version_id=rule_version_id, tasks=normalized, resources=resource_rows,
             formal_occupancy=formal, allow_empty=True)
-        result = UnifiedCPSATSolver(db, started, planning_horizon, max_time_seconds=60, workers=8).solve(snapshot, scenario_policy('primary'))
+        result = UnifiedCPSATSolver(db, started, planning_horizon, max_time_seconds=60, workers=8, grade_order=grade_order(rule_snapshot)).solve(snapshot, scenario_policy('primary'))
         return snapshot, formal, result
 
     snapshot, formal_occupancy, result = solve_tasks(set(replaced))
@@ -152,6 +158,7 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
         snapshot, formal_occupancy, result = solve_tasks(set(replaced))
     input_summary = {
         'scenario': 'primary',
+        'ruleSnapshot': rule_snapshot,
         'snapshotId': snapshot.snapshot_id,
         'taskCount': len(snapshot.tasks),
         'orderCount': order_count,
@@ -211,7 +218,7 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
                    || coalesce(cast(:tooling as jsonb)->t.c_task_id,'{}'::jsonb)
                    || jsonb_build_object('executionSourceTaskIds',
                      coalesce(t.j_schedule_details->'executionSourceTaskIds','[]'::jsonb) || to_jsonb(t.c_task_id::text))
-            from t_aps_task_schedule_task t
+            from v_aps_effective_schedule_task t
             join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
             where v.c_schedule_status='formal' and not (t.c_task_id=any(:replaced))"""), {
             'prefix': new_id('carry')[:16], 'version': version_id, 'replaced': replaced,
@@ -226,6 +233,28 @@ def _run_schedule_unified(db, *, order_ids, rule_version_id, created_by, started
 
     attach_run_issues(db, [c for c in conflicts if c not in result.warnings and not c.get('configIssues')], operations,
                       order_snapshot, resource_rows, formal_occupancy)
+    capacity_issues=[issue for issue in conflicts if issue.get('code') in
+                     ('HARD_CONSTRAINT_INFEASIBLE','OUTSOURCE_PLAN_INFEASIBLE')]
+    if capacity_issues:
+        from app.scheduling.constraint_model import ConstraintService
+        from app.services.schedule_visibility import visible_tasks
+        catalog=ConstraintService(db,started,planning_horizon)
+        resources={r['c_resource_id'] for op in operations for r in
+                   catalog.candidate_resources(op,op.get('product_id'),resource_rows)}
+        cte,params,_=visible_tasks(db,created_by,current_formal=True)
+        occupied_ids = [row['c_task_id'] for row in formal_occupancy]
+        spans=db.execute(text(cte+""" select t.c_task_id as "taskId",r.c_resource_code as device,r.c_workshop_code as workshop,
+                t.d_plan_start_time as start,t.d_plan_end_time as "end"
+            from visible_tasks t join t_aps_version_schedule_version v using(c_schedule_version_id)
+            join t_res_base_resource r using(c_resource_id) where v.c_schedule_status='formal'
+            and t.c_task_id=any(:occupied) and t.c_resource_id=any(:resources)
+            and t.d_plan_end_time>:start and t.d_plan_start_time<:finish
+            order by t.d_plan_start_time,r.c_resource_code"""),
+            {**params,'occupied':occupied_ids,'resources':sorted(resources),'start':started,'finish':started+timedelta(minutes=planning_horizon)}).mappings()
+        periods=[{**row,'start':row['start'].isoformat(),'end':row['end'].isoformat()} for row in spans]
+        for conflict in capacity_issues:
+            for issue in conflict.get('configIssues',[]):
+                issue['occupiedPeriods']=periods
     pending = [oid for oid in requested_order_ids if oid not in scheduled_order_ids and oid not in retained]
     persist_deadline_risks(db, version_id)
     for conflict in conflicts:
@@ -298,13 +327,28 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
     version_id = new_id('cand')
     batch_id = version_id
     if source_version_id:
-        order_ids, batch_id, rule_version_id = _batch_scope(db, source_version_id)
+        order_ids, batch_id, _ = _batch_scope(db, source_version_id)
     elif not order_ids:
         raise HTTPException(422, detail={'code':'ORDER_IDS_REQUIRED','message':'至少选择一条待排产订单'})
+    active_rule = scheduling_rule(db, rule_version_id)
+    rule_version_id = active_rule['c_rule_version_id']
     # Two concurrent runs may select the same orders in opposite UI order.
     # Lock their order routes consistently before materializing any steps.
     db.execute(text("""select c_order_id from t_ord_base_production_order where c_order_id=any(:ids)
         order by c_order_id for update"""), {'ids':order_ids}).all()
+    from app.api.orders import _order_scope_allowed
+    selection = db.execute(text("""select c_order_id,c_order_no,c_customer_id,c_order_status,b_source_excluded,b_locked,j_route_snapshot->>'erpBusinessStatus' as erp_status from t_ord_base_production_order
+        where c_order_id=any(:ids)"""), {'ids':order_ids}).mappings().all()
+    if any(not _order_scope_allowed(db, created_by, row, permission_code='SCHEDULE_RUN', action='write') for row in selection):
+        raise HTTPException(403, detail={'code':'DATA_SCOPE_DENIED','message':'所选订单超出当前账号的排程范围'})
+    terminal = {'已完工', '完工', '结案', '结算'}
+    if any(row['erp_status'] in terminal for row in selection):
+        valid = {row['c_order_id'] for row in selection if row['erp_status'] not in terminal
+                 and row['b_locked'] and not row['b_source_excluded']
+                 and (source_version_id or row['c_order_status'] not in
+                      ('scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded'))}
+        raise HTTPException(409, detail={'code':'CANDIDATE_ORDERS_CHANGED','message':'选单状态已更新',
+            'remainingOrderIds':[oid for oid in order_ids if oid in valid]})
     if pending_only and not source_version_id:
         # Another workstation can finish a preview while this request waits for the order locks.
         previewed = db.execute(text(f"""select o.c_order_id from t_ord_base_production_order o
@@ -351,9 +395,8 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
             'material': order['c_material_ready_status'],
         })
         state = order['c_order_status']
-        if state == 'completed' and existing:
-            retained.add(oid)
-            continue
+        if any(is_plan_paused(task) for task in existing):
+            conflicts.append({'orderId':oid,'code':'ORDER_TASKS_PAUSED','reason':'本单有已暂停工序，请先在滚动计划中恢复'}); continue
         if (order['b_source_excluded'] or state in ('completed','cancelled','source_excluded')
                 or (state in ('scheduled','dispatched','partially_dispatched','running') and not existing)):
             conflicts.append({'orderId':oid,'code':'ORDER_STATE_BLOCKED','reason':'订单当前状态不允许排产'}); continue
@@ -369,7 +412,7 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
         processes = effective_order_steps(db, oid, order_policies.get(oid), materialize=True)
         if not processes:
             route_id = (order_policies.get(oid) or {}).get('route')
-            issue = missing_route_issue(route_id)
+            issue = missing_route_issue(route_id, order['c_product_id'])
             conflicts.append({'orderId': oid, 'reason': issue['message'], 'code': issue['code'],
                               'editableRouteId': route_id})
             continue
@@ -477,5 +520,5 @@ def run_schedule(db: Session, order_ids: list[str], rule_version_id: str, algori
         operations=operations, resource_rows=resource_rows,
         order_count=order_count, order_snapshot=order_snapshot,
         conflicts=conflicts, batch_id=batch_id, source_version_id=source_version_id,
-        replaceable=replaceable, retained=retained,
+        replaceable=replaceable, retained=retained, rule_snapshot=active_rule['j_rule_snapshot'],
     )

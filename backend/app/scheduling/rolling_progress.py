@@ -14,8 +14,10 @@ def inherited_details(row):
 
 
 def can_split_reported(row):
+    if row.get('dispatch_status') not in (None, 'success'):
+        return False
     state = row.get('c_task_status')
-    if state not in ('dispatched','running','in_progress') or row.get('explicit_completion'):
+    if state not in ('dispatched','running','in_progress'):
         return False
     if row.get('b_frozen'):
         reason = row.get('c_freeze_reason')

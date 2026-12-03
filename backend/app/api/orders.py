@@ -54,9 +54,10 @@ def _active_route(product_id: str, db: Session):
     product=_product_row(product_id, db)
     if not product: return None
     return db.execute(text('''select r.c_route_id,r.c_route_code,r.c_route_version,r.j_route_data
-        from t_mst_route_process_route r where r.c_route_status='active'
-          and (r.c_product_id=:id or r.c_product_id=:code)
-        order by r.c_route_version desc limit 1'''), {'id':product['c_product_id'],'code':product['c_product_code']}).mappings().first()
+        from t_mst_route_process_route r left join t_mst_product_schedule_route m
+        on m.c_route_id=r.c_route_id and m.c_product_id in (:id,:code)
+        where r.c_route_status='active' and (r.c_product_id in (:id,:code) or m.c_product_id is not null)
+        order by (m.c_product_id is not null) desc,r.c_route_version desc limit 1'''), {'id':product['c_product_id'],'code':product['c_product_code']}).mappings().first()
 
 def _active_route_code(product_id: str, db: Session) -> str | None:
     route=_active_route(product_id, db)
@@ -90,7 +91,7 @@ def _require_order_scope(db: Session, user_id: str, order: dict, *, permission_c
         raise HTTPException(status_code=403, detail={'code': 'DATA_SCOPE_DENIED', 'message': '当前用户无权访问该订单'})
 
 
-def _require_material_exception_scope(db: Session, user_id: str, order: dict) -> None:
+def _require_order_lock_scope(db: Session, user_id: str, order: dict) -> None:
     _require_order_scope(db, user_id, order)
     _require_order_scope(db, user_id, order, permission_code='ORDER_LOCK', action='write')
 
@@ -120,6 +121,18 @@ def material_readiness_preview(product_id: str, quantity: float = Query(..., gt=
         # inventory information.
         raise HTTPException(status_code=403, detail={'code': 'DATA_SCOPE_CONTEXT_REQUIRED', 'message': '请提供订单范围后预览物料齐套'})
     return _material_readiness_for_product(product_id, quantity, db, route_code)
+
+@router.get('/{order_id}/source-status')
+def order_source_status(order_id: str, db: Session=Depends(get_db),
+                        user=Depends(require_permission('ORDER_POOL_VIEW',action='read'))):
+    order=db.execute(text("""select c_order_id,c_customer_id,c_order_no,
+            j_route_snapshot->>'erpBusinessStatus' as status,d_source_update_time
+        from t_ord_base_production_order where c_order_id=:id"""),{'id':order_id}).mappings().first()
+    if not order or not _order_scope_allowed(db,user['sub'],order):
+        raise HTTPException(404, detail={'code':'ORDER_NOT_FOUND','message':'无法查看此订单'})
+    return {'orderId':order_id,'orderNo':order['c_order_no'],'status':order['status'],
+            'sourceUpdatedAt':order['d_source_update_time']}
+
 
 @router.get('/{order_id}/material-readiness', dependencies=[Depends(lock_plan_writer)])
 def material_readiness(order_id: str, db: Session = Depends(get_db), user=Depends(require_permission('ORDER_POOL_VIEW', action='read'))):
@@ -604,7 +617,7 @@ def material_exception(order_id: str, payload: dict, db: Session=Depends(get_db)
     row=db.execute(text("""select c_order_id,c_customer_id,c_material_ready_status,d_expected_arrival_time,b_locked
         from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1 for update"""),{'id':order_id}).mappings().first()
     if not row: raise HTTPException(404,detail={'code':'ORDER_NOT_FOUND','message':'订单不存在'})
-    _require_material_exception_scope(db, user['sub'], dict(row))
+    _require_order_lock_scope(db, user['sub'], dict(row))
     status='READY' if enabled else 'SHORTAGE'
     _save_material_exception(db, user['sub'], row, status=status, reason=reason, arrival=arrival,
                              lock_after=enabled and bool(payload.get('lockAfterException', False)))
@@ -625,7 +638,7 @@ def batch_material_exception(payload: dict, db: Session=Depends(get_db), user=De
     if len(rows) != len(order_ids):
         raise HTTPException(404, detail={'code':'ORDER_NOT_FOUND','message':'选中订单中有记录不存在，请刷新计划池'})
     for order in rows:
-        _require_material_exception_scope(db, user['sub'], dict(order))
+        _require_order_lock_scope(db, user['sub'], dict(order))
         if (not order['b_locked'] or order['b_source_excluded']
                 or order['c_order_status'] in ('source_excluded','completed','cancelled')):
             raise HTTPException(409, detail={'code':'ORDER_STATE_BLOCKED','message':'选中订单已解锁、已结束或已退出计划池，请刷新后重试',
@@ -641,28 +654,40 @@ def batch_material_exception(payload: dict, db: Session=Depends(get_db), user=De
     db.commit()
     return {'batchId':batch_id,'updatedOrderIds':updated,'alreadyReadyOrderIds':skipped}
 
-def _lock_pool_selection(db: Session, user_id: str, order_ids: list[str]) -> list[str]:
+def _set_pool_selection_lock(db: Session, user_id: str, order_ids: list[str], *, locked: bool) -> list[str]:
     selection = db.execute(text('''select c_order_id,c_customer_id,c_order_status,b_locked,b_source_excluded
         from t_ord_base_production_order where c_order_id=any(:ids) order by c_order_id for update'''),
         {'ids': order_ids}).mappings().all()
     if len(selection) != len(order_ids):
         raise HTTPException(404, detail={'code': 'ORDER_NOT_FOUND', 'message': '选中订单中有记录不存在，请刷新计划池'})
     for order in selection:
-        _require_order_scope(db, user_id, dict(order))
+        _require_order_lock_scope(db, user_id, dict(order))
         if (order['b_source_excluded'] or order['c_order_status'] == 'source_excluded' or
                 order['c_order_status'] in _EXECUTION_ORDER_STATUSES):
             raise HTTPException(409, detail={'code': 'ORDER_STATE_LOCKED', 'message': '部分选中订单已退出计划池或进入执行，请刷新后重试'})
-    pending = [row for row in selection if not row['b_locked']]
-    if not pending:
+    changed = [row for row in selection if row['b_locked'] != locked]
+    if not changed:
         return []
-    locked_ids = [row['c_order_id'] for row in pending]
-    db.execute(text("""update t_ord_base_production_order set b_locked=true,c_order_status='locked',
-        n_expected_version=n_expected_version+1,d_update_time=now() where c_order_id=any(:ids)"""), {'ids': locked_ids})
-    for order in pending:
-        order_id = order['c_order_id']
-        before = {'c_order_id': order_id, 'b_locked': False, 'c_order_status': order['c_order_status']}
-        _audit_order_lock(db, user_id, order_id, before, True, 'locked')
-    return locked_ids
+    changed_ids = [row['c_order_id'] for row in changed]
+    status = 'locked' if locked else 'pending_schedule'
+    db.execute(text("""update t_ord_base_production_order set b_locked=:locked,c_order_status=:status,
+        n_expected_version=n_expected_version+1,d_update_time=now() where c_order_id=any(:ids)"""),
+        {'ids': changed_ids, 'locked': locked, 'status': status})
+    for order in changed:
+        before = {key: order[key] for key in ('c_order_id','b_locked','c_order_status')}
+        _audit_order_lock(db, user_id, order['c_order_id'], before, locked, status)
+    return changed_ids
+
+
+@router.post('/unlock/batch', dependencies=[Depends(lock_plan_writer)])
+def batch_unlock_orders(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('ORDER_LOCK'))):
+    requested = payload.get('orderIds')
+    if not isinstance(requested, list) or not requested or any(not isinstance(oid, str) or not oid.strip() for oid in requested):
+        raise HTTPException(422, detail={'code':'ORDER_IDS_REQUIRED','message':'请选择要解锁的订单'})
+    order_ids = list(dict.fromkeys(oid.strip() for oid in requested))
+    changed = _set_pool_selection_lock(db, user['sub'], order_ids, locked=False)
+    db.commit()
+    return {'unlockedOrderIds': changed}
 
 
 @router.post('/pool-edit', dependencies=[Depends(lock_plan_writer)])
@@ -708,7 +733,7 @@ def edit_pool(payload: dict, db: Session=Depends(get_db), user=Depends(require_p
         changed += result.rowcount
         if result.rowcount:
             db.execute(text("insert into t_aud_log_operation_log (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_after_data,c_result_status) values (:log,:user,'POOL_EDIT','production_order',:id,cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':order_id,'after':json.dumps({'sequence':item.get('sequence',index),'urgent':bool(item.get('urgent',False))})})
-    locked_ids = _lock_pool_selection(db, user['sub'], lock_order_ids) if lock_order_ids else []
+    locked_ids = _set_pool_selection_lock(db, user['sub'], lock_order_ids, locked=True) if lock_order_ids else []
     db.commit(); return {'updated':changed,'total':len(items),'status':'saved','lockedOrderIds':locked_ids}
 
 def _normalize_specification(value: str | None) -> str | None:

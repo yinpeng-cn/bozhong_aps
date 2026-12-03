@@ -126,7 +126,7 @@
   }
   function renderShutdowns(){
     const q=state.query.toLowerCase();const rows=shutdownPlans.filter(x=>(!q||JSON.stringify(x).toLowerCase().includes(q))&&x.workshop===state.workshop);
-    $('shutdownBody').innerHTML=rows.map(x=>`<tr><td><div class="table-main">${escapeHtml(x.id)}</div></td><td>${escapeHtml(x.workshop)}</td><td>${escapeHtml(x.start)}</td><td>${escapeHtml(x.end)}</td><td>${escapeHtml(x.shifts)}</td><td>${escapeHtml(x.reason)}</td><td>${x.affected?`<span class="status-pill risk">${x.affected}条</span>`:'0条'}</td><td><span class="status-pill ${x.status==='已结束'?'closed':'pending'}">${escapeHtml(x.status)}</span></td><td><button class="link-btn" data-edit-stop="${x.id}">编辑</button><button class="link-btn" data-impact-stop="${x.id}">影响任务</button></td></tr>`).join('')||'<tr><td colspan="9">暂无匹配停产计划</td></tr>';
+    $('shutdownBody').innerHTML=rows.map(x=>`<tr><td><div class="table-main">${escapeHtml(x.id)}</div></td><td>${escapeHtml(x.workshop)}</td><td>${escapeHtml(x.start)}</td><td>${escapeHtml(x.end)}</td><td>${escapeHtml(x.shifts)}</td><td>${escapeHtml(x.reason)}</td><td>${x.affected?`<span class="status-pill risk">${x.affected}条</span>`:'0条'}</td><td><span class="status-pill ${x.status==='已结束'?'closed':'pending'}">${escapeHtml(shutdownLabels[x.status]||x.status)}</span></td><td><button class="link-btn" data-edit-stop="${x.id}">编辑</button><button class="link-btn" data-impact-stop="${x.id}">影响任务</button></td></tr>`).join('')||'<tr><td colspan="9">暂无匹配停产计划</td></tr>';
     $('calendarSearchMeta').textContent=`当前显示 ${rows.length} 条停产计划`;
   }
   function renderLogs(){
@@ -269,7 +269,7 @@
     const today=new Date().toISOString().slice(0,10);
     const x=item||{id:`STOP-${Date.now().toString().slice(-6)}`,workshop:state.workshop,start:`${today} 08:00`,end:`${today} 18:00`,shifts:'',reason:''};
     const toLocal=s=>s.replace(' ','T');
-    openModal(item?'编辑停产计划':'新增停产计划','仅维护车间级停产；设备维修、保养和故障请在“设备与能力”维护',item?'edit-stop':'add-stop',`<div class="form-grid"><div class="form-row"><label class="form-label"><em>*</em>计划编号</label><input class="form-control" id="stopCode" value="${escapeHtml(x.id)}" ${item?'readonly':''}></div><div class="form-row"><label class="form-label"><em>*</em>车间</label><select class="form-control" id="stopWorkshop">${workshops.map(w=>`<option ${w===x.workshop?'selected':''}>${escapeHtml(w)}</option>`).join('')}</select></div><div class="form-row"><label class="form-label"><em>*</em>开始时间</label><input class="form-control" id="stopStart" type="datetime-local" value="${toLocal(x.start)}"></div><div class="form-row"><label class="form-label"><em>*</em>结束时间</label><input class="form-control" id="stopEnd" type="datetime-local" value="${toLocal(x.end)}"></div><div class="form-row"><label class="form-label">影响班次</label><select class="form-control" id="stopShifts"><option ${x.shifts==='全部班次'?'selected':''}>全部班次</option><option>早班</option><option>中班</option><option>夜班</option><option>指定时间段</option></select></div><div class="form-row"><label class="form-label"><em>*</em>停产原因</label><input class="form-control" id="stopReason" value="${escapeHtml(x.reason)}"></div><div class="form-row full"><label class="form-label">备注</label><input class="form-control" id="stopRemark" value="保存前检查受影响排产任务"></div><div class="form-tip">停产计划优先于班次模板。若影响已排任务，系统展示任务清单和冲突，不静默删除或自动改排。</div></div>`,x.id);
+    openModal(item?'编辑停产计划':'新增停产计划','仅维护车间级停产；设备维修、保养和故障请在“设备与能力”维护',item?'edit-stop':'add-stop',`<div class="form-grid"><div class="form-row"><label class="form-label"><em>*</em>计划编号</label><input class="form-control" id="stopCode" value="${escapeHtml(x.id)}" ${item?'readonly':''}></div><div class="form-row"><label class="form-label"><em>*</em>车间</label><select class="form-control" id="stopWorkshop">${workshops.map(w=>`<option ${w===x.workshop?'selected':''}>${escapeHtml(w)}</option>`).join('')}</select></div><div class="form-row"><label class="form-label"><em>*</em>开始时间</label><input class="form-control" id="stopStart" type="datetime-local" value="${toLocal(x.start)}"></div><div class="form-row"><label class="form-label"><em>*</em>结束时间</label><input class="form-control" id="stopEnd" type="datetime-local" value="${toLocal(x.end)}"></div><div class="form-row"><label class="form-label">状态</label><select id="stopStatus" class="form-control"><option value="planned">已排定</option><option value="cancelled" ${x.status==='cancelled'?'selected':''}>已取消</option></select></div><div class="form-row"><label class="form-label">影响班次（按起止时间停产）</label><select class="form-control" id="stopShifts"><option ${x.shifts==='全部班次'?'selected':''}>全部班次</option><option>早班</option><option>中班</option><option>夜班</option><option>指定时间段</option></select></div><div class="form-row"><label class="form-label"><em>*</em>停产原因</label><input class="form-control" id="stopReason" value="${escapeHtml(x.reason)}"></div><div class="form-row full"><label class="form-label">备注</label><input class="form-control" id="stopRemark" value="保存前检查受影响排产任务"></div><div class="form-tip">停产计划优先于班次模板。若影响已排任务，系统展示任务清单和冲突，不静默删除或自动改排。</div></div>`,x.id);
   }
 
   function rangeDates(start,end){const out=[];if(!start||!end)return out;let d=new Date(start+'T00:00:00'),e=new Date(end+'T00:00:00');if(d>e)return out;while(d<=e&&out.length<366){out.push(dateKey(d));d.setDate(d.getDate()+1);}return out;}
@@ -326,9 +326,20 @@
       return {calendarId:`${state.workshop}-${key}`,workshopCode:state.workshop,calendarDate:key,
         workPeriods,workingDay,sourceUpdateTime,exception:{type:rule.type,label:rule.label,remark:rule.remark}};
     });
+    const ticket=window.BZEngineIssues?.capture('calendar',state.workshop);
     if(items.length) await window.BZApi.request('/integration/erp/calendar/sync',{method:'POST',body:JSON.stringify({batchId:`CAL-${Date.now()}`,items})});
+    if(items.length)window.BZEngineIssues?.saved(ticket);
   }
-  async function persistTemplates(){const isoLocal=v=>{const s=String(v||'');return s.includes('T')?`${s}:00+08:00`:`${s.replace(' ','T')}:00+08:00`;};await window.BZApi.request('/integration/calendar/templates',{method:'POST',body:JSON.stringify({shiftTemplates,shutdownPlans:shutdownPlans.map(x=>({...x,start:isoLocal(x.start),end:isoLocal(x.end)}))})});}
+  const shutdownLabels={planned:'已排定',pending:'已排定',approved:'已批准',active:'生效中',cancelled:'已取消',completed:'已结束'};
+  function factoryTime(value){
+    return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}).format(new Date(value));
+  }
+  async function saveTemplate(payload){
+    const subject=payload.shutdownPlans?.[0]?.workshop||payload.shiftTemplates?.[0]?.scope;
+    const ticket=window.BZEngineIssues?.capture('calendar',subject);
+    await window.BZApi.request('/integration/calendar/templates',{method:'POST',body:JSON.stringify(payload)});
+    await loadBackendCalendar();window.BZEngineIssues?.saved(ticket);
+  }
 
   async function handleConfirm(){
     if(state.modalAction==='batch-date'){
@@ -363,13 +374,13 @@
         deviceOvertime.push({workshop,resourceIds,start,end});
       }
       const next={id,name,scope:$('shiftScope').value,shifts,deviceOvertime,hours:Math.round(total/6)/10,overnight,effective:$('shiftEffective').value,active:$('shiftActive').value==='1'};
-      const idx=shiftTemplates.findIndex(x=>x.id===state.editingId||x.id===id);if(idx>=0)shiftTemplates[idx]=next;else shiftTemplates.push(next);
-      try{await persistTemplates(); await loadBackendCalendar();}catch(error){showToast(error.message||'班次模板保存失败');return;} closeModal();setPanel('shift');showToast('班次模板已保存');return;
+      try{await saveTemplate({shiftTemplates:[next]});}catch(error){showToast(error.message||'班次模板保存失败');return;} closeModal();setPanel('shift');showToast('班次模板已保存');return;
     }
     if(state.modalAction==='add-stop'||state.modalAction==='edit-stop'){
       const id=$('stopCode').value.trim(),start=$('stopStart').value,end=$('stopEnd').value,reason=$('stopReason').value.trim();if(!id||!start||!end||!reason){showToast('请填写完整停产计划');return;}if(new Date(end)<=new Date(start)){showToast('结束时间必须晚于开始时间');return;}
-      const next={id,workshop:$('stopWorkshop').value,start:start.replace('T',' '),end:end.replace('T',' '),shifts:$('stopShifts').value,reason,affected:2,status:'待生效'};const idx=shutdownPlans.findIndex(x=>x.id===state.editingId||x.id===id);if(idx>=0)shutdownPlans[idx]=next;else shutdownPlans.unshift(next);
-      const dkey=start.slice(0,10);if(!exceptions[next.workshop])exceptions[next.workshop]={};exceptions[next.workshop][dkey]={type:'stop',label:'停产计划',shifts:[`${next.shifts}停产`],remark:reason};try{await persistTemplates(); await refreshAuditLogs();}catch(error){showToast(error.message||'停产计划保存失败');return;} closeModal();setPanel('shutdown');showToast('停产计划已保存');return;
+      const next={id,workshop:$('stopWorkshop').value,start:start+':00+08:00',end:end+':00+08:00',
+        shifts:$('stopShifts').value,reason,status:$('stopStatus').value};
+      try{await saveTemplate({shutdownPlans:[next]});}catch(error){showToast(error.message||'停产计划保存失败');return;} closeModal();setPanel('shutdown');showToast('停产计划已保存');return;
     }
     closeModal();
   }
@@ -399,7 +410,8 @@
   document.querySelector('[data-open-shift]').addEventListener('click',()=>shiftModal(null));
   document.querySelector('[data-open-shutdown]').addEventListener('click',()=>stopModal(null));
   $('shiftTemplateBody').addEventListener('click',e=>{const id=e.target.closest('[data-edit-shift]')?.dataset.editShift;if(id)shiftModal(shiftTemplates.find(x=>x.id===id));const copy=e.target.closest('[data-copy-shift]')?.dataset.copyShift;if(copy){const src=shiftTemplates.find(x=>x.id===copy);if(src)shiftModal({...src,name:`${src.name}副本`,shifts:src.shifts.map(s=>({...s}))},true);}const remove=e.target.closest('[data-delete-shift]')?.dataset.deleteShift;if(remove){const item=shiftTemplates.find(x=>x.id===remove);if(item&&window.confirm(`确认删除班次模板“${item.name}（${item.id}）”吗？\n删除后，已引用该模板的历史日历记录不受影响。`)){window.BZApi.request(`/integration/calendar/templates/shift/${encodeURIComponent(item.id)}`,{method:'DELETE'}).then(async()=>{await loadBackendCalendar();renderShifts();showToast('班次模板已删除')}).catch(error=>showToast(error.message||'删除失败'));}}});
-  $('shutdownBody').addEventListener('click',e=>{const id=e.target.closest('[data-edit-stop]')?.dataset.editStop;if(id)stopModal(shutdownPlans.find(x=>x.id===id));const impact=e.target.closest('[data-impact-stop]')?.dataset.impactStop;if(impact){const x=shutdownPlans.find(p=>p.id===impact);openModal('受影响任务',impact,'impact',`<div class="date-range-display">${escapeHtml(x.reason)}：当前检测到 ${x.affected} 条已预排或已正式排产任务。</div><div class="form-tip" style="margin-top:12px">实际系统将列出工单、工序、设备和原时间窗，并提供跳转排产结果或纳入下一次滚动重排；不会自动删除计划。</div>`);}});
+  $('shutdownBody').addEventListener('click',e=>{const id=e.target.closest('[data-edit-stop]')?.dataset.editStop;if(id)stopModal(shutdownPlans.find(x=>x.id===id));const impact=e.target.closest('[data-impact-stop]')?.dataset.impactStop;if(impact){const x=shutdownPlans.find(p=>p.id===impact);openModal('当前可见的受影响任务',impact,'impact',
+      x.impacts.length?x.impacts.map(t=>`<p><b>${escapeHtml(t.order)}</b> · ${escapeHtml(t.device)} · ${escapeHtml(t.version)}（${t.status==='formal'?'正式':'候选'}）</p>`).join(''):'<p>当前可见计划中没有重叠任务。</p>');}});
   $('logTypeFilter').addEventListener('change',renderLogs);$('exportLogBtn').addEventListener('click',()=>exportCurrent(true));
   $('syncCalendarBtn').addEventListener('click',async()=>{try{await persistCalendarDates(Object.keys(currentExceptions()));await refreshAuditLogs();showToast('车间日历已同步至后端');}catch(error){showToast(error.message||'车间日历同步失败');}});
   $('refreshCalendarBtn').addEventListener('click',()=>{renderCurrent();showToast('车间日历数据已刷新');});
@@ -443,18 +455,19 @@
         const inherited=!blocked && template && (placeholder || ex.type==='normal' || (ex.simulated && ex.type!=='special'));
         if(inherited) periods=template.shifts;
         else if(placeholder || blocked) periods=[];
-        next[shop][date]={type:row.b_working_day===false&&ex.type!=='stop'?'holiday':(ex.type||'normal'),label:inherited?template.name:ex.label||(ex.simulated?'模拟日历 · 待现场确认':'后端日历'),shifts:periods.map(p=>`${p.name||'班次'} ${p.start||''}—${p.end||''}`),remark:inherited?`${template.scope} · ${template.name}`:ex.remark||ex.assumption||'',placeholder:placeholder&&!template?.shifts?.length};
-        // 日历页面和排产结果页共用同一份运行态规则。之前只更新了日历页
-        // 的 exceptions，结果页仍拿到空 defaults，导致时间轴变成 00:00—00:00。
+        const type=blocked?(ex.type==='stop'?'stop':'holiday'):(ex.type||'normal');
+        const label=inherited?template.name:ex.label||(ex.simulated?'模拟日历 · 待现场确认':'后端日历');
+        next[shop][date]={type,label,shifts:periods.map(p=>`${p.name||'班次'} ${p.start||''}—${p.end||''}`),remark:inherited?`${template.scope} · ${template.name}`:ex.remark||ex.assumption||'',placeholder:placeholder&&!template?.shifts?.length};
         const first=periods[0],last=periods[periods.length-1];
-        if(window.BZWorkshopCalendar?.setDateRule){
-          window.BZWorkshopCalendar.setDateRule(shop,date,{start:first?.start||'00:00',end:last?.end||'00:00',type:blocked?(ex.type||'stop'):(ex.type||'normal'),label:inherited?template.name:ex.label||(ex.simulated?'模拟日历 · 待现场确认':'后端日历'),available:!blocked&&periods.length>0,periods});
-        }
+        runtimeCalendar.setDateRule(shop,date,{
+          start:first?.start||'00:00',end:last?.end==='00:00'?'24:00':last?.end||'00:00',
+          type,label,available:!blocked&&periods.length>0,periods
+        });
       });
       exceptions=next;
       const names=Object.keys(next); if(names.length&&!state.workshop)state.workshop=names[0];
       shiftTemplates=templateRows;
-      shutdownPlans=(templates?.shutdownPlans||[]).map(x=>({...x,id:x.c_shutdown_id,workshop:x.c_workshop_code,start:String(x.d_start_time||'').replace('T',' ').slice(0,16),end:String(x.d_end_time||'').replace('T',' ').slice(0,16),shifts:x.c_shift_scope,reason:x.c_reason,status:x.c_status}));
+      shutdownPlans=(templates?.shutdownPlans||[]).map(x=>({...x,id:x.c_shutdown_id,workshop:x.c_workshop_code,start:factoryTime(x.d_start_time),end:factoryTime(x.d_end_time),shifts:x.c_shift_scope,reason:x.c_reason,status:x.c_status,affected:x.impacts.length,impacts:x.impacts}));
       await refreshAuditLogs(); renderCurrent(); window.dispatchEvent(new CustomEvent('bz:calendar-runtime-updated'));
     } catch(error){showToast(error.message||'车间日历加载失败');}
   }
@@ -462,11 +475,18 @@
   window.addEventListener('bz:login-success',loadBackendCalendar);
   window.addEventListener('bz:backend-refresh',loadBackendCalendar);
   if(window.localStorage.getItem('bz.accessToken')) loadBackendCalendar();
-  async function openWorkshop(code){
+  async function openWorkshop(code,date){
     if(code && !workshops.includes(code))await loadBackendCalendar();
     if(!$('calendar')?.classList.contains('show'))return false;
     if(code && !workshops.includes(code))throw new Error('未找到该车间日历，请重新校验');
     if(code){state.workshop=code;state.selected.clear();$('calendarWorkshopFilter').value=code;}
+    if(date){
+      const day=new Date(date);
+      if(Number.isFinite(day.getTime())){
+        const key=[day.getFullYear(),String(day.getMonth()+1).padStart(2,'0'),String(day.getDate()).padStart(2,'0')].join('-');
+        state.month=new Date(day.getFullYear(),day.getMonth(),1);state.selected=new Set([key]);
+      }
+    }
     setPanel('calendar');
     return true;
   }

@@ -36,12 +36,16 @@ class K3SyncDeadlineExceeded(K3Error):
 _FULL_SYNC_LOCK = threading.Lock()
 
 
-def _report_sync_failure(batch_id: str | None, message: str) -> None:
+def _aps_connection(aps_token: str | None) -> tuple[str, str]:
+    base = os.getenv('APS_BASE_URL', '').strip().rstrip('/') or 'http://127.0.0.1:8010'
+    return base, (aps_token or os.getenv('APS_TOKEN', '')).strip()
+
+
+def _report_sync_failure(batch_id: str | None, message: str, aps_token: str | None = None) -> None:
     """Best-effort immediate failure callback; the source must stay fail-closed."""
     batch = str(batch_id or '').strip()
-    base = os.getenv('APS_BASE_URL', '').strip().rstrip('/')
-    token = os.getenv('APS_TOKEN', '').strip()
-    if not batch or not base or not token:
+    base, token = _aps_connection(aps_token)
+    if not batch or not token:
         return
     try:
         requests.post(
@@ -411,7 +415,7 @@ def _optional_query(client: K3Client, form_id: str, fields: str, limit: int) -> 
         return []
 
 
-def _sales_demand_customers(client: K3Client, order_rows: list, limit: int) -> dict[str, tuple[str, str]]:
+def _sales_demand_customers(client: K3Client, order_rows: list) -> dict[str, tuple[str, str]]:
     """Resolve customers for production orders whose header has no FCustId.
 
     This K3 tenant stores the customer on the custom sales-demand document
@@ -422,7 +426,7 @@ def _sales_demand_customers(client: K3Client, order_rows: list, limit: int) -> d
     refs = {
         str(row[12]).strip()
         for row in order_rows
-        if isinstance(row, list) and len(row) > 12 and row[12]
+        if isinstance(row, list) and len(row) > 12 and not str(row[10] or "").strip() and row[12]
     }
     if not refs:
         return {}
@@ -431,27 +435,29 @@ def _sales_demand_customers(client: K3Client, order_rows: list, limit: int) -> d
         "K3_SALES_DEMAND_FIELDS",
         "FID,FBillNo,FCustId.FNumber,FCustId.FName",
     )
-    rows = _optional_query(client, form_id, fields, max(limit, len(refs) * 5))
     resolved: dict[str, tuple[str, str]] = {}
-    for row in rows:
-        if isinstance(row, list) and len(row) >= 4 and row[1] and row[2]:
-            resolved[str(row[1]).strip()] = (str(row[2]).strip(), str(row[3] or row[2]).strip())
-    # A recent demand document may fall outside the source query's top rows;
-    # fetch only the still-missing references by exact bill number.
-    for ref in refs - resolved.keys():
-        try:
-            exact = client.query(
-                form_id,
-                fields,
-                filters=[{"Left": "(", "FieldName": "FBillNo", "Compare": "67", "Value": ref, "Right": ")", "Logic": "0"}],
-                limit=1,
-            )
-        except K3SyncDeadlineExceeded:
-            raise
-        except Exception:
-            continue
-        if exact and isinstance(exact[0], list) and len(exact[0]) >= 4 and exact[0][2]:
-            resolved[ref] = (str(exact[0][2]).strip(), str(exact[0][3] or exact[0][2]).strip())
+    references = sorted(refs)
+    for start in range(0, len(references), 100):
+        group = set(references[start:start + 100])
+        numbers = ",".join("'" + ref.replace("'", "''") + "'" for ref in sorted(group))
+        offset = 0
+        last_page_end = None
+        while True:
+            rows = client.query(form_id, fields, f"FBillNo IN ({numbers})", limit=1000, start_row=offset)
+            if not rows:
+                break
+            for row in rows:
+                if not isinstance(row, list) or len(row) < 4 or str(row[1]).strip() not in group:
+                    raise K3Error('销售需求单查询返回了无效行，未更新计划池')
+                if row[2]:
+                    resolved.setdefault(str(row[1]).strip(), (str(row[2]).strip(), str(row[3] or row[2]).strip()))
+            if group.issubset(resolved):
+                break
+            page_end = rows[-1][:2]
+            if page_end == last_page_end:
+                raise K3Error('销售需求单分页未推进，未更新计划池')
+            last_page_end = page_end
+            offset += len(rows)
     return resolved
 
 
@@ -538,52 +544,79 @@ def production_order_rows(client: K3Client, order_from, order_until, *, page_siz
             return order_rows
 
 
-def terminal_order_updates(client: K3Client, order_from, order_until, source_time: str,
-                           active_order_ids: set[str] | None = None) -> list[dict]:
-    """Return status-only updates for rows removed by the active K3 filter."""
-    filters = f"{K3_MO_TYPE_QUANTITY_FILTER} AND FDate >= '{order_from}' AND FDate < '{order_until}'"
-    groups = {}
-    entry_ids = set()
-    page_size = 1000
-    start_row = 0
-    while True:
-        rows = client.query(
-            os.getenv("K3_FORM_MO", "PRD_MO"), "FID,FTreeEntity_FEntryId,FMaterialId.FNumber,FStatus",
-            filters, limit=page_size, start_row=start_row, order_by="FID DESC,FTreeEntity_FEntryId DESC",
-        )
-        for row in rows:
-            if not isinstance(row, list) or len(row) != 4 or not row[0] or not row[1] or not _mo_status(row[3]):
-                raise K3Error('生产订单状态查询缺少明细 ID 或业务状态 FStatus')
-            entry_id = (str(row[0]), str(row[1]))
-            if entry_id in entry_ids:
-                raise K3Error('生产订单状态分页返回重复明细，保留现有计划池')
-            entry_ids.add(entry_id)
-            if row[2]:
-                groups.setdefault(f'{row[0]}-{row[2]}', []).append(_mo_status(row[3]))
-        if not rows:
-            break
-        start_row += len(rows)
+def tracked_source_lines(aps_token=None):
+    base, token = _aps_connection(aps_token)
+    if not token:
+        raise K3Error('缺少 APS 登录令牌，无法核对既有订单行')
+    response = requests.get(f'{base}/api/v1/integration/erp/orders/source-lines',
+                            headers={'Authorization': f'Bearer {token}'}, timeout=(3, 30))
+    response.raise_for_status()
+    return response.json()['items']
 
-    # Repeated products share a legacy APS ID prefix. Only retire the terminal
-    # suffixes when the same batch includes every active sibling to refresh.
-    active_order_ids = active_order_ids or set()
-    updates = []
-    for order_id, statuses in groups.items():
-        terminal = [status for status in statuses if status in K3_MO_EXCLUDED_STATUSES]
-        if not terminal:
-            continue
-        active_count = len(statuses) - len(terminal)
-        if active_count and (order_id not in active_order_ids or any(
-            f'{order_id}-{number}' not in active_order_ids for number in range(2, active_count + 1)
-        )):
-            continue
-        for number, status in enumerate(terminal, start=active_count + 1):
-            updates.append({
-                'orderId': order_id if number == 1 else f'{order_id}-{number}',
-                'businessStatus': status,
-                'sourceUpdateTime': source_time,
-            })
-    return updates
+
+def resolve_order_lines(client, active, existing, source_time):
+    """Reuse APS identities only when the source line can be uniquely identified."""
+    by_key = {(str(r['sourceHeaderId']), str(r['sourceEntryId'])): r for r in existing if r['sourceEntryId']}
+    legacy = {}
+    for row in existing:
+        if not row['sourceEntryId']:
+            legacy.setdefault((row['sourceHeaderId'], row['productId']), []).append(row)
+    active_by_key = {(r['sourceHeaderId'], r['sourceEntryId']): r for r in active}
+    headers = {h for h, _ in active_by_key} | {r['sourceHeaderId'] for r in existing if r['tracked']}
+    if any(not h.isascii() or not h.isdecimal() for h in headers):
+        raise K3Error('源单头标识无效，无法核对订单行')
+    groups = {}
+    headers = sorted(headers)
+    seen = set()
+    for offset in range(0, len(headers), 100):
+        condition = 'FID IN (' + ','.join(headers[offset:offset+100]) + ')'
+        cursor = 0
+        while True:
+            page = client.query(os.getenv('K3_FORM_MO', 'PRD_MO'),
+                'FID,FTreeEntity_FEntryId,FMaterialId.FNumber,FStatus,FSaleOrderNo',
+                condition, limit=1000, start_row=cursor, order_by=K3_MO_ORDER_SORT)
+            if not page:
+                break
+            for header, entry, product, status, sale in page:
+                key = (str(header), str(entry))
+                if key in seen or not entry or not _mo_status(status):
+                    raise K3Error('生产订单状态明细重复或不完整')
+                seen.add(key)
+                groups.setdefault((str(header), str(product)), []).append((key, _mo_status(status), str(sale or '')))
+            cursor += len(page)
+    if active_by_key.keys() - seen:
+        raise K3Error('活单读取期间源明细已变化，请重新同步')
+    orders, updates = [], []
+    for group, lines in groups.items():
+        old = legacy.get(group, [])
+        unmatched = [line for line in lines if line[0] not in by_key]
+        unresolved = {r['orderId']: r for r in old}
+        for key, status, sale in unmatched:
+            candidates = [r for r in old if sale and r['salesOrderNo'] == sale]
+            if len(old) == len(unmatched) == 1:
+                match = old[0]
+            elif len(candidates) == 1 and sum(line[2] == sale for line in unmatched) == 1:
+                match = candidates[0]
+            else:
+                continue
+            by_key[key] = match
+            unresolved.pop(match['orderId'], None)
+        for row in unresolved.values():
+            updates.append({'orderId': row['orderId'], 'orderNo': row['orderNo'], 'membershipOnly': True,
+                            'identityReview': [line[0][1] for line in unmatched]})
+        for key, status, sale in lines:
+            previous = by_key.get(key)
+            if not previous and unresolved:
+                continue
+            active_row = active_by_key.get(key)
+            order_id = previous['orderId'] if previous else f'K3-{key[0]}-{key[1]}'
+            identity = {'sourceHeaderId':key[0], 'sourceEntryId':key[1], 'orderId':order_id,
+                        'businessStatus':status, 'sourceUpdateTime':source_time}
+            if active_row and status not in K3_MO_EXCLUDED_STATUSES:
+                orders.append({**active_row, **identity})
+            elif previous:
+                updates.append({**identity, 'statusOnly':True})
+    return orders, updates
 
 
 BOM_LOOKUP_FIELDS = "FID,FNumber,FMaterialId.FNumber"
@@ -689,7 +722,20 @@ def _read_product_catalogs(client, product_codes, route_form, route_by_product, 
             session.close()
 
 
-def build_payload(*, include_terminal_orders: bool = False) -> dict:
+def _products_for_order_refresh(orders, existing):
+    previous = {line['orderId']: line for line in existing}
+    needed = set()
+    for order in orders:
+        old = previous.get(order['orderId'])
+        if (not old or not old.get('hasProductMaster') or old['productId'] != order['productId']
+                or old.get('orderQuantity') is None
+                or Decimal(str(old['orderQuantity'])) != Decimal(str(order['orderQuantity']))):
+            needed.add(order['productId'])
+    return needed
+
+
+def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = False,
+                  aps_token: str | None = None) -> dict:
     started = datetime.now(ZoneInfo('Asia/Shanghai'))
     order_from = started.date() - timedelta(days=K3_MO_WINDOW_DAYS - 1)
     order_until = started.date() + timedelta(days=1)
@@ -698,7 +744,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
     now = started.astimezone(timezone.utc).isoformat()
     order_rows = production_order_rows(
         client, order_from, order_until,
-        page_size=max(1, max_rows) if include_terminal_orders else max(1, min(max_rows, 1000)),
+        page_size=max(1, max_rows) if include_terminal_orders else max(1, min(int(os.getenv("K3_MAX_ORDER_ROWS", "1000")), 1000)),
         complete=not include_terminal_orders,
     )
     dated_orders = []
@@ -708,7 +754,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
         order_time = _plan_time(row[2], 'FDate', required=True)
         if order_from <= datetime.fromisoformat(order_time).date() < order_until:
             dated_orders.append((row, order_time))
-    sales_demand_customers = _sales_demand_customers(client, [row for row, _ in dated_orders], max_rows * 5)
+    sales_demand_customers = _sales_demand_customers(client, [row for row, _ in dated_orders])
     sales_demand_form = os.getenv("K3_FORM_SALES_DEMAND", "ZC_SCBOS_SCXQD")
     products: dict[str, dict] = {}
     routes: list[dict] = []
@@ -776,6 +822,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
                 # A missing customer prevents importing new rows. Existing
                 # lines still count as present in the complete ERP window.
                 unmapped_lines.append((base_order_id, {
+                    "sourceHeaderId": str(fid), "sourceEntryId": str(row[17]),
                     "orderTime": order_time, "orderQuantity": float(source_quantity),
                     "billTypeCode": _mo_status(row[15]), "businessStatus": business_status,
                     "membershipOnly": True, "sourceUpdateTime": now,
@@ -801,7 +848,7 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
             # Keep the source identifiers themselves as the APS key.  FID is
             # included only to distinguish multiple product lines sharing one
             # production-order number; no transport prefix is added.
-            "orderId": order_id,
+            "orderId": order_id, "sourceHeaderId": str(fid), "sourceEntryId": str(row[17]),
             "orderNo": str(order_no),
             "orderTime": order_time,
             "orderLineNo": order_line_no,
@@ -831,9 +878,23 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
         line["orderId"] = base_order_id if occurrence == 0 else f"{base_order_id}-{occurrence + 1}"
         membership_only.append(line)
 
-    terminal_updates = terminal_order_updates(
-        client, order_from, order_until, now, {row['orderId'] for row in orders}
-    ) if include_terminal_orders else []
+    existing = tracked_source_lines(aps_token)
+    resolved, terminal_updates = resolve_order_lines(client, orders + membership_only, existing, now)
+    membership_only = [row for row in resolved if row.get('membershipOnly')]
+    orders = [row for row in resolved if not row.get('membershipOnly')]
+
+    if orders_only:
+        # Always return the complete order window and explicit terminal updates.
+        # Only new lines, changed quantities/products or missing product masters
+        # need BOM/route detail reads during a manual order-pool refresh.
+        pool_entities = {'customers': list(customers.values()), 'orders': orders + membership_only + terminal_updates}
+        needed = _products_for_order_refresh(orders, existing)
+        products = {code: product for code, product in products.items() if code in needed}
+        pool_snapshot = {'sourceUpdatedAt': now, 'ordersComplete': True, 'entities': pool_entities,
+                         'sourceDiagnostics': {'scope': 'orders', 'catalogProducts': len(products),
+                                               'terminalUpdates': len(terminal_updates)}}
+        if not products:
+            return pool_snapshot
 
     # ENG_Route is the K3 manufacturing route master.  Query it once and
     # load the detailed route only for products represented by current orders.
@@ -943,6 +1004,12 @@ def build_payload(*, include_terminal_orders: bool = False) -> dict:
         if key in seen_route_codes:
             route["routeCode"] = f'{route["routeCode"]}-{route["productId"]}'
         seen_route_codes.add((str(route["routeCode"]), str(route["routeVersion"])))
+    if orders_only:
+        pool_entities.update(products=list(products.values()), routes=routes,
+                             resources=list(resource_rows.values()), materialReadiness=readiness,
+                             materialInventory=list(material_rows.values()))
+        return pool_snapshot
+
     # Optional K3 master forms can be enabled without changing the flow.  The
     # adapter intentionally returns an empty entity when a form is absent or
     # unauthorized; Node-RED still records the successful source response and
@@ -1020,8 +1087,9 @@ class Handler(BaseHTTPRequestHandler):
         if not _source_request_authorized(self.headers.get("Authorization")):
             self.send_error(401, "Node-RED source token required")
             return
+        aps_token = self.headers.get('X-APS-Token')
         if not _FULL_SYNC_LOCK.acquire(blocking=False):
-            _report_sync_failure(self.headers.get('X-APS-Sync-Batch'), 'K3 全量同步正在运行，请稍后重试')
+            _report_sync_failure(self.headers.get('X-APS-Sync-Batch'), 'K3 全量同步正在运行，请稍后重试', aps_token)
             body = json.dumps({"error": "K3 全量同步正在运行，请稍后重试"}, ensure_ascii=False).encode()
             self.send_response(409)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1030,7 +1098,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         try:
-            payload = build_payload(include_terminal_orders=path.endswith("/incremental"))
+            incremental = path.endswith("/incremental")
+            payload = build_payload(include_terminal_orders=incremental,
+                                    orders_only=not incremental and self.headers.get('X-APS-Sync-Scope') == 'orders',
+                                    aps_token=aps_token)
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1038,7 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except Exception as exc:  # do not expose credentials or response bodies
-            _report_sync_failure(self.headers.get('X-APS-Sync-Batch'), str(exc))
+            _report_sync_failure(self.headers.get('X-APS-Sync-Batch'), str(exc), aps_token)
             body = json.dumps({"error": str(exc)}).encode()
             self.send_response(502)
             self.send_header("Content-Type", "application/json")

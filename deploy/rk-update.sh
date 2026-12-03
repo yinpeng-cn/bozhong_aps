@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Upgrade the existing RK installation from v1.0.1 to v1.0.2.
+# Upgrade the existing RK installation from v1.0.2 to v1.0.3.
 app_root=/opt/bozhong-aps
 current="$app_root/current"
 backups="$app_root/backups"
-last_backup="$backups/rk-update-v1.0.2-last"
 flow_file=/var/lib/bozhong-aps/node-red/flows.json
-source_version=v1.0.1
-target_version=v1.0.2
-original_release_commit=4fc66ee374e3470c7479ac73bfeda50a34b9f4cd
+source_version=v1.0.2
+target_version=v1.0.3
+last_backup="$backups/rk-update-$target_version-last"
+source_release_commit=291ef2057dbb41f52c3873c27bc58ab409f0152f
+backend_env=/etc/bozhong-aps/backend.env
+migration=backend/sql/050_erp_order_line_status.sql
 flow_template=backend/integrations/node-red/aps_production_sync_flow.json
 manual_flow_template=backend/integrations/node-red/k3cloud_to_aps_sequential_flow.json
 services=(bozhong-backend bozhong-k3-adapter bozhong-nodered)
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 usage() {
-    printf '%s\n' '用法：sudo bash deploy/rk-update.sh v1.0.2 [--flow-file /绝对路径/flows.json]'
+    printf '用法：sudo bash deploy/rk-update.sh %s [--flow-file /绝对路径/flows.json]\n' "$target_version"
     printf '%s\n' '回退：sudo bash deploy/rk-update.sh --rollback'
 }
 
@@ -58,7 +60,7 @@ import sys
 live, before, after, output = (Path(path) for path in sys.argv[1:5])
 installed = Path(sys.argv[5]) if sys.argv[5] else None
 managed = ('aps-source-request', 'aps-source-retry-router', 'aps-normalize', 'aps-aps-retry-router',
-           'k3-source-config', 'k3-prepare', 'k3-next')
+           'k3-source-config', 'k3-prepare', 'k3-next', 'k3-http-ack')
 
 def read(path):
     document = json.loads(path.read_text(encoding="utf-8"))
@@ -114,6 +116,46 @@ nodes = []
 for template in templates:
     nodes.extend(json.loads(check_output(['git', '-C', repo, 'show', f'{revision}:{template}'])))
 Path(output).write_text(json.dumps(nodes, ensure_ascii=False), encoding='utf-8')
+PY
+}
+
+upgrade_database() {
+    systemd-run --quiet --wait --pipe --collect --property="EnvironmentFile=$backend_env" \
+        /usr/bin/python3 - "$backup" "$release/$migration" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+
+backup, migration = map(Path, sys.argv[1:])
+url = urlsplit(os.environ.get('DATABASE_URL', ''))
+if url.scheme.split('+', 1)[0] not in ('postgres', 'postgresql') or not url.path.strip('/'):
+    sys.exit('后端服务配置中缺少有效的 PostgreSQL DATABASE_URL。')
+query = dict(parse_qsl(url.query, keep_blank_values=True))
+environment = os.environ.copy()
+password = query.pop('password', None)
+if password is None and url.password is not None:
+    password = unquote(url.password)
+if password is not None:
+    environment['PGPASSWORD'] = password
+ssl_password = query.pop('sslpassword', None)
+if ssl_password is not None:
+    environment['PGSSLPASSWORD'] = ssl_password
+authority = url.netloc.rsplit('@', 1)[-1]
+if url.username is not None:
+    authority = url.netloc.rsplit('@', 1)[0].split(':', 1)[0] + '@' + authority
+dsn = f'postgresql://{authority}{url.path}'
+if query:
+    dsn += '?' + urlencode(query)
+os.umask(0o077)
+temporary_dump = backup / 'database.dump.partial'
+database = ['--no-password', '--dbname', dsn]
+if subprocess.run(['pg_dump', *database, '--format=custom', '--file', str(temporary_dump)], env=environment).returncode:
+    sys.exit('数据库备份失败，迁移未执行。')
+temporary_dump.rename(backup / 'database.dump')
+if subprocess.run(['psql', '-X', *database, '--set', 'ON_ERROR_STOP=1', '--file', str(migration)], env=environment).returncode:
+    sys.exit('数据库迁移 050 执行失败。')
 PY
 }
 
@@ -200,18 +242,19 @@ main() {
         return
     fi
 
-    for command in git tar; do
+    for command in git tar systemd-run pg_dump psql; do
         command -v "$command" >/dev/null || fail "缺少命令：$command"
     done
     revision=$(git -C "$repo" rev-parse --verify "${target_version}^{commit}") ||
         fail "请先在克隆目录获取 Git 标签 $target_version。"
-    git -C "$repo" merge-base --is-ancestor "$original_release_commit" "$revision" ||
-        fail "Git 标签 $target_version 的提交不属于 v1.0.2 发布历史。"
+    git -C "$repo" merge-base --is-ancestor "$source_release_commit" "$revision" ||
+        fail "Git 标签 $target_version 的提交不属于 $source_version 发布历史。"
     if [[ -f "$current/.bozhong-release" && "$(<"$current/.bozhong-release")" == "$revision" ]]; then
         check_services || fail '已安装目标版本，但服务健康检查失败。'
         printf '当前已是 %s，服务正常。\n' "$target_version"
         return
     fi
+    [[ -f "$backend_env" ]] || fail "未找到现有后端服务配置：$backend_env"
     [[ -f "$flow_file" && ! -L "$flow_file" ]] || fail "未找到 Node-RED 流程文件：$flow_file。流程文件不同可用 --flow-file 指定。"
     check_services || fail '现有服务健康检查失败，升级尚未开始。'
     stamp=$(date +%Y%m%d-%H%M%S)
@@ -234,7 +277,7 @@ main() {
     cp -a -- "$flow_file" "$backup/old-flows.json"
     prepare_flow "$backup/old-flows.json" "$backup/old-template.json" "$backup/new-template.json" "$backup/new-flows.json" "$installed_template"
     git -C "$repo" archive "$revision" | tar --no-same-owner -xf - -C "$release"
-    [[ -f "$release/backend/app/main.py" && -f "$release/frontend/index.html" ]] || fail '新版本不完整。'
+    [[ -f "$release/backend/app/main.py" && -f "$release/frontend/index.html" && -f "$release/$migration" ]] || fail '新版本不完整。'
     printf '%s\n' "$revision" > "$release/.bozhong-release"
     chown -R --reference="$(readlink -f -- "$current")" -- "$release"
     chmod --reference="$(readlink -f -- "$current")" -- "$release"
@@ -247,6 +290,8 @@ main() {
     trap 'exit 143' TERM
     systemctl stop "${services[@]}"
     cmp -s -- "$flow_file" "$backup/old-flows.json" || fail '备份后 Node-RED 流程有变更，请重新运行升级。'
+    printf '%s\n' '正在备份数据库并执行迁移 050。'
+    upgrade_database || fail "数据库升级失败，请核对备份目录：$backup"
     mv -T -- "$current" "$backup/current"
     ln -s -- "$release" "$current"
     if ! cmp -s -- "$backup/old-flows.json" "$backup/new-flows.json"; then
