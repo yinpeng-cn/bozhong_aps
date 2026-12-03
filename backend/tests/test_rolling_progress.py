@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from app.api.scheduling import _default_rolling_tasks, _paused_predecessors, rolling_task_selection
+from app.api.scheduling import _default_rolling_tasks, _paused_predecessors, _rolling_order_groups, rolling_task_selection
 from app.scheduling.outsource_inputs import dispatch_blocks
 from app.scheduling.rolling_progress import can_split_reported, reported_prefix, inherited_details, split_tag
 from app.scheduling.version_validation import _verified_rolling_splits
@@ -82,6 +82,32 @@ def test_default_replan_combines_restored_and_scheduled_tasks():
     pending = {**scheduled, 'c_task_id':'restored', 'c_task_status':'pending_schedule', 'n_sequence_no':1,
                'c_resource_id':None, 'd_plan_start_time':None, 'd_plan_end_time':None}
     assert _default_rolling_tasks([pending, scheduled]) == ({'restored', 'scheduled'}, set())
+
+
+def test_replan_preview_groups_visible_tasks_only_from_routes_with_scheduling_work():
+    def step(task_id, order_id, order_no, sequence, state, product='P1'):
+        return {'c_task_id':task_id,'c_order_id':order_id,'c_order_no':order_no,'c_product_id':product,
+                'c_order_line_no':order_id,'n_sequence_no':sequence,'c_task_status':state,
+                'c_process_name':None,'c_process_code':f'OP{sequence}','n_plan_quantity':500}
+
+    before = step('before', 'one-line', 'MO-1', 1, 'paused')
+    after = step('after', 'one-line', 'MO-1', 2, 'pending_schedule')
+    downstream = step('downstream', 'one-line', 'MO-1', 3, 'paused')
+    sibling = step('sibling', 'one-sibling', 'MO-1', 1, 'planned', 'P2')
+    other = step('other', 'two-line', 'MO-2', 1, 'planned')
+    hidden = step('hidden', 'one-line', 'MO-1', 0, 'paused')
+    paused_order = step('paused-only', 'three-line', 'MO-3', 1, 'paused')
+    paused_sibling = step('paused-sibling', 'one-paused', 'MO-1', 1, 'paused')
+    scoped_pending = step('scoped-pending', 'four-line', 'MO-4', 1, 'pending_schedule')
+    scoped_paused = step('scoped-paused', 'four-line', 'MO-4', 2, 'paused')
+    selected = [other, after, sibling, scoped_pending]
+    paused = [paused_order, downstream, before, hidden, paused_sibling, scoped_paused]
+    visible_ids = {'before', 'after', 'downstream', 'sibling', 'other', 'paused-only', 'paused-sibling', 'scoped-paused'}
+    groups = _rolling_order_groups(selected, paused, visible_ids)
+    assert [group['orderNo'] for group in groups] == ['MO-1', 'MO-2']
+    assert [row['taskId'] for row in groups[0]['tasks']] == ['before', 'after', 'downstream', 'sibling']
+    assert groups[0]['tasks'][0]['processName'] == 'OP1'
+    assert _rolling_order_groups([], paused, visible_ids) == []
 
 
 def test_verified_split_retains_working_segments_and_single_event_source():

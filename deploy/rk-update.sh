@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Upgrade the existing RK installation from v1.0.2 to v1.0.3.
+# Upgrade the existing RK installation to the current v1.0.3 release.
 app_root=/opt/bozhong-aps
 current="$app_root/current"
 backups="$app_root/backups"
@@ -10,6 +10,7 @@ source_version=v1.0.2
 target_version=v1.0.3
 last_backup="$backups/rk-update-$target_version-last"
 source_release_commit=291ef2057dbb41f52c3873c27bc58ab409f0152f
+migration_release_commit=cf4b4d4fce9515eb93af74fb8c2066d66be2c38a
 backend_env=/etc/bozhong-aps/backend.env
 migration=backend/sql/050_erp_order_line_status.sql
 flow_template=backend/integrations/node-red/aps_production_sync_flow.json
@@ -119,16 +120,17 @@ Path(output).write_text(json.dumps(nodes, ensure_ascii=False), encoding='utf-8')
 PY
 }
 
-upgrade_database() {
+prepare_database() {
     systemd-run --quiet --wait --pipe --collect --property="EnvironmentFile=$backend_env" \
-        /usr/bin/python3 - "$backup" "$release/$migration" <<'PY'
+        /usr/bin/python3 - "$backup" "$1" <<'PY'
 import os
 from pathlib import Path
 import subprocess
 import sys
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
-backup, migration = map(Path, sys.argv[1:])
+backup = Path(sys.argv[1])
+migration = sys.argv[2]
 url = urlsplit(os.environ.get('DATABASE_URL', ''))
 if url.scheme.split('+', 1)[0] not in ('postgres', 'postgresql') or not url.path.strip('/'):
     sys.exit('后端服务配置中缺少有效的 PostgreSQL DATABASE_URL。')
@@ -154,7 +156,7 @@ database = ['--no-password', '--dbname', dsn]
 if subprocess.run(['pg_dump', *database, '--format=custom', '--file', str(temporary_dump)], env=environment).returncode:
     sys.exit('数据库备份失败，迁移未执行。')
 temporary_dump.rename(backup / 'database.dump')
-if subprocess.run(['psql', '-X', *database, '--set', 'ON_ERROR_STOP=1', '--file', str(migration)], env=environment).returncode:
+if migration and subprocess.run(['psql', '-X', *database, '--set', 'ON_ERROR_STOP=1', '--file', migration], env=environment).returncode:
     sys.exit('数据库迁移 050 执行失败。')
 PY
 }
@@ -194,7 +196,8 @@ rollback_on_error() {
 }
 
 main() {
-    local mode="${1:-}" command revision stamp installed_revision installed_template=
+    local mode="${1:-}" command revision stamp installed_revision installed_template= migration_path
+    local flow_base="$source_version"
     if [[ "$mode" == --help || "$mode" == -h ]]; then
         usage
         return
@@ -242,7 +245,7 @@ main() {
         return
     fi
 
-    for command in git tar systemd-run pg_dump psql; do
+    for command in git tar systemd-run pg_dump; do
         command -v "$command" >/dev/null || fail "缺少命令：$command"
     done
     revision=$(git -C "$repo" rev-parse --verify "${target_version}^{commit}") ||
@@ -264,16 +267,25 @@ main() {
     mkdir -- "$release"
     printf '%s\n' "$release" > "$backup/release-path"
     printf '%s\n' "$flow_file" > "$backup/flow-path"
-    write_flow_template "$source_version" "$backup/old-template.json"
-    write_flow_template "$revision" "$backup/new-template.json"
+    migration_path="$release/$migration"
     if [[ -f "$current/.bozhong-release" ]]; then
         installed_revision=$(<"$current/.bozhong-release")
         if [[ "$installed_revision" =~ ^[0-9a-f]{40}$ ]] &&
                 git -C "$repo" cat-file -e "${installed_revision}^{commit}" 2>/dev/null; then
-            installed_template="$backup/installed-template.json"
-            write_flow_template "$installed_revision" "$installed_template"
+            if git -C "$repo" merge-base --is-ancestor "$migration_release_commit" "$installed_revision"; then
+                flow_base="$installed_revision"
+                migration_path=
+            else
+                installed_template="$backup/installed-template.json"
+                write_flow_template "$installed_revision" "$installed_template"
+            fi
         fi
     fi
+    if [[ -n "$migration_path" ]]; then
+        command -v psql >/dev/null || fail '缺少命令：psql'
+    fi
+    write_flow_template "$flow_base" "$backup/old-template.json"
+    write_flow_template "$revision" "$backup/new-template.json"
     cp -a -- "$flow_file" "$backup/old-flows.json"
     prepare_flow "$backup/old-flows.json" "$backup/old-template.json" "$backup/new-template.json" "$backup/new-flows.json" "$installed_template"
     git -C "$repo" archive "$revision" | tar --no-same-owner -xf - -C "$release"
@@ -290,8 +302,12 @@ main() {
     trap 'exit 143' TERM
     systemctl stop "${services[@]}"
     cmp -s -- "$flow_file" "$backup/old-flows.json" || fail '备份后 Node-RED 流程有变更，请重新运行升级。'
-    printf '%s\n' '正在备份数据库并执行迁移 050。'
-    upgrade_database || fail "数据库升级失败，请核对备份目录：$backup"
+    if [[ -n "$migration_path" ]]; then
+        printf '%s\n' '正在备份数据库并执行迁移 050。'
+    else
+        printf '%s\n' '正在备份数据库。'
+    fi
+    prepare_database "$migration_path" || fail "数据库准备失败，请核对备份目录：$backup"
     mv -T -- "$current" "$backup/current"
     ln -s -- "$release" "$current"
     if ! cmp -s -- "$backup/old-flows.json" "$backup/new-flows.json"; then

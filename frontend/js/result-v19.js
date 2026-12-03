@@ -257,13 +257,14 @@
   function dialog(title,sub,html,confirm){
     ensureSurfaces();
     const panel=$('#v19Dialog'),body=$('#v19DialogBody'),cancel=$('#v19DialogCancel'),confirmButton=$('#v19DialogConfirm');
+    panel.classList.remove('rolling-orders-dialog');
     panel.classList.toggle('recalc-impact-dialog',title==='重算后续影响预览');
     panel.classList.toggle('mes-reports-dialog',title==='报工明细');
     $('#v19DialogTitle').textContent=title;$('#v19DialogSub').textContent=sub;
     body.innerHTML=html;body.scrollTop=0;
-    cancel.textContent='取消';cancel.onclick=closeSurface;
+    cancel.textContent='取消';cancel.onclick=closeSurface;cancel.disabled=false;
     confirmButton.textContent='确认并滚动重排';confirmButton.style.display=confirm?'':'none';
-    confirmButton.onclick=confirm||(()=>{});
+    confirmButton.onclick=confirm||(()=>{});confirmButton.disabled=false;
     $('#v19Mask').classList.add('show');panel.classList.add('show');
   }
   function minuteOf(text){const [h,m]=String(text||'00:00').split(':').map(Number);return h*60+(m||0)}
@@ -2153,9 +2154,8 @@
     actualStatusSaving=confirm.disabled=true;
     renderActual();
     try{
-      const result=await window.BZApi.batchTaskStatus({action,scheduleVersionId:source,taskIds:ids,remark});
-      closeSurface();selected.clear();actualVersionId='';
-      await window.BZBackendHydration?.refresh?.();
+      const result=await persistActualStatus(action,source,ids,remark);
+      closeSurface();
       const changed=result.items.length;
       toast(`已${label} ${changed} 条任务`+(pause?'':'，状态为待排产')+(hasCurrentActuals()?'':'，请刷新查看最新任务状态'));
     }catch(error){
@@ -2165,6 +2165,12 @@
       actualStatusSaving=confirm.disabled=false;
       renderActual();
     }
+  }
+  async function persistActualStatus(action,source,ids,remark=''){
+    const result=await window.BZApi.batchTaskStatus({action,scheduleVersionId:source,taskIds:ids,remark});
+    selected.clear();actualVersionId='';
+    await window.BZBackendHydration?.refresh?.();
+    return result;
   }
   function renderActual() {
     const rows = filteredActual(), body = $('#actualRows');
@@ -2233,32 +2239,99 @@
     try{
       const preview=await window.BZApi.replanRolling({...request,preview:true});
       if(!preview.affectedTaskCount){
-        toast(preview.pausedTaskCount?'当前没有可重排的未暂停任务，需要参排的任务可先恢复':'当前正式计划没有可重排的任务');
-        return;
+        toast(preview.pausedTaskCount?'当前没有可重排的任务，请在计划实绩对比中恢复需要排产的工序':'当前正式计划没有可重排的任务');
+      }else if(preview.orderGroups?.some(group=>group.tasks.some(task=>task.status==='paused'))){
+        showRollingOrders(request,preview);
+      }else{
+        showRollingPreview(request,preview);
       }
-      if(preview.pausedPredecessors?.length)showPausedPredecessors(request,preview);
-      else showRollingPreview(request,preview);
     }catch(error){
       if(error.status===409)await window.BZBackendHydration?.refresh?.();
       toast(error.message||'读取重排范围失败');
     }finally{rollingReplanBusy=false;updateActualSelection(filteredActual())}
   }
-  function showPausedPredecessors(request,preview){
-    const tasks=preview.pausedPredecessors;
-    const label=task=>[task.orderNo,task.processName,task.productId].filter(Boolean).join(' · ');
-    const html=tasks.length===1?
-      `<p class="v19-note">${esc(label(tasks[0]))}</p>`:
-      `<label class="rolling-predecessor-picker">暂停的前序任务
-        <select id="rollingPausedPredecessor">${tasks.map(task=>`<option value="${esc(task.taskId)}">${esc(label(task))}</option>`).join('')}</select>
-      </label>`;
-    dialog('前序工序已暂停','要前往暂停的前序任务查看并手动恢复吗？',html,()=>{
-      const taskId=$('#rollingPausedPredecessor')?.value||tasks[0].taskId;
-      locatePausedTask(taskId);
-    });
-    const cancel=$('#v19DialogCancel');
-    cancel.textContent='继续重排';cancel.onclick=()=>showRollingPreview(request,preview);
-    $('#v19DialogConfirm').textContent='前往该任务';
-    $('#rollingPausedPredecessor')?.focus();
+  function showRollingOrders(request,preview,view={}){
+    const groups=preview.orderGroups.map(group=>({...group,pausedCount:group.tasks.filter(task=>task.status==='paused').length}));
+    groups.sort((a,b)=>Number(b.pausedCount>0)-Number(a.pausedCount>0));
+    const expanded=view.expanded||new Set(groups.slice(0,1).map(group=>group.orderNo));
+    const actualById=new Map(actualTasks.map(task=>[task.id,task]));
+    const orders=groups.map(group=>{
+      const tasks=group.tasks.map(task=>{
+        const paused=task.status==='paused',actual=actualById.get(task.taskId);
+        const state=paused?'已暂停':task.status==='pending_schedule'?'待排产':'待重排';
+        const canResume=paused&&actual?.paused&&canManageActual(actual);
+        const reference=[task.productId,task.orderLineNo].filter(Boolean).join(' · ');
+        return `<li class="rolling-order-task" data-rolling-task="${esc(task.taskId)}">
+          <div><strong>${esc(task.processName||'工序待确认')}</strong>
+          ${reference?`<small>${esc(reference)}</small>`:''}</div>
+          <span class="rolling-order-state ${paused?'is-paused':''}">${state}</span>
+          <span class="rolling-order-quantity">${Number(task.remainingQuantity).toLocaleString()} 件</span>
+          <div class="rolling-order-actions">${paused?`
+            <button class="link blue" type="button" data-rolling-locate="${esc(task.taskId)}">定位</button>
+            ${canResume?`<button class="outline" type="button" data-rolling-resume="${esc(task.taskId)}" aria-label="恢复 ${esc(group.orderNo)} ${esc(task.processName||'工序')}">恢复</button>`:''}`:''}</div>
+        </li>`;
+      }).join('');
+      return `<details class="rolling-order-group" data-rolling-order="${esc(group.orderNo)}" ${expanded.has(group.orderNo)?'open':''}>
+        <summary><b>${esc(group.orderNo)}</b><span>${group.tasks.length} 项工序${group.pausedCount?` · ${group.pausedCount} 项暂停`:''}</span></summary>
+        <ul class="rolling-order-tasks">${tasks}</ul>
+      </details>`;
+    }).join('');
+    dialog(preview.pausedPredecessors?.length?'前序工序已暂停':'本次重排任务','展开订单查看工序，可恢复同一链路中已暂停的工序。',
+      `<div id="rollingOrderList"><p id="rollingReplanError" role="alert" ${view.error?'':'hidden'}>${esc(view.error||'')}</p>${orders}</div>`,
+      ()=>showRollingPreview(request,preview));
+    $('#v19Dialog').classList.add('rolling-orders-dialog');
+    $('#v19DialogConfirm').textContent='继续重排';
+    $('#v19DialogBody').scrollTop=view.scrollTop||0;
+    const panel=$('#rollingOrderList');
+    $$('[data-rolling-resume]',panel).forEach(button=>button.onclick=()=>resumeRollingTask(request,panel,button.dataset.rollingResume));
+    $$('[data-rolling-locate]',panel).forEach(button=>button.onclick=()=>locatePausedTask(button.dataset.rollingLocate));
+  }
+  async function resumeRollingTask(request,panel,taskId){
+    if(actualStatusSaving||rollingReplanBusy)return;
+    const controls=[...$$('button:not(:disabled)',panel),$('#v19DialogConfirm'),$('#v19DialogCancel')].filter(button=>!button.disabled);
+    const view={expanded:new Set($$('details[open]',panel).map(group=>group.dataset.rollingOrder)),scrollTop:$('#v19DialogBody').scrollTop};
+    const stillOpen=()=>$('#v19Dialog.show')&&$('#rollingOrderList')===panel;
+    const task=actualTasks.find(row=>row.id===taskId);
+    actualStatusSaving=true;
+    controls.forEach(control=>control.disabled=true);
+    updateActualSelection(filteredActual());
+    let nextRequest,nextPreview,restored=false;
+    try{
+      if(request.schedule_version_id===actualVersionId&&task?.paused&&canManageActual(task)){
+        try{
+          await persistActualStatus('resume',actualVersionId,[taskId]);
+          restored=true;
+        }catch(error){
+          if(error.status!==409)throw error;
+          view.error=error.message;
+          await window.BZBackendHydration?.refresh?.();
+        }
+      }else{
+        view.error='任务状态已更新，请核对后再恢复。';
+        await window.BZBackendHydration?.refresh?.();
+      }
+      if(!hasCurrentActuals())throw new Error('请刷新页面后查看最新排程任务。');
+      nextRequest={...request,schedule_version_id:actualVersionId};
+      nextPreview=await window.BZApi.replanRolling({...nextRequest,preview:true});
+    }catch(error){
+      view.error=error.message||'恢复任务失败';
+    }finally{
+      actualStatusSaving=false;
+      controls.forEach(control=>control.disabled=false);
+      renderActual();
+    }
+    if(restored)toast('已恢复 1 条任务，状态为待排产');
+    if(!stillOpen())return;
+    if(nextPreview){
+      if(nextPreview.orderGroups?.length)showRollingOrders(nextRequest,nextPreview,view);
+      else if(nextPreview.affectedTaskCount)showRollingPreview(nextRequest,nextPreview);
+      else{closeSurface();toast(view.error||'当前没有可重排的任务')}
+    }else{
+      const message=$('#rollingReplanError',panel);
+      message.textContent=view.error||'当前没有可重排的任务。';
+      message.hidden=false;
+      if(request.schedule_version_id!==actualVersionId)$('#v19DialogConfirm').disabled=true;
+    }
   }
   function locatePausedTask(taskId){
     closeSurface();

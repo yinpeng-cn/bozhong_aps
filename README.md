@@ -49,12 +49,12 @@ bash backend/integrations/node-red/run_local.sh
 在 RK 的仓库克隆目录执行以下命令。
 
 ```bash
-git fetch origin lj --tags
+git fetch origin lj refs/tags/v1.0.2:refs/tags/v1.0.2 +refs/tags/v1.0.3:refs/tags/v1.0.3
 git switch --detach v1.0.3
 sudo bash deploy/rk-update.sh v1.0.3
 ```
 
-脚本使用 `/etc/bozhong-aps/backend.env` 的数据库配置做备份，在切换代码前执行迁移 050，并更新现场 Node-RED 流程中的项目函数。客户环境配置和 Node-RED 凭据文件继续由原服务目录管理。备份目录会在运行时打印，其中的 `database.dump` 是迁移前的快照。
+脚本使用 `/etc/bozhong-aps/backend.env` 的数据库配置做备份。首次升级到 `v1.0.3` 时执行迁移 050，并更新新版本涉及的 Node-RED 项目函数。已经安装过 `v1.0.3` 的 RK 更新同版代码时跳过迁移 050。客户环境配置和 Node-RED 凭据文件继续由原服务目录管理。备份目录会在运行时打印，其中的 `database.dump` 是更新前的快照。
 
 用 `sudo bash deploy/rk-update.sh --rollback` 回退最近一次成功升级的程序和流程。数据库保留已执行的迁移和升级后的业务数据。
 

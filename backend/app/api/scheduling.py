@@ -87,6 +87,24 @@ def _paused_predecessors(rows, selected_rows):
                                                  row['n_sequence_no'], row['c_task_id']))
 
 
+def _rolling_order_groups(selected_rows, paused_rows, visible_ids):
+    rows = [row for row in selected_rows if row['c_task_id'] in visible_ids]
+    active_order_ids = {row['c_order_id'] for row in rows}
+    rows.extend(row for row in paused_rows if row['c_order_id'] in active_order_ids and row['c_task_id'] in visible_ids)
+    groups = {}
+    for row in sorted(rows, key=lambda row: (row['c_order_no'] or row['c_order_id'], row['c_product_id'] or '',
+                                             row['c_order_line_no'] or '', row['c_order_id'],
+                                             row['n_sequence_no'] or 0, row['c_task_id'])):
+        order_no = row['c_order_no'] or row['c_order_id']
+        groups.setdefault(order_no, {'orderNo':order_no, 'tasks':[]})['tasks'].append({
+            'taskId':row['c_task_id'], 'processName':row['c_process_name'] or row['c_process_code'],
+            'productId':row['c_product_id'], 'orderLineNo':row['c_order_line_no'],
+            'sequence':row['n_sequence_no'], 'status':row['c_task_status'],
+            'remainingQuantity':_rolling_remaining(row),
+        })
+    return list(groups.values())
+
+
 def rolling_task_selection(all_rows, requested_task_ids=None, allow_dispatched_ids=None):
     """Return movable rolling tasks while keeping protected work inherited."""
     rows = [dict(row) for row in all_rows]
@@ -778,7 +796,7 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
             , coalesce(bool_or(e.n_report_quantity > 0 and
                 coalesce(e.j_event_data->>'source','') <> 'aps-quantity-report'), false) as has_mes_report
             from t_mes_actual_execution e""")
-    all_rows=db.execute(text(f'''select t.*,o.c_order_no,o.n_order_quantity,o.c_order_status as _order_status,o.b_source_excluded as _source_excluded,o.c_customer_id,o.c_customer_grade_snapshot,o.b_urgent,o.c_product_id,o.c_specification,o.d_customer_due_time,o.d_expected_arrival_time,p.c_process_code,p.c_process_name,p.n_standard_duration,p.j_process_constraints as _constraints,op.n_sequence_no,op.n_planned_quantity,
+    all_rows=db.execute(text(f'''select t.*,o.c_order_no,o.c_order_line_no,o.n_order_quantity,o.c_order_status as _order_status,o.b_source_excluded as _source_excluded,o.c_customer_id,o.c_customer_grade_snapshot,o.b_urgent,o.c_product_id,o.c_specification,o.d_customer_due_time,o.d_expected_arrival_time,p.c_process_code,p.c_process_name,p.n_standard_duration,p.j_process_constraints as _constraints,op.n_sequence_no,op.n_planned_quantity,
         dispatch.c_status as dispatch_status,progress.actual_quantity,progress.report_event_count,progress.explicit_completion,progress.last_production_report_at,
         case when t.c_task_status='completed' then progress.last_production_report_at end as _actual_completion_at{extra_progress}
         from v_aps_effective_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
@@ -857,12 +875,16 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
             raise HTTPException(409, detail={'code':'ROLLING_PREVIEW_CHANGED','message':'所选任务或报工数据已变更，请重新查看重排范围'})
         if preview:
             qty = sum(_rolling_remaining(row) for row in selected_rows)
-            visible_predecessors = set(predecessor_ids)
-            if predecessor_ids:
+            paused_rows = [row for row in all_rows if row['c_task_status'] == 'paused'
+                           and row['c_order_id'] in selected_orders and _rolling_remaining(row) > 0]
+            visible_ids = selected_ids | {row['c_task_id'] for row in paused_rows}
+            if visible_ids:
                 cte, scope, restricted = visible_tasks(db, user['sub'], effective_only=True)
                 if restricted:
-                    visible_predecessors = set(db.execute(text(cte + ' select c_task_id from visible_tasks where c_task_id=any(:ids)'),
-                                                          {**scope,'ids':predecessor_ids}).scalars())
+                    visible_ids = set(db.execute(text(cte + ' select c_task_id from visible_tasks where c_task_id=any(:ids)'),
+                                                 {**scope,'ids':sorted(visible_ids)}).scalars())
+            order_groups = _rolling_order_groups(selected_rows, paused_rows, visible_ids)
+            displayed_ids = {task['taskId'] for group in order_groups for task in group['tasks']}
             return {'sourceVersionId':body.schedule_version_id,'sourceVersionNo':source['c_schedule_version_no'],
                     'selectedTaskCount':len(requested or selected_ids),'affectedTaskCount':len(selected_ids),
                     'affectedOrderCount':len(selected_orders),
@@ -870,7 +892,8 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
                     'pausedPredecessors':[
                         {'taskId':row['c_task_id'],'orderNo':row['c_order_no'],'productId':row['c_product_id'],
                          'processName':row['c_process_name'] or row['c_process_code']}
-                        for row in predecessors if row['c_task_id'] in visible_predecessors],
+                        for row in predecessors if row['c_task_id'] in displayed_ids],
+                    'orderGroups':order_groups,
                     'remainingQuantity':qty,'selectionToken':token,
                     'latestReportAt':max((row['last_production_report_at'] for row in all_rows
                                           if row['last_production_report_at']), default=None)}
