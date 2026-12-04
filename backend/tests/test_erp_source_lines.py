@@ -36,6 +36,29 @@ def test_cross_window_status_preserves_stable_sibling_ids():
     assert set(client.requests) == {'FID IN (101)'}
 
 
+def test_complete_snapshot_uses_seen_entries_and_rechecks_only_missing_tracked_headers():
+    client = Source([[101, 2, 'P', '6', 'SO']])
+    known = dict(previous('keep-id', '1'), sourceHeaderId='102')
+    active = [
+        {'sourceHeaderId': '102', 'sourceEntryId': '1', 'productId': 'P', 'businessStatus': '4'},
+        {'sourceHeaderId': '103', 'sourceEntryId': '5', 'productId': 'Q', 'businessStatus': '3'},
+    ]
+    orders, updates = adapter.resolve_order_lines(
+        client, active, [known, previous('closed-id', '2')], 'now')
+    assert [(r['orderId'], r['businessStatus']) for r in orders] == [('keep-id', '4'), ('K3-103-5', '3')]
+    assert [(r['orderId'], r['businessStatus']) for r in updates] == [('closed-id', '6')]
+    assert set(client.requests) == {'FID IN (101)'}
+
+
+def test_new_line_on_legacy_header_reuses_existing_identity():
+    client = Source([[101, 1, 'P', '4', 'SO']])
+    active = [{'sourceHeaderId': '101', 'sourceEntryId': '1', 'productId': 'P', 'businessStatus': '4'}]
+    orders, updates = adapter.resolve_order_lines(client, active, [previous('legacy')], 'now')
+    assert [r['orderId'] for r in orders] == ['legacy']
+    assert updates == []
+    assert set(client.requests) == {'FID IN (101)'}
+
+
 def test_ambiguous_old_rows_are_left_for_review():
     client = Source([[101,1,'P','5','SO'], [101,2,'P','3','SO']])
     orders, updates = adapter.resolve_order_lines(client,[],[previous('old-a'),previous('old-b')],'now')

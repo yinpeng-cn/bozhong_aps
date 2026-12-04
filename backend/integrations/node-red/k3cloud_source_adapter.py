@@ -562,12 +562,25 @@ def resolve_order_lines(client, active, existing, source_time):
         if not row['sourceEntryId']:
             legacy.setdefault((row['sourceHeaderId'], row['productId']), []).append(row)
     active_by_key = {(r['sourceHeaderId'], r['sourceEntryId']): r for r in active}
-    headers = {h for h, _ in active_by_key} | {r['sourceHeaderId'] for r in existing if r['tracked']}
-    if any(not h.isascii() or not h.isdecimal() for h in headers):
+    # The complete active snapshot already contains the current status and
+    # K3 entry ID. Reopen headers only for missing tracked entries or existing
+    # entries on an active document that need status or identity reconciliation.
+    active_headers = {h for h, _ in active_by_key}
+    check_headers = {
+        row['sourceHeaderId'] for row in existing
+        if (row['tracked'] or row['sourceHeaderId'] in active_headers)
+        and (row['sourceHeaderId'], row['sourceEntryId']) not in active_by_key
+    }
+    if any(not h.isascii() or not h.isdecimal() for h in active_headers | check_headers):
         raise K3Error('源单头标识无效，无法核对订单行')
     groups = {}
-    headers = sorted(headers)
     seen = set()
+    for key, row in active_by_key.items():
+        if key[0] not in check_headers:
+            groups.setdefault((key[0], row['productId']), []).append(
+                (key, _mo_status(row['businessStatus']), row.get('salesOrderNo') or ''))
+            seen.add(key)
+    headers = sorted(check_headers)
     for offset in range(0, len(headers), 100):
         condition = 'FID IN (' + ','.join(headers[offset:offset+100]) + ')'
         cursor = 0
@@ -579,7 +592,7 @@ def resolve_order_lines(client, active, existing, source_time):
                 break
             for header, entry, product, status, sale in page:
                 key = (str(header), str(entry))
-                if key in seen or not entry or not _mo_status(status):
+                if key in seen or key[0] not in check_headers or not entry or not _mo_status(status):
                     raise K3Error('生产订单状态明细重复或不完整')
                 seen.add(key)
                 groups.setdefault((str(header), str(product)), []).append((key, _mo_status(status), str(sale or '')))

@@ -310,7 +310,7 @@
       ...(lockStatus ? {lock_status: lockStatus} : {}),
       ...(lockStatus === 'locked' && stageStatus ? {stage_status: stageStatus} : {}),
       ...(lockStatus === 'locked' && materialGroup ? {material_group: materialGroup} : {}),
-      ...(search ? {search} : {})};
+      ...(search ? {search, search_mode: 'order_no_first'} : {})};
   }
 
   function poolFirstPage(query, session) {

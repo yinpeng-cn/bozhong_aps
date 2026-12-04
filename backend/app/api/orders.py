@@ -158,6 +158,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
                 page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                 order_ids: list[str] | None = Query(None),
                 sort: Literal['urgent_due_desc'] | None = None,
+                search_mode: Literal['contains', 'order_no_first'] = 'contains',
                 include_readiness: bool = Query(True, description='是否实时重算 BOM/库存齐套状态；路线关联只读场景可关闭'),
                 db: Session = Depends(get_db), user=Depends(require_permission('ORDER_POOL_VIEW', action='read'))):
     if include_readiness:
@@ -188,13 +189,26 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         else:
             scope_predicate = '1=0'
             where.append(scope_predicate)
+    search = (search or '').strip()
+    if search:
+        exact_order_no = 'lower(o.c_order_no)=lower(:order_no)'
+        # Resolve an exact number within the visible pool before applying tab
+        # filters, so changing tabs cannot switch to a different document.
+        if search_mode == 'order_no_first' and db.execute(text(f'''
+            select exists(select 1 from t_ord_base_production_order o
+                where {' and '.join(where)} and {exact_order_no})
+        '''), {**params, 'order_no': search}).scalar():
+            where.append(exact_order_no)
+            params['order_no'] = search
+        else:
+            where.append('''(o.c_order_no ilike :search or o.c_order_id ilike :search
+                or o.c_customer_id ilike :search or o.c_product_id ilike :search
+                or cu.c_customer_name ilike :search or p.c_product_name ilike :search
+                or o.c_sales_order_no ilike :search)''')
+            params['search'] = f'%{search}%'
     if order_ids:
         where.append('o.c_order_id=any(:order_ids)')
         params['order_ids'] = list(dict.fromkeys(order_ids))
-    if search:
-        # Search both source identifiers and the synchronized display names so
-        # users can find a Chinese customer/product without knowing its K3 code.
-        where.append('(o.c_order_no ilike :search or o.c_order_id ilike :search or o.c_customer_id ilike :search or o.c_product_id ilike :search or cu.c_customer_name ilike :search or p.c_product_name ilike :search or o.c_sales_order_no ilike :search)'); params['search'] = f'%{search}%'
     if grade: where.append("coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C')=:grade"); params['grade'] = grade
     if material_group and not include_readiness:
         where.append(_READY_MATERIAL if material_group == 'ready' else f'not ({_READY_MATERIAL})')
