@@ -270,7 +270,7 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
     entity rolls back the request. A repeated batch is idempotent; changing
     its payload returns 409. ordersComplete must only describe a full source read.
     """
-    from app.api.integration import sync_orders
+    from app.api.integration import merge_erp_orders
     entities=payload.get('entities')
     batch=str(payload.get('batchId') or '').strip()
     if not batch or not isinstance(entities,dict) or not isinstance(entities.get('orders'),list):
@@ -314,7 +314,7 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
         session=DeferredCommitSession(db)
         handlers=[('customers',sync_customers),('products',sync_products),('routes',sync_routes),
                   ('resources',sync_resources),('calendar',sync_calendar),('shiftTemplates',save_calendar_templates),
-                  ('orders',sync_orders),('materialInventory',sync_material_inventory),
+                  ('orders',merge_erp_orders),('materialInventory',sync_material_inventory),
                   ('materialReadiness',sync_material_readiness),('toolChangeover',sync_tool_changeover)]
         results={}
         for entity,handler in handlers:
@@ -322,8 +322,11 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
             if not items: continue
             request={'batchId':f'{batch}-{entity}','items':items}
             if entity=='shiftTemplates': request={'shiftTemplates':items}
-            if entity=='orders': request['sourceUpdatedAt'] = source.isoformat()
-            results[entity]=handler(request,db=session,user=user)
+            if entity=='orders':
+                request['sourceUpdatedAt'] = source.isoformat()
+                results[entity] = handler(request, session, snapshot_locked=True)
+            else:
+                results[entity] = handler(request, db=session, user=user)
         db.execute(text('''update t_ord_base_production_order o set
             c_material_ready_status=m.c_material_ready_status,d_expected_arrival_time=m.d_expected_arrival_time
             from pg_temp.erp_prior_materials m where o.c_order_id=m.c_order_id

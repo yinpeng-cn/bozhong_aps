@@ -155,27 +155,36 @@ def test_stale_rolling_candidate_recovers_only_original_selection(db):
     assert recovery()['reselectRolling']
 
 
-def test_order_pool_refresh_preserves_material_decisions_and_membership(db):
+@pytest.mark.parametrize('reuse_line', [False, True])
+def test_order_pool_refresh_preserves_material_decisions_and_membership(db, reuse_line):
     from app.api.integration_sync import full_sync
 
     key = uuid4().hex
     ids = [key+'a', key+'b']
+    new_id = key+'c'
     now = datetime.now(timezone.utc)
     for oid in ids:
         db.execute(text("""insert into t_ord_base_production_order
-            (c_order_id,c_order_no,c_customer_id,c_product_id,n_order_quantity,c_quantity_unit,
+            (c_order_id,c_order_no,c_order_line_no,c_customer_id,c_product_id,n_order_quantity,c_quantity_unit,
              c_material_ready_status,d_expected_arrival_time,d_source_update_time)
-            values(:id,:id,:key,:key,500,'件','SHORTAGE',:arrival,:previous)"""),
+            values(:id,:id,'1',:key,:key,500,'件','SHORTAGE',:arrival,:previous)"""),
                    {'id':oid,'key':key,'arrival':now,'previous':now-timedelta(days=1)})
     source = (now+timedelta(seconds=10)).isoformat()
+    active = {'orderId':ids[0],'orderNo':ids[0],'orderLineNo':'3','customerId':key,'productId':key,
+              'orderQuantity':600,'quantityUnit':'件','plannedFinishTime':source,
+              'materialReadyStatus':'UNKNOWN','sourceUpdateTime':source,'businessStatus':'3'}
+    new_line = '1' if reuse_line else '2'
+    new = {**active, 'orderId': new_id, 'orderLineNo': new_line, 'customerId': '',
+           'sourceHeaderId': key, 'sourceEntryId': '2'}
     payload = {'batchId':key,'syncScope':'orders','sourceUpdatedAt':source,'ordersComplete':True,
-               'entities':{'orders':[{'orderId':ids[0],'orderNo':ids[0],'customerId':key,'productId':key,
-                            'orderQuantity':600,'quantityUnit':'件','plannedFinishTime':source,
-                            'materialReadyStatus':'UNKNOWN','sourceUpdateTime':source,'businessStatus':'3'}]}}
+               'entities':{'orders':[active, new]}}
     result = full_sync(payload,db,{'sub':'user-admin'})
-    assert result['eligibleOrders'] == 1 and result['syncScope'] == 'orders'
+    assert result['eligibleOrders'] == 2 and result['syncScope'] == 'orders'
+    assert result['entities']['orders']['created'] == result['entities']['orders']['updated'] == 1
     assert full_sync(payload,db,{'sub':'user-admin'})['duplicate']
     rows = db.execute(text("""select b_source_excluded,c_material_ready_status,d_expected_arrival_time,n_order_quantity
         from t_ord_base_production_order where c_order_id=any(:ids) order by c_order_id"""),{'ids':ids}).all()
     assert rows[0] == (False,'SHORTAGE',now,600)
     assert rows[1] == (True,'SHORTAGE',now,500)
+    assert db.execute(text("""select c_order_no,c_order_line_no,c_customer_id,c_erp_source_header,c_erp_source_entry
+        from t_ord_base_production_order where c_order_id=:id"""), {'id': new_id}).one() == (ids[0], new_line, '', key, '2')

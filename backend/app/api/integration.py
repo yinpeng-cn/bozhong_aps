@@ -99,8 +99,110 @@ def tracked_source_lines(db: Session=Depends(get_db), user=Depends(require_permi
     return {'items': list(rows)}
 
 
+_ERP_ORDER_WRITE_ROWS = """jsonb_to_recordset(cast(:rows as jsonb)) as incoming(
+    id text, no text, line text, customer text, product text, qty numeric, unit text,
+    due timestamptz, order_time timestamptz, plan_start timestamptz, plan_finish timestamptz,
+    bill_type_code text, bill_type_name text, has_plan_start boolean, has_plan_finish boolean,
+    material text, grade text, source_time timestamptz, route_id text, route_code text, spec text,
+    material_code text, sales_order_no text, remark text, source_metadata jsonb, order_type text,
+    explicit_active boolean, header text, entry text
+)"""
+
+_ERP_ORDER_UPDATE = text(f"""
+    update t_ord_base_production_order as o set
+        c_order_no=incoming.no,c_order_line_no=incoming.line,c_customer_id=incoming.customer,
+        c_product_id=incoming.product,n_order_quantity=incoming.qty,c_quantity_unit=incoming.unit,
+        d_customer_due_time=incoming.due,d_order_time=coalesce(incoming.order_time,o.d_order_time),
+        c_erp_bill_type_code=coalesce(incoming.bill_type_code,o.c_erp_bill_type_code),
+        c_erp_bill_type_name=coalesce(incoming.bill_type_name,o.c_erp_bill_type_name),
+        d_erp_plan_start_time=case when incoming.has_plan_start then incoming.plan_start else o.d_erp_plan_start_time end,
+        d_erp_plan_finish_time=case when incoming.has_plan_finish then incoming.plan_finish else o.d_erp_plan_finish_time end,
+        c_material_ready_status=case when o.c_material_ready_status in ('READY','齐套','已齐套')
+                                     then o.c_material_ready_status else incoming.material end,
+        c_customer_grade_snapshot=coalesce(incoming.grade,o.c_customer_grade_snapshot),
+        c_route_id=coalesce(incoming.route_id,o.c_route_id),c_route_code=coalesce(incoming.route_code,o.c_route_code),
+        c_specification=coalesce(incoming.spec,o.c_specification),
+        c_material_code=coalesce(incoming.material_code,o.c_material_code),
+        c_sales_order_no=coalesce(incoming.sales_order_no,o.c_sales_order_no),
+        c_order_remark=coalesce(incoming.remark,o.c_order_remark),
+        j_route_snapshot=coalesce(o.j_route_snapshot,'{{}}'::jsonb)||incoming.source_metadata,
+        c_order_type=coalesce(incoming.order_type,o.c_order_type),
+        c_source_exclusion_reason=case when not incoming.explicit_active
+            and o.c_order_status in ('completed','source_excluded') then o.c_source_exclusion_reason else null end,
+        b_source_excluded=(not incoming.explicit_active and o.c_order_status in ('completed','source_excluded')),
+        b_locked=case when incoming.explicit_active and o.c_order_status in ('completed','source_excluded')
+                      then false else o.b_locked end,
+        c_order_status=case when incoming.explicit_active and o.c_order_status in ('source_excluded','completed')
+                            then 'pending_schedule' else o.c_order_status end,
+        c_erp_source_header=coalesce(incoming.header,o.c_erp_source_header),
+        c_erp_source_entry=coalesce(incoming.entry,o.c_erp_source_entry),
+        d_source_update_time=incoming.source_time,d_update_time=now()
+    from {_ERP_ORDER_WRITE_ROWS} where o.c_order_id=incoming.id
+""")
+
+_ERP_ORDER_INSERT = text(f"""
+    insert into t_ord_base_production_order (
+        c_order_id,c_order_no,c_order_line_no,c_customer_id,c_product_id,n_order_quantity,c_quantity_unit,
+        d_customer_due_time,d_order_time,c_material_ready_status,c_customer_grade_snapshot,
+        c_route_id,c_route_code,c_specification,c_material_code,c_sales_order_no,c_order_remark,
+        j_route_snapshot,c_order_type,d_source_update_time,d_erp_plan_start_time,d_erp_plan_finish_time,
+        c_erp_bill_type_code,c_erp_bill_type_name,c_erp_source_header,c_erp_source_entry
+    )
+    select id,no,line,customer,product,qty,unit,due,order_time,material,grade,route_id,route_code,spec,
+        material_code,sales_order_no,remark,source_metadata,order_type,source_time,plan_start,plan_finish,
+        bill_type_code,bill_type_name,header,entry
+    from {_ERP_ORDER_WRITE_ROWS}
+""")
+
+
+def _snapshot_order_lookup(db, items):
+    """Read timestamps and identities in one query for a table-locked snapshot."""
+    incoming = []
+    keys = set()
+    for item in items:
+        if 'identityReview' in item:
+            continue
+        order_id = str(item.get('orderId') or item.get('order_id') or '')
+        header, entry = item.get('sourceHeaderId'), item.get('sourceEntryId')
+        key = (str(header), str(entry)) if header and entry else (None, None)
+        if key[1]:
+            # The incremental importer handles repeated source keys in input order.
+            if key in keys:
+                return None
+            keys.add(key)
+        incoming.append({'id': order_id, 'header': key[0], 'entry': key[1],
+                         'no': item.get('orderNo', order_id), 'line': item.get('orderLineNo')})
+    rows = db.execute(text("""
+        select incoming.id,o.c_order_id,o.d_source_update_time,
+            (o.c_erp_source_entry is not null
+                and (o.c_erp_source_header,o.c_erp_source_entry)<>(incoming.header,incoming.entry))
+            or (owner.c_order_id is not null and owner.c_order_id<>incoming.id) as collision,
+            slot.c_order_id<>incoming.id as line_occupied
+        from jsonb_to_recordset(cast(:rows as jsonb)) as incoming(id text,header text,entry text,no text,line text)
+        left join t_ord_base_production_order o on o.c_order_id=incoming.id
+        left join t_ord_base_production_order owner on owner.c_erp_source_header=incoming.header
+            and owner.c_erp_source_entry=incoming.entry
+        left join t_ord_base_production_order slot on slot.c_order_no=incoming.no
+            and slot.c_order_line_no=incoming.line
+    """), {'rows': json.dumps(incoming)}).mappings().all()
+    # Renumbering can move one line out of the way of another. Keep the original
+    # payload order for that case so the unique document/line key stays valid.
+    if any(row['line_occupied'] for row in rows):
+        return None
+    return {row['id']: row for row in rows}
+
+
+def _write_erp_order_rows(db, statement, rows):
+    for start in range(0, len(rows), 1000):
+        db.execute(statement, {'rows': json.dumps(rows[start:start + 1000], ensure_ascii=False, default=str)})
+
+
 @router.post('/erp/orders/sync')
 def sync_orders(payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE'))):
+    return merge_erp_orders(payload, db)
+
+
+def merge_erp_orders(payload: dict, db: Session, *, snapshot_locked: bool = False):
     items=payload.get('items') or []; batch_id=str(payload.get('batchId') or new_id('erpbatch')); created=updated=ignored=excluded=0
     excluded_reasons={}
     # Node-RED、网关或人工重试可能重复提交同一批次。批次必须只处理一次；
@@ -131,6 +233,8 @@ def sync_orders(payload: dict, db: Session=Depends(get_db), user=Depends(require
             {'products': product_ids}).mappings()
         routes = {row['product']:row for row in route_rows}
     customer_grades = {}
+    lookup = _snapshot_order_lookup(db, items) if snapshot_locked else None
+    updates, inserts = [], []
     for item in items:
         oid=str(item.get('orderId') or item.get('order_id') or '')
         if 'identityReview' in item:
@@ -140,19 +244,23 @@ def sync_orders(payload: dict, db: Session=Depends(get_db), user=Depends(require
         header, entry = item.get('sourceHeaderId'), item.get('sourceEntryId')
         if bool(header) != bool(entry):
             raise HTTPException(422, detail={'code':'ERP_LINE_INVALID','message':'源单头和明细标识必须同时提供'})
-        if entry:
+        if lookup is not None:
+            collision = lookup[oid]['collision']
+        elif entry:
             collision = db.execute(text('''select 1 from t_ord_base_production_order where
                 (c_order_id=:id and c_erp_source_entry is not null and
                     (c_erp_source_header,c_erp_source_entry)<>(:header,:entry))
                 or (c_order_id<>:id and (c_erp_source_header,c_erp_source_entry)=(:header,:entry))'''),
                 {'id':oid,'header':str(header),'entry':str(entry)}).scalar()
-            if collision:
-                raise HTTPException(409, detail={'code':'ERP_LINE_CONFLICT','message':f'订单行 {oid} 的源标识已变化，请核对'})
+        else:
+            collision = False
+        if collision:
+            raise HTTPException(409, detail={'code':'ERP_LINE_CONFLICT','message':f'订单行 {oid} 的源标识已变化，请核对'})
         eligible, exclusion_reason = _order_sync_gate(item, window=window)
         business_status = _erp_order_business_status(item)
         # Keep ERP metadata separate from the user's free-form remark. The
         # plan-pool response combines the two in its existing remark column.
-        source_metadata = json.dumps({'erpBusinessStatus': business_status} if business_status else {})
+        source_metadata = {'erpBusinessStatus': business_status} if business_status else {}
         if not eligible or item.get('membershipOnly') is True or item.get('statusOnly'):
             changed = 0
             if oid:
@@ -178,7 +286,7 @@ def sync_orders(payload: dict, db: Session=Depends(get_db), user=Depends(require
                         or d_source_update_time < cast(:source as timestamptz))
                 """), {'reason':business_status if business_status in ('已完工','结案','结算') else exclusion_reason,'id':oid,'excluded':not eligible,'terminal':business_status in ('已完工','结案','结算'),
                     'finished':business_status=='已完工','explicit_active':business_status in ('计划','计划确认','下达','开工'),
-                    'status_only':bool(item.get('statusOnly')), 'header':header,'entry':entry,'source':source_time,'metadata':source_metadata}).rowcount
+                    'status_only':bool(item.get('statusOnly')), 'header':header,'entry':entry,'source':source_time,'metadata':json.dumps(source_metadata)}).rowcount
             if changed and business_status in ('已完工','结案','结算'):
                 db.execute(text('''insert into t_aps_released_task_segment
                     select t.c_task_id,o.d_plan_released_at from t_aps_task_schedule_task t
@@ -208,9 +316,13 @@ def sync_orders(payload: dict, db: Session=Depends(get_db), user=Depends(require
         due_time=_source_time(due_value, error_code='ERP_ORDER_DUE_TIME_INVALID', message='customerDueTime 必须是带时区的 ISO-8601 时间')
         plan_start=_source_time(item.get('plannedStartTime'), error_code='ERP_ORDER_PLAN_START_INVALID', message='plannedStartTime 必须为 ISO-8601 时间') if item.get('plannedStartTime') else None
         plan_finish=due_time if 'plannedFinishTime' in item else None
-        existing=db.execute(text('select d_source_update_time from t_ord_base_production_order where c_order_id=:id'),{'id':oid}).first()
+        if lookup is None:
+            existing = db.execute(text('select c_order_id,d_source_update_time from t_ord_base_production_order where c_order_id=:id'),
+                                  {'id': oid}).mappings().first()
+        else:
+            existing = lookup[oid] if lookup[oid]['c_order_id'] is not None else None
         source_time=_source_time(item.get('sourceUpdateTime'))
-        if existing and existing.d_source_update_time and source_time <= _source_time(existing.d_source_update_time):
+        if existing is not None and existing['d_source_update_time'] and source_time <= _source_time(existing['d_source_update_time']):
             ignored += 1
             continue
         route = routes.get(str(item['productId']))
@@ -218,15 +330,36 @@ def sync_orders(payload: dict, db: Session=Depends(get_db), user=Depends(require
         customer = str(item.get('customerId') or '').strip()
         if customer not in customer_grades:
             customer_grades[customer] = current_customer_grade(db,customer)
-        values={'id':oid,'no':item.get('orderNo',oid),'line':item.get('orderLineNo'),'customer':customer,'product':item.get('productId'),'qty':quantity,'unit':item.get('quantityUnit'),'due':due_time,'order_time':erp_order_time(item.get('orderTime')),'plan_start':plan_start,'plan_finish':plan_finish,'bill_type_code':item.get('billTypeCode') or None,'bill_type_name':item.get('billTypeName') or None,'has_plan_start':'plannedStartTime' in item,'has_plan_finish':'plannedFinishTime' in item,'material':item.get('materialReadyStatus'),'grade':customer_grades[customer],'source_time':source_time,'route_id':item.get('routeId') or (route or {}).get('c_route_id'),'route_code':item.get('routeCode') or (route or {}).get('c_route_code'),'spec':item.get('specification'),'material_code':item.get('materialCode'),'sales_order_no':item.get('salesOrderNo'),'remark':item.get('remark'),'source_metadata':source_metadata,'order_type':item.get('orderType') or '普通订单'}
-        values.update(explicit_active=business_status in ('计划','计划确认','下达','开工'))
-        if existing:
-            db.execute(text("update t_ord_base_production_order set c_order_no=:no,c_order_line_no=:line,c_customer_id=:customer,c_product_id=:product,n_order_quantity=:qty,c_quantity_unit=:unit,d_customer_due_time=:due,d_order_time=coalesce(:order_time,d_order_time),c_erp_bill_type_code=coalesce(:bill_type_code,c_erp_bill_type_code),c_erp_bill_type_name=coalesce(:bill_type_name,c_erp_bill_type_name),d_erp_plan_start_time=case when :has_plan_start then :plan_start else d_erp_plan_start_time end,d_erp_plan_finish_time=case when :has_plan_finish then :plan_finish else d_erp_plan_finish_time end,c_material_ready_status=case when c_material_ready_status in ('READY','齐套','已齐套') then c_material_ready_status else :material end,c_customer_grade_snapshot=coalesce(:grade,c_customer_grade_snapshot),c_route_id=coalesce(:route_id,c_route_id),c_route_code=coalesce(:route_code,c_route_code),c_specification=coalesce(:spec,c_specification),c_material_code=coalesce(:material_code,c_material_code),c_sales_order_no=coalesce(:sales_order_no,c_sales_order_no),c_order_remark=coalesce(:remark,c_order_remark),j_route_snapshot=coalesce(j_route_snapshot,'{}'::jsonb)||cast(:source_metadata as jsonb),c_order_type=coalesce(:order_type,c_order_type),c_source_exclusion_reason=case when not :explicit_active and c_order_status in ('completed','source_excluded') then c_source_exclusion_reason else null end,b_source_excluded=(not :explicit_active and c_order_status in ('completed','source_excluded')),b_locked=case when :explicit_active and c_order_status in ('completed','source_excluded') then false else b_locked end,c_order_status=case when :explicit_active and c_order_status in ('source_excluded','completed') then 'pending_schedule' else c_order_status end,d_source_update_time=:source_time,d_update_time=now() where c_order_id=:id"),values); updated+=1
+        values = {
+            'id': oid, 'no': item.get('orderNo', oid), 'line': item.get('orderLineNo'),
+            'customer': customer, 'product': item.get('productId'), 'qty': quantity,
+            'unit': item.get('quantityUnit'), 'due': due_time, 'order_time': erp_order_time(item.get('orderTime')),
+            'plan_start': plan_start, 'plan_finish': plan_finish,
+            'bill_type_code': item.get('billTypeCode') or None, 'bill_type_name': item.get('billTypeName') or None,
+            'has_plan_start': 'plannedStartTime' in item, 'has_plan_finish': 'plannedFinishTime' in item,
+            'material': item.get('materialReadyStatus'), 'grade': customer_grades[customer],
+            'source_time': source_time, 'route_id': item.get('routeId') or (route or {}).get('c_route_id'),
+            'route_code': item.get('routeCode') or (route or {}).get('c_route_code'), 'spec': item.get('specification'),
+            'material_code': item.get('materialCode'), 'sales_order_no': item.get('salesOrderNo'),
+            'remark': item.get('remark'), 'source_metadata': source_metadata,
+            'order_type': item.get('orderType') or '普通订单',
+            'explicit_active': business_status in ('计划','计划确认','下达','开工'),
+            'header': str(header) if entry else None, 'entry': str(entry) if entry else None,
+        }
+        if existing is not None:
+            updated += 1
+            if lookup is None:
+                _write_erp_order_rows(db, _ERP_ORDER_UPDATE, [values])
+            else:
+                updates.append(values)
         else:
-            db.execute(text("insert into t_ord_base_production_order (c_order_id,c_order_no,c_order_line_no,c_customer_id,c_product_id,n_order_quantity,c_quantity_unit,d_customer_due_time,d_order_time,c_material_ready_status,c_customer_grade_snapshot,c_route_id,c_route_code,c_specification,c_material_code,c_sales_order_no,c_order_remark,j_route_snapshot,c_order_type,d_source_update_time,d_erp_plan_start_time,d_erp_plan_finish_time,c_erp_bill_type_code,c_erp_bill_type_name) values (:id,:no,:line,:customer,:product,:qty,:unit,:due,:order_time,:material,:grade,:route_id,:route_code,:spec,:material_code,:sales_order_no,:remark,cast(:source_metadata as jsonb),:order_type,:source_time,:plan_start,:plan_finish,:bill_type_code,:bill_type_name)"),values); created+=1
-        if entry:
-            db.execute(text('update t_ord_base_production_order set c_erp_source_header=:header,c_erp_source_entry=:entry where c_order_id=:id'),
-                       {'header':str(header),'entry':str(entry),'id':oid})
+            created += 1
+            if lookup is None:
+                _write_erp_order_rows(db, _ERP_ORDER_INSERT, [values])
+            else:
+                inserts.append(values)
+    _write_erp_order_rows(db, _ERP_ORDER_UPDATE, updates)
+    _write_erp_order_rows(db, _ERP_ORDER_INSERT, inserts)
     response={'identityReview':review,'batchId':batch_id,'total':len(items),'created':created,'updated':updated,'ignored':ignored,'excluded':excluded,'excludedReasons':excluded_reasons,'status':'success'}
     db.execute(text("insert into t_int_log_interface_log (c_log_id,c_interface_no,c_direction,c_idempotency_key,c_business_batch_id,c_request_status,n_http_status,n_retry_count,j_request_summary,j_response_summary) values (:log,'IF-ORD-001','IN',:key,:batch,'success',200,0,cast(:req as jsonb),cast(:resp as jsonb))"),{'log':new_id('ilog'),'key':idempotency_key,'batch':batch_id,'req':json.dumps({'count':len(items),'payloadHash':request_hash},ensure_ascii=False),'resp':json.dumps(response,ensure_ascii=False)})
     db.commit(); return response
