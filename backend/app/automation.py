@@ -15,6 +15,7 @@ from app.db.session import SessionLocal
 from app.schemas.api import AdoptRequest, RollingRequest
 from app.security import has_permission
 from app.services.adoption_baseline import lock_adoption_state
+from app.services.schedule_rules import scheduling_rule
 from app.services.ids import new_id
 from app.services.sync_transaction import DeferredCommitSession
 
@@ -35,6 +36,8 @@ def run_rolling(db, user, factory_date):
     # Serialize promotion and all competing plan writers for the entire
     # snapshot, solve and adoption. A failed check rolls back the candidate.
     lock_adoption_state(db)
+    if scheduling_rule(db)['j_rule_snapshot'].get('automaticRolling', True) is False:
+        return {'status':'skipped','reason':'AUTOMATIC_ROLLING_DISABLED','date':str(factory_date)}
     seen = db.execute(text("""
         select 1 from t_aud_log_operation_log
         where c_action_code='ROLLING_AUTO' and c_business_type='schedule_version'

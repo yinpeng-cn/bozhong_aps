@@ -310,7 +310,7 @@
       ...(lockStatus ? {lock_status: lockStatus} : {}),
       ...(lockStatus === 'locked' && stageStatus ? {stage_status: stageStatus} : {}),
       ...(lockStatus === 'locked' && materialGroup ? {material_group: materialGroup} : {}),
-      ...(search ? {search} : {})};
+      ...(search ? {search, search_mode: 'order_no_first'} : {})};
   }
 
   function poolFirstPage(query, session) {
@@ -357,7 +357,7 @@
     if (rows) rows.inert = loading;
   }
 
-  let erpSyncPromise = null;
+  const erpSyncRequests = new Map();
   const sleep = ms => new Promise(resolve => window.setTimeout(resolve, ms));
   async function waitForErpSync(batchId, timeoutSeconds) {
     const deadline = Date.now() + ((Number(timeoutSeconds) || 1260) + 45) * 1000;
@@ -374,17 +374,18 @@
     }
     throw new Error('等待 ERP 订单同步结果超时，可再次点击同步查看该批次的状态');
   }
-  async function syncErpForPool() {
-    if (erpSyncPromise) return erpSyncPromise;
-    erpSyncPromise = (async () => {
+  async function syncErpForPool(scope='full') {
+    if (erpSyncRequests.has(scope)) return erpSyncRequests.get(scope);
+    const pending = (async () => {
       notify('正在从金蝶云星空刷新生产计划池…');
-      const trigger = await api().triggerK3FullSync();
+      const trigger = await api().triggerK3FullSync(scope);
       if (!trigger.batchId) throw new Error('ERP 全量同步未返回批次号');
       const status = await waitForErpSync(trigger.batchId, trigger.timeoutSeconds);
       notify(`生产计划池已同步：${Number(status.eligibleOrders ?? 0).toLocaleString()} 条可用订单`);
       return status;
-    })().finally(() => { erpSyncPromise = null; });
-    return erpSyncPromise;
+    })().finally(() => erpSyncRequests.delete(scope));
+    erpSyncRequests.set(scope,pending);
+    return pending;
   }
   function showPoolPage(result, page, pageSize, {resetScroll = true} = {}) {
     const items = Array.isArray(result.items) ? result.items : [];
@@ -513,7 +514,7 @@
     const labels = {
       rollingParamSummaryCutoff: schedule.reportCutoff,
       rollingParamSummaryTime: schedule.rollingTime,
-      rollingNextReplan: `自动滚动：${schedule.rollingTime}`,
+      rollingNextReplan: schedule.enabled===false?'自动滚动已停用':`自动滚动：${schedule.rollingTime}`,
       rollingReportCutoff: `报工截止：${schedule.reportCutoff}`,
       rollingMesSyncTimes: `MES 同步：${syncTimes}`,
     };
@@ -555,7 +556,7 @@
       );
       const version = formal || candidate || null;
       const taskLoad = version
-        ? api().request(`/aps/schedule-versions/${encodeURIComponent(version.c_schedule_version_id)}/tasks`)
+        ? api().request(`/aps/schedule-versions/${encodeURIComponent(version.c_schedule_version_id)}/tasks?include_elapsed=true`)
         : Promise.resolve({items: []});
       const [taskResult, resourceResult] = await Promise.all([taskLoad, resourceLoad]);
       if (!isCurrent()) return;
@@ -569,7 +570,7 @@
         detail.orders = Array.isArray(candidate.j_input_summary?.orders) ? candidate.j_input_summary.orders : [];
         resultPage?.loadBackendSnapshot(tasks, candidate, resources, detail.orders);
       } else {
-        resultPage?.hydrateBackendTasks(tasks, formal, undefined, resources, {deferActuals: Boolean(formal)});
+        resultPage?.hydrateBackendTasks(tasks, formal, undefined, resources, {deferActuals: Boolean(formal),elapsedSegments:taskResult.elapsedSegments||[]});
       }
       window.dispatchEvent(new CustomEvent('bz:schedule-tasks-refreshed', {
         detail: {version: formal || null, tasks: formal ? tasks : []}
@@ -615,7 +616,7 @@
     try {
       window.BZProcessModel?.refresh(resourceLoad);
       if (options.syncErp && document.querySelector('#pool.show')) {
-        syncErpForPool()
+        syncErpForPool('orders')
           .then(() => document.querySelector('#pool.show') ? resetPoolOrders(poolState.lockStatus) : null)
           .catch(error => notify(error.message || 'ERP 订单同步失败，将显示上次已保存的计划池数据'));
       }
@@ -683,6 +684,7 @@
   window.BZBackendHydration = {refresh, syncErp: syncErpForPool};
   // 页面登录、刷新和切页只读取 APS 当前快照。ERP 全量/增量同步由
   // Node-RED 定时任务负责；需要立即刷新时通过“同步 ERP 订单”按钮显式触发。
+  window.addEventListener('bz:order-state-changed', () => { poolFirstPages = new Map(); });
   window.addEventListener('bz:customer-grade-saved', () => { poolFirstPages = new Map(); });
   window.addEventListener('bz:auth-expired', () => { poolFirstPages = new Map(); });
   window.addEventListener('bz:login-success', () => refresh());

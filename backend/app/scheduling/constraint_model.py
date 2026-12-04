@@ -31,19 +31,6 @@ def optional_route_tooling(constraints):
     return bool(c.get('toolingOptional') or c.get('explicitTooling'))
 
 
-def tooling_keys(operation):
-    c = as_constraints(operation.get('constraints') or operation.get('_constraints'))
-    selected = (operation.get('selectedToolInstances') or operation.get('selected_tool_instances')
-                or c.get('selectedToolInstances') or c.get('selected_tool_instances'))
-    if selected:
-        return {str(x) for x in selected}
-    # An unassigned optional tool does not incur a changeover.
-    if optional_route_tooling(c):
-        return set()
-    values = c.get('toolIds') or c.get('toolCodes') or c.get('tool_ids') or []
-    return {str(x) for x in values}
-
-
 def tooling_requirements(operation, process_bindings=None):
     """Return normalized AND tools and OR groups for every planning path."""
     c = as_constraints(operation.get('constraints') or operation.get('_constraints'))
@@ -189,7 +176,7 @@ def load_tool_instances(db, tooling_rows=None, started=None):
 def load_tool_eligibility_rows(db, ids):
     if not ids:
         return []
-    return db.execute(text("""select i.c_tool_instance_id,i.j_product_ids,i.j_process_codes,i.c_specification,
+    return db.execute(text("""select i.c_tool_instance_id,i.c_instance_code,i.j_product_ids,i.j_process_codes,i.c_specification,
         i.c_workshop_code,i.c_resource_code,r.c_workshop_code as master_workshop,r.j_extra_data,r.j_processes,
         coalesce((select jsonb_agg(b.c_process_code) from t_mst_tooling_process_binding b
           where b.c_tool_id=r.c_tool_id and b.c_status='active'),'[]'::jsonb) as bound_processes
@@ -263,6 +250,47 @@ def possible_bound_tool_instances(db, tool_instances, process_bindings, operatio
     return {instance for instances in candidates.values() for instance in instances}
 
 
+class ToolingDisplay:
+    """Resolve references after equipment selection, without reserving a resource."""
+
+    def __init__(self, db):
+        self.db = db
+        self.models = {}
+        self.instances = {}
+        self.bindings = {}
+        self.rows = []
+        if db is None:
+            return
+        self.bindings = load_tool_process_bindings(db)
+        for row in db.execute(text("""select c_tool_id,c_tool_code,c_workshop_code,j_extra_data
+                from t_mst_tooling_resource where b_enabled""")).mappings():
+            for key in (row['c_tool_id'], row['c_tool_code']):
+                self.models[key] = row
+        self.instances = load_tool_instances(db)
+        ids = {i for values in self.instances.values() for i in values}
+        self.rows = load_tool_eligibility_rows(db, sorted(ids))
+
+    def for_operation(self, operation, resource):
+        required, groups = tooling_requirements(operation, self.bindings)
+        workshop = resource.get('c_workshop_code')
+        scoped = {**operation, 'workshop_code': workshop, 'resource_id': resource.get('c_resource_id'),
+                  'resource_code': resource.get('c_resource_code')}
+        labels = []
+        for group in [{key} for key in sorted(required)] + list(groups):
+            candidates = {key: self.instances.get(key, []) for key in group}
+            matches = eligible_tool_instances(self.db, candidates, scoped, eligibility_rows=self.rows)
+            ids = {i for values in matches.values() for i in values}
+            if len(ids) == 1:
+                labels.extend(row['c_instance_code'] for row in self.rows if row['c_tool_instance_id'] in ids)
+            else:
+                models = {row['c_tool_code'] for key in group if (row := self.models.get(key))
+                          and (row['c_workshop_code'] == workshop or (row['c_workshop_code'] == '全厂共享'
+                               and workshop in (as_constraints(row['j_extra_data']).get('allowedWorkshops') or [])))}
+                if len(models) == 1:
+                    labels.extend(models)
+        return list(dict.fromkeys(labels))
+
+
 def resource_capability_matches(resource, operation, product_id=None):
     """Common resource/product/process/material capability filtering."""
     capability = as_constraints(resource.get('j_capability_data'))
@@ -313,12 +341,6 @@ def calendar_block_intervals(calendar, base_minute, day_end_minute, overtime_win
         we = base_minute + _clock_minute(period.get('end', '23:59'))
         if we <= ws: we += 1440
         working.append((ws, we))
-    # Staff breaks and split shifts do not power down production equipment.
-    # Keep the standard periods as one continuous base window, but preserve
-    # gaps between explicitly configured device overtime windows. Otherwise a
-    # device with 20:00-22:00 overtime would incorrectly gain 18:00-20:00.
-    if working:
-        working = [(min(ws for ws, _ in working), max(we for _, we in working))]
     working.extend((base_minute + ws, base_minute + we) for ws, we in overtime_windows)
     blocked = []
     cursor = start
@@ -374,7 +396,7 @@ def resource_unavailable_intervals(db, resource_id, started, horizon):
     rows=db.execute(text("""select d_start_time,d_end_time
         from t_res_shutdown_plan
         where c_workshop_code=(select c_workshop_code from t_res_base_resource where c_resource_id=:resource)
-          and c_status in ('planned','approved','active')
+          and c_status in ('planned','approved','active','待生效','已生效','生效中','pending')
           and d_end_time>:start and d_start_time<:until"""), {'resource':resource_id,'start':started,'until':started+timedelta(minutes=horizon)}).mappings().all()
     blocks=[]
     for row in rows:
@@ -448,7 +470,7 @@ def transition_minutes(previous, current, force=False, *, opening=False):
                        or current.get('process_name') or current.get('c_process_name'))
     same_product = previous.get('product_id', previous.get('c_product_id')) == current.get('product_id', current.get('c_product_id'))
     same_process = previous_process == current_process
-    if not force and same_product and same_process and tooling_keys(previous) == tooling_keys(current):
+    if not force and same_product and same_process:
         return 0
     pc = as_constraints(previous.get('constraints') or previous.get('_constraints'))
     cc = as_constraints(current.get('constraints') or current.get('_constraints'))
@@ -457,7 +479,7 @@ def transition_minutes(previous, current, force=False, *, opening=False):
 
 def matrix_transition_minutes(db, previous, current, resource_code=None, lookup=None, *, opening=False):
     """Resolve the field-confirmed tooling matrix before JSON fallback."""
-    before = sorted(tooling_keys(previous)); after = sorted(tooling_keys(current))
+    before, after = [], []
     if lookup is not None:
         return lookup.matrix_minutes(before, after, previous.get('product_id', previous.get('c_product_id')),
                                      current.get('product_id', current.get('c_product_id')), resource_code, opening=opening)
@@ -517,7 +539,7 @@ def debug_time_minutes(db, previous, current, resource_code=None, lookup=None):
     current_process = (current.get('process_code') or current.get('c_process_code')
                        or current.get('process_name') or current.get('c_process_name'))
     if previous_product == current_product and previous_process == current_process:
-        return (0, None) if tooling_keys(previous) == tooling_keys(current) else (None, None)
+        return 0, None
     if not current_product or not current_process:
         return None, None
     if lookup is not None:
@@ -586,13 +608,10 @@ def _changeover_minutes(db, previous, current, resource_code, force, tool_change
     same_product = previous.get('product_id', previous.get('c_product_id')) == current.get('product_id', current.get('c_product_id'))
     def process_key(row):
         return row.get('process_code') or row.get('c_process_code') or row.get('process_name') or row.get('c_process_name')
-    before_tools, after_tools = tooling_keys(previous), tooling_keys(current)
-    reprepare = bool(current.get('reprepare_tooling') and after_tools)
-    if previous and not force and not reprepare and same_product and process_key(previous) == process_key(current) and before_tools == after_tools:
+    if previous and not force and same_product and process_key(previous) == process_key(current):
         return 0, None
     args = (db, previous, current, resource_code) if lookup is None else (db, previous, current, resource_code, lookup)
     debug, debug_id = debug_time_minutes(*args)
-    installed_tools = after_tools if reprepare else after_tools - before_tools
     matrix, matrix_id = matrix_transition_minutes(*args, opening=True) if opening else matrix_transition_minutes(*args)
     if matrix is not None:
         preparation, source = (debug, debug_id) if debug is not None and debug >= matrix else (matrix, matrix_id)
@@ -604,11 +623,7 @@ def _changeover_minutes(db, previous, current, resource_code, force, tool_change
     device_times = (current.get('resource_changeover_minutes') or current.get('resource_setup_minutes')
                     or current.get('resourceSetupMinutes') or {})
     equipment_minutes = max(0, ceil(float(device_times.get(str(resource_code)) or 0)))
-    default_minutes = 0
-    if matrix is None or reprepare:
-        default_minutes = default_tool_changeover_minutes(db, installed_tools, {} if tool_changeovers is None else tool_changeovers)
-    switch_minutes = max(equipment_minutes, default_minutes)
-    return (preparation, source) if preparation >= switch_minutes else (switch_minutes, None)
+    return (preparation, source) if preparation >= equipment_minutes else (equipment_minutes, None)
 
 def validate_operation_duration(duration):
     if duration is None or float(duration) <= 0:
@@ -632,7 +647,7 @@ class ConstraintService:
         self._shift_templates = None
         self._tool_changeovers = {}
         self.transition_lookup = None
-        self._pending_transition_tools = None
+        self._load_transition_lookup = False
 
     def resources(self, require_workshop=True):
         where = "and c_workshop_code is not null" if require_workshop else ""
@@ -828,15 +843,14 @@ class ConstraintService:
     def tooling_unavailable_blocks(self, tool_instance_id):
         return tooling_unavailable_intervals(self.db, tool_instance_id, self.started, self.horizon)
 
-    def prepare_transitions(self, tool_keys):
-        self._pending_transition_tools = tool_keys if self.db is not None else None
+    def prepare_transitions(self):
+        self._load_transition_lookup = self.db is not None
 
     def transition(self, previous, current, resource_code=None, force=False, *, opening=False):
-        if self._pending_transition_tools is not None:
+        if self._load_transition_lookup:
             from .transition_lookup import TransitionLookup
             self.transition_lookup = TransitionLookup(self.db)
-            default_tool_changeover_minutes(self.db, self._pending_transition_tools, self._tool_changeovers)
-            self._pending_transition_tools = None
+            self._load_transition_lookup = False
         return resolve_transition_minutes(self.db, previous, current, resource_code, force=force,
                                           tool_changeovers=self._tool_changeovers, lookup=self.transition_lookup,
                                           opening=opening)

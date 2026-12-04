@@ -30,6 +30,7 @@
         const currentlyLocked=lockButton.classList.contains('locked');
         await window.BZApi.request(`/aps/orders/${encodeURIComponent(id)}/lock?locked=${currentlyLocked?'false':'true'}`,{method:'POST'});
         toast(currentlyLocked?'订单已解锁并记录审计':'订单已锁定并记录审计');
+        window.dispatchEvent(new CustomEvent('bz:order-state-changed',{detail:{orderId:id}}));
         window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
       }catch(error){toast(error.message||'订单锁定操作失败')}
       return;
@@ -67,17 +68,6 @@
       }catch(error){toast(error.message||'任务调整失败')}
       return;
     }
-    if(event.target.closest?.('#saveSettingsRule')&&active()&&document.querySelector('[data-settings-view="rules"]')?.classList.contains('show')){
-      event.preventDefault(); event.stopImmediatePropagation();
-      try{
-        const rules=await window.BZApi.request('/aps/rules');
-        const draft=rules.items?.find(r=>r.c_rule_status!=='published')||rules.items?.[0];
-        if(!draft){toast('暂无可发布规则版本');return}
-        await window.BZApi.request(`/aps/rules/${encodeURIComponent(draft.c_rule_version_id)}/publish`,{method:'POST'});
-        toast(`规则 ${draft.c_rule_version_no} 已发布并记录审计`); window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
-      }catch(error){toast(error.message||'规则发布失败')}
-      return;
-    }
     if(event.target.closest?.('#saveSettingsRule')&&active()&&document.querySelector('[data-settings-view="promise"]')?.classList.contains('show')){
       event.preventDefault(); event.stopImmediatePropagation();
       try{
@@ -112,7 +102,7 @@
         // directly to an ERP sync endpoint.
         busy(target,true,'同步 ERP 中…');
         toast('正在从金蝶云星空读取最新订单，请稍候…');
-        await window.BZBackendHydration?.syncErp?.();
+        await window.BZBackendHydration?.syncErp?.('orders');
         await hydrate();
         toast('ERP 订单同步完成，生产计划池已刷新');
         window.dispatchEvent(new CustomEvent('bz:backend-refresh'));
@@ -133,12 +123,6 @@
         if(!current){toast('暂无当前正式排产版本');return}
         const result=await window.BZApi.request('/integration/mes/push',{method:'POST',body:JSON.stringify({scheduleVersionId:current.c_schedule_version_id})});
         toast(`MES推送完成：${result.success} 条任务`); window.dispatchEvent(new CustomEvent('bz:backend-refresh')); return
-      }
-      if(target.id==='buildRollingBtn'){
-        const versions=await window.BZApi.versions(); const current=versions.items.find(x=>x.c_schedule_status==='formal');
-        if(!current){toast('暂无当前正式排产版本');return}
-        const run=await window.BZApi.request('/aps/rolling-versions',{method:'POST',body:JSON.stringify({schedule_version_id:current.c_schedule_version_id,task_ids:[]})});
-        toast(`滚动候选版本已生成：${run.scheduleVersionNo}`); window.dispatchEvent(new CustomEvent('bz:backend-refresh'))
       }
     }catch(error){toast(error.message||'后端操作失败')}
     finally{if(target.id==='sync')busy(target,false)}

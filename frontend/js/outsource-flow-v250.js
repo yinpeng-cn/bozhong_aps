@@ -3,7 +3,27 @@
  */
 (()=>{
   const state=new Map(), listeners=new Set();
-  async function hydrate(){try{const result=await window.BZApi?.request('/aps/outsource-tasks');state.clear();(result?.items||[]).forEach(x=>state.set(key(x.c_order_id,x.c_process),{id:x.c_task_id,order:x.c_order_id,product:x.c_product,spec:x.c_specification,process:x.c_process,qty:Number(x.n_quantity)||0,selfQty:Number(x.n_self_quantity)||0,outsourceQty:Number(x.j_extra_data?.outsourceQty??x.n_quantity)||0,supplier:x.c_supplier,leadTimeDays:Number(x.n_lead_time_days)||0,status:x.c_task_status,returnedQty:Number(x.n_returned_quantity)||0,returnedAt:x.d_returned_time||'',createdAt:x.d_create_time||''}));emit()}catch(e){state.clear();emit()}}
+  async function hydrate(){
+    const token=window.BZApi?.accessToken();
+    if(!token)return;
+    const result=await window.BZApi.request('/aps/outsource-tasks');
+    if(token!==window.BZApi.accessToken())return;
+    state.clear();
+    for(const row of result.items||[]){
+      const data=row.j_extra_data||{};
+      const task={id:row.c_task_id,order:row.c_order_id,process:data.processLabel||row.c_process,
+        processCode:row.c_process,product:row.c_product,spec:row.c_specification,
+        qty:Number(row.n_quantity),selfQty:Number(row.n_self_quantity),
+        outsourceQty:Number(data.outsourceQty??row.n_quantity),returnedQty:Number(row.n_returned_quantity),
+        supplier:row.c_supplier,leadTimeDays:Number(row.n_lead_time_days),status:row.c_task_status,
+        returnedAt:row.d_returned_time,createdAt:row.d_create_time};
+      for(const order of new Set([row.c_order_id,...(data.orderAliases||[])])){
+        state.set(key(order,task.process),task);
+        state.set(key(order,task.processCode),task);
+      }
+    }
+    emit();
+  }
   const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const qty=v=>Number(String(v??0).replace(/,/g,''))||0;
   const now=()=>new Date();
@@ -19,22 +39,95 @@
   function total(o){return qty(o.qty)}
   function key(id,process){return `${id}::${canonical(process)}`}
   function emit(){listeners.forEach(fn=>{try{fn()}catch(e){}});window.dispatchEvent(new CustomEvent('bz:outsource-change'))}
-  function validate(o,process,requested){const r=ruleFor(o,process),n=qty(requested)||total(o),reasons=[];if(n<=0||n>total(o))reasons.push('委外数量必须大于零且不能超过订单数量');if(r.mode==='自制')reasons.push('当前工序规则为自制，不能创建委外任务');if(r.mode!=='自制'&&n>Number(r.maxQty||0))reasons.push(`委外数量 ${n.toLocaleString()} 超过单次上限 ${Number(r.maxQty||0).toLocaleString()}`);if(r.mode!=='自制'&&Number(r.capacityPerDay||0)>0&&n>Number(r.capacityPerDay||0)*Math.max(1,Number(r.leadTimeDays||1)))reasons.push('委外数量超过当前渠道在提前期内的可承接能力');if(r.mode!=='自制'&&!sizeOK(o,r))reasons.push(`订单规格 ${o.spec||'未维护'} 超出外协适用尺寸 ${r.sizeLimit||'未维护'}`);if(r.mode==='必须委外'&&n!==total(o))reasons.push('必须委外工序的委外数量必须覆盖整单数量');return {ok:!reasons.length,rule:r,reasons,total:total(o),requested:n}}
-  function orderKeys(order){const id=typeof order==='string'?order:orderInfo(order).order;return [id,window.BZProcessModel?.orderMeta?.[id]?.display].filter(Boolean)}
+  function validate(o,process,requested){const r=ruleFor(o,process),n=qty(requested??total(o)),reasons=[];if(n<=0||n>total(o))reasons.push('委外数量必须大于零且不能超过订单数量');if(r.mode==='自制')reasons.push('当前工序规则为自制，不能创建委外任务');if(r.mode!=='自制'&&n>Number(r.maxQty||0))reasons.push(`委外数量 ${n.toLocaleString()} 超过单次上限 ${Number(r.maxQty||0).toLocaleString()}`);if(r.mode!=='自制'&&Number(r.capacityPerDay||0)>0&&n>Number(r.capacityPerDay||0)*Math.max(1,Number(r.leadTimeDays||1)))reasons.push('委外数量超过当前渠道在提前期内的可承接能力');if(r.mode!=='自制'&&!sizeOK(o,r))reasons.push(`订单规格 ${o.spec||'未维护'} 超出外协适用尺寸 ${r.sizeLimit||'未维护'}`);if(r.mode==='必须委外'&&n!==total(o))reasons.push('必须委外工序的委外数量必须覆盖整单数量');return {ok:!reasons.length,rule:r,reasons,total:total(o),requested:n}}
+  function orderKeys(order){const id=typeof order==='string'?order:orderInfo(order).order;return [id,window.BZProcessModel?.orderMeta?.[id]?.legacyKey].filter(Boolean)}
   function getTask(order,process){for(const id of orderKeys(order)){const task=state.get(key(id,process));if(task)return task}return null}
-  function taskFor(order,process){const snap=order?.outsourceTasks;if(Array.isArray(snap)){const hit=snap.find(t=>canonical(t.process)===canonical(process));if(hit)return hit}return getTask(order,process)}
-  function getTasks(order){const keys=orderKeys(order);return [...state.values()].filter(t=>keys.includes(t.order))}
-  async function create(input={}){const o=orderInfo(input.order||input.orderId),process=canonical(input.process),check=validate(o,process,input.outsourceQty||input.qty);if(!check.ok)return {ok:false,reasons:check.reasons,rule:check.rule};const existing=getTask(o,process);const task={id:existing?.id,order:existing?.order||o.order,product:o.product,spec:o.spec,process,qty:check.total,selfQty:Math.max(0,check.total-check.requested),outsourceQty:check.requested,supplier:check.rule.supplier,leadTimeDays:Number(check.rule.leadTimeDays||0),status:existing?.status||'待确认',returnedQty:existing?.returnedQty||0};await window.BZApi.request('/aps/outsource-tasks',{method:'POST',body:JSON.stringify(task)});await hydrate();return {ok:true,task:getTask(o,process)}}
+  function getTasks(order){const keys=orderKeys(order);return [...new Set(state.values())].filter(t=>keys.includes(t.order))}
+  async function create(input={}){const o=orderInfo(input.order||input.orderId),process=canonical(input.process),check=validate(o,process,input.outsourceQty??input.qty);if(check.requested>0&&!sizeOK(o,check.rule))return {ok:false,reasons:check.reasons,rule:check.rule};if(check.requested<=0)return {ok:false,reasons:['请输入大于零的委外数量'],rule:check.rule};const existing=getTask(o,process);const task={id:existing?.id,order:existing?.order||o.order,product:o.product,spec:o.spec,process,qty:check.total,selfQty:Math.max(0,check.total-check.requested),outsourceQty:check.requested,supplier:check.rule.supplier,leadTimeDays:Number(check.rule.leadTimeDays||0),status:existing?.status||'待确认',returnedQty:existing?.returnedQty||0};await window.BZApi.request('/aps/outsource-tasks',{method:'POST',body:JSON.stringify(task)});await hydrate();return {ok:true,task:getTask(o,process)}}
   async function confirm(order,process){const task=getTask(order,process);if(!task)return {ok:false,reasons:['请先创建委外任务']};await window.BZApi.request(`/aps/outsource-tasks/${encodeURIComponent(task.id)}/confirm`,{method:'POST',body:'{}'});await hydrate();return {ok:true,task:getTask(order,process)}}
-  async function receive(order,process,returnedQty,returnedAt){const task=getTask(order,process);if(!task)return {ok:false,reasons:['未找到委外任务']};const n=qty(returnedQty||task.outsourceQty);if(n<task.outsourceQty)return {ok:false,reasons:[`回厂数量 ${n.toLocaleString()} 少于委外数量 ${task.outsourceQty.toLocaleString()}，后续工序保持锁定`]};await window.BZApi.request(`/aps/outsource-tasks/${encodeURIComponent(task.id)}/receive`,{method:'POST',body:JSON.stringify({returnedQty:n,returnedAt})});await hydrate();return {ok:true,task:getTask(order,process)}}
+  async function receive(order,process,returnedQty,returnedAt){const task=getTask(order,process);if(!task)return {ok:false,reasons:['未找到委外任务']};const n=qty(returnedQty??task.outsourceQty);if(n!==task.outsourceQty)return {ok:false,reasons:[`回厂数量 ${n.toLocaleString()} 与本批确认数量不符：${task.outsourceQty.toLocaleString()}，后续工序保持锁定`]};await window.BZApi.request(`/aps/outsource-tasks/${encodeURIComponent(task.id)}/receive`,{method:'POST',body:JSON.stringify({returnedQty:n,returnedAt})});await hydrate();return {ok:true,task:getTask(order,process)}}
   function isOrderBlocked(order){const o=orderInfo(order);return getTasks(o).some(t=>t.status!=='已回厂验收'&&t.status!=='已完成'&&ruleFor(o,t.process).mode==='必须委外')}
   function isReturned(order,process){const t=getTask(order,process);return !t||t.status==='已回厂验收'||t.status==='已完成'}
   function snapshot(order){return getTasks(order).map(t=>({...t}))}
   function statusText(t){return t?.status||'未配置'}
-  function orderSection(order){const o=orderInfo(order),r=routeFor(o),steps=r?.structure||r?.steps||[];const configured=(Array.isArray(steps)?steps:[]).map(x=>Array.isArray(x)?x[0]:x).filter(Boolean);const rows=configured.map(process=>{const rule=ruleFor(o,process),t=getTask(o,process),mode=rule.mode||'自制';return `<tr><td>${esc(process)}</td><td>${esc(mode)}</td><td>${t?`${t.outsourceQty.toLocaleString()} 件 · ${esc(statusText(t))}`:'—'}</td><td>${esc(rule.supplier||'—')}</td><td><button class="outline outsource-task-btn" data-outsource-order="${esc(o.order)}" data-outsource-process="${esc(process)}">${t?'查看 / 更新':'创建任务'}</button></td></tr>`}).join('');return `<section class="detail outsource-order-detail"><h3>订单委外任务</h3><p class="outsource-flow-note">委外任务与工序绑定；未确认的委外不释放下游排程，只有回厂数量完成验收后才允许后续工序进入设备排程。</p><div class="material-table"><table><thead><tr><th>工序</th><th>规则</th><th>委外任务</th><th>外协渠道</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan="5">当前工艺路线未维护工序</td></tr>'}</tbody></table></div></section>`}
+  function orderSection(order){const o=orderInfo(order),r=routeFor(o),steps=r?.structure||r?.steps||[];const configured=(Array.isArray(steps)?steps:[]).map(x=>Array.isArray(x)?x[0]:x).filter(Boolean);const rows=configured.map(process=>{const rule=ruleFor(o,process),t=getTask(o,process),mode=rule.mode||'自制';return `<tr><td>${esc(process)}</td><td>${esc(mode)}</td><td>${t?`${t.outsourceQty.toLocaleString()} 件 · ${esc(statusText(t))}`:'—'}</td><td>${esc(rule.supplier||'—')}</td><td><button class="outline outsource-task-btn" ${!t&&mode==='自制'?'disabled title="当前工序仅在厂内生产"':''} data-outsource-order="${esc(o.order)}" data-outsource-process="${esc(process)}">${t?'查看 / 更新':'创建任务'}</button></td></tr>`}).join('');return `<section class="detail outsource-order-detail"><h3>订单委外任务</h3><p class="outsource-flow-note">委外任务与工序绑定；未确认的委外不释放下游排程，只有回厂数量完成验收后才允许后续工序进入设备排程。</p><div class="material-table"><table><thead><tr><th>工序</th><th>规则</th><th>委外任务</th><th>外协渠道</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan="5">当前工艺路线未维护工序</td></tr>'}</tbody></table></div></section>`}
   function bindOrderSection(order){document.querySelectorAll('.outsource-task-btn').forEach(btn=>btn.onclick=()=>openTaskDialog(order,btn.dataset.outsourceProcess))}
-  function openTaskDialog(order,process){const o=orderInfo(order),t=getTask(o,process),rule=ruleFor(o,process),current=t?.outsourceQty||total(o);const host=document.querySelector('#drawerBody');if(!host)return;host.querySelectorAll('.outsource-task-editor').forEach(x=>x.remove());const box=document.createElement('section');box.className='detail outsource-task-editor';box.innerHTML=`<h3>${esc(o.order)} · ${esc(process)} · 委外任务</h3><p class="outsource-flow-note">规则：${esc(rule.mode)} · 渠道：${esc(rule.supplier||'未维护')} · 上限：${Number(rule.maxQty||0).toLocaleString()} 件</p><label class="outsource-editor-label">委外数量<input id="outsourceQtyInput" type="number" min="1" max="${total(o)}" value="${current}"></label><div class="outsource-editor-actions"><button class="primary" id="createOutsourceTask">${t?'保存任务':'创建委外任务'}</button>${t&&t.status!=='已回厂验收'?`<button class="outline" id="confirmOutsourceTask">确认发出</button>`:''}${t&&t.status!=='已回厂验收'?`<button class="outline" id="receiveOutsourceTask">回厂验收</button>`:''}</div><div class="outsource-task-feedback">${t?`状态：<b>${esc(t.status)}</b>；已回厂：${Number(t.returnedQty||0).toLocaleString()} 件${t.returnedAt?`；验收时间：${esc(t.returnedAt)}`:''}`:'创建后需要确认发出，并录入回厂验收数量。'}</div>`;host.appendChild(box);box.querySelector('#createOutsourceTask').onclick=async()=>{const res=await create({order:o,process,qty:box.querySelector('#outsourceQtyInput').value});if(!res.ok){alert(res.reasons.join('；'));return}box.remove();const table=host.querySelector('.outsource-order-detail');if(table)table.outerHTML=orderSection(o);else host.insertAdjacentHTML('beforeend',orderSection(o));bindOrderSection(o)};box.querySelector('#confirmOutsourceTask')?.addEventListener('click',async()=>{const res=await confirm(o,process);if(!res.ok){alert(res.reasons.join('；'));return}openTaskDialog(o,process)});box.querySelector('#receiveOutsourceTask')?.addEventListener('click',async()=>{const res=await receive(o,process,box.querySelector('#outsourceQtyInput').value);if(!res.ok){alert(res.reasons.join('；'));return}openTaskDialog(o,process)})}
+  function openTaskDialog(order,process,draft){
+    const o=orderInfo(order), task=getTask(o,process), rule=ruleFor(o,process);
+    const host=document.querySelector('#drawerBody');
+    if(!host)return;
+    host.querySelectorAll('.outsource-task-editor').forEach(el=>el.remove());
+    const editing=!task||task.status==='待确认', receiving=task?.status==='已确认待发出';
+    const box=document.createElement('section');
+    box.className='detail outsource-task-editor';
+    box.innerHTML=`<h3>${esc(process)} · ${esc(task?.status||'新建委外任务')}</h3>
+      <p>订单 ${esc(o.order)} · 订单数量 ${total(o).toLocaleString()} 件 · 渠道 ${esc(rule.supplier||'未维护')}</p>
+      <label class="outsource-editor-label">委外数量<input type="number" step="any" min="0" max="${total(o)}"
+        id="outsourceQtyInput" value="${esc(draft??task?.outsourceQty??total(o))}" ${editing?'':'readonly'}></label>
+      ${receiving?`<label class="outsource-editor-label">本次回厂验收数量<input type="number" step="any" min="0" id="outsourceReceiptQty" value="${task.outsourceQty}"></label>`:''}
+      <div class="outsource-editor-actions">
+        ${editing?'<button class="primary" data-action="save">保存委外数量</button>':''}
+        ${task?.status==='待确认'?'<button class="outline" data-action="confirm">确认已保存的委外单</button>':''}
+        ${receiving?'<button class="primary" data-action="receive">确认回厂验收</button>':''}
+      </div><p role="status" class="outsource-task-feedback"></p>`;
+    host.appendChild(box);
+    const feedback=box.querySelector('[role=status]');
+    feedback.textContent=receiving?'请按实收数量核对，验收完成后释放后序工序。':
+      editing?'确认前可修改数量。':`已回厂 ${task.returnedQty.toLocaleString()} 件`;
+    function suggestQuantity(available){
+      feedback.textContent='本工序剩余可委外 '+available+' 件。';
+      const use=document.createElement('button');use.type='button';use.textContent='使用 '+available+' 件';
+      use.onclick=()=>{box.querySelector('#outsourceQtyInput').value=available;box.querySelector('#outsourceQtyInput').focus();feedback.textContent='请核对数量后保存。'};
+      feedback.append(use)
+    }
+    if(editing){
+      const params=new URLSearchParams({order_id:o.order,process});
+      window.BZApi.request('/aps/outsource-tasks/available?'+params).then(result=>{
+        if(!box.isConnected)return;
+        box.querySelector('#outsourceQtyInput').max=result.availableQuantity;
+        feedback.textContent='本工序剩余可委外 '+result.availableQuantity+' 件。';
+        const rule=result.rule||{};
+        if(rule.mode&&rule.mode!=='自制'&&(!(Number(rule.maxQty)>0)||!(Number(rule.capacityPerDay)>0)||rule.leadTimeDays==null)){
+          feedback.textContent='本工序的委外参数尚未配置。';
+          if(window.BZAccess?.can('MASTER_DATA_WRITE','write')){
+            const fix=document.createElement('button');fix.textContent='配置委外参数';feedback.append(fix);
+            fix.onclick=()=>{const route=routeFor(o),variant=variantFor(o,route);
+              window.BZEngineIssues?.outsource({orderId:o.order,process,quantity:box.querySelector('#outsourceQtyInput').value},
+                {kind:'process',orderId:o.order,routeId:route?.id,variantCode:variant?.code,processCode:result.processCode,processName:process,tab:'outsource'})}
+          }
+        }
+      }).catch(error=>{if(box.isConnected)feedback.textContent=error.message})
+    }
+    const actions=[...box.querySelectorAll('[data-action]')];
+    box.onclick=async event=>{
+      const action=event.target.closest('[data-action]')?.dataset.action;
+      if(!action)return;
+      const quantity=box.querySelector('#outsourceQtyInput').value;
+      if(action==='confirm'&&Number(quantity)!==task.outsourceQty){
+        feedback.textContent='数量已修改，请先保存再确认。';return;
+      }
+      actions.forEach(button=>button.disabled=true);
+      try{
+        const res=action==='save'?await create({order:o,process,qty:quantity}):
+          action==='confirm'?await confirm(o,process):await receive(o,process,box.querySelector('#outsourceReceiptQty').value);
+        if(!res.ok){
+          feedback.textContent=res.reasons.join('，');
+          if(action==='receive'){
+            const original=document.createElement('button');original.type='button';original.textContent='查看原委外单';
+            original.onclick=()=>{feedback.textContent='委外单 '+task.id+' · '+task.process+' · 确认 '+task.outsourceQty+' 件 · '+task.status};
+            feedback.append(original)
+          }
+          return
+        }
+        const table=host.querySelector('.outsource-order-detail');
+        if(table)table.outerHTML=orderSection(o);
+        bindOrderSection(o);openTaskDialog(o,process);
+      }catch(error){if(error.detail?.availableQuantity!=null)suggestQuantity(error.detail.availableQuantity);else feedback.textContent=error.message||'保存失败，请核对委外记录后重试'}
+      finally{actions.forEach(button=>button.disabled=false)}
+    };
+  }
   // 委外任务只从后端加载；没有后端记录时保持空状态。
-  hydrate(); window.addEventListener('bz:backend-data-refreshed', hydrate);
-  window.BZOutsourceFlow={getRule:ruleFor,getTask,getTasks,create,confirm,receive,isOrderBlocked,isReturned,snapshot,orderSection,bindOrderSection,projectRows:(order,rows,fitBlock,abs,text)=>{const out=rows.map(x=>({...x})),o=orderInfo(order);for(let i=0;i<out.length;i++){const row=out[i],t=taskFor(o,row.process),rule=ruleFor(o,row.process);if(rule.mode==='必须委外'&&!t){const visualStart=row.start&&row.start!=='—'?row.start:`${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')} 08:00`,visualEnd=row.end&&row.end!=='—'?row.end:`${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')} 12:00`;for(let j=i;j<out.length;j++)out[j]={...out[j],start:'—',end:'—',mode:'阻塞',blocked:true,blockedVisualStart:visualStart,blockedVisualEnd:visualEnd,blockedReason:'必须委外工序未创建并确认委外任务',risk:true};break}if(!t)continue;row.mode='委外';row.supplier=t.supplier;row.outsourceTaskId=t.id;row.selfQty=t.selfQty;row.outsourceQty=t.outsourceQty;if(t.status!=='已回厂验收'&&t.status!=='已完成'){const visualStart=row.start&&row.start!=='—'?row.start:`${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')} 08:00`,visualEnd=row.end&&row.end!=='—'?row.end:`${String(new Date().getMonth()+1).padStart(2,'0')}-${String(new Date().getDate()).padStart(2,'0')} 12:00`;for(let j=i+1;j<out.length;j++)out[j]={...out[j],start:'—',end:'—',mode:'阻塞',blocked:true,blockedVisualStart:visualStart,blockedVisualEnd:visualEnd,blockedReason:`等待${row.process}委外回厂验收`,risk:true};break}if(t.returnedAt&&i<out.length-1){let ret=abs(String(t.returnedAt).replace(/^\d{4}-/,'').replace('T',' ').slice(0,14));if(ret>0){for(let j=i+1;j<out.length;j++){const old=out[j],dur=Math.max(1,abs(old.end)-abs(old.start)),st=fitBlock(Math.max(abs(old.start),ret),dur,old.device);out[j]={...old,start:text(st),end:text(st+dur)};ret=st+dur}}}}return out}};
+  const refresh=()=>hydrate().catch(()=>{});
+  refresh(); window.addEventListener('bz:backend-data-refreshed', refresh);
+  window.BZOutsourceFlow={restoreDraft(draft){if(window.BZPrototypeState.openOrderById(draft.orderId))openTaskDialog(draft.orderId,draft.process,draft.quantity)},getRule:ruleFor,getTask,getTasks,create,confirm,receive,isOrderBlocked,isReturned,snapshot,orderSection,bindOrderSection};
 })();

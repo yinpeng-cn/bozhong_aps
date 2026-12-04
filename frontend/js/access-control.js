@@ -19,7 +19,7 @@
   };
   const buttonPermissions = {
     '#batchEvaluate': {code:'EVALUATION_USE', action:'write'}, '#poolEdit': {code:'ORDER_LOCK', action:'write'}, '#poolSaveEdit': {code:'ORDER_LOCK', action:'write'},
-    '#poolLockSelected, #poolForceMaterial': {code:'ORDER_LOCK', action:'write'},
+    '#poolLockSelected, #poolUnlockSelected, #poolForceMaterial': {code:'ORDER_LOCK', action:'write'},
     '#poolOperationLog': 'AUDIT', '#pushMesBtn': {code:'MES_PUSH', action:'write'}, '.mes-push-entry': {code:'MES_PUSH', action:'write'}, '#exportResultBtn': 'SCHEDULE_VERSION_VIEW', '#exportRiskBtn': 'AUDIT',
     '#run': {code:'SCHEDULE_RUN', action:'write'}, '#engineEdit': {code:'ORDER_LOCK', action:'write'}, '#engineSaveEdit': {code:'ORDER_LOCK', action:'write'},
     '#buildRollingBtn': {code:'SCHEDULE_RUN', action:'write'}, '#saveSettingsRule': {code:'RULE_PUBLISH', action:'write'}, '#savePriority': {code:'MASTER_DATA_WRITE', action:'write'},
@@ -57,6 +57,7 @@
     const values = [...new Set((bindings || []).map(item => {
       const type = item.c_scope_type || item.scope_type || item.scopeType || '';
       const value = item.c_scope_value || item.scope_value || item.scopeValue || '';
+      if(norm(type)==='workshop'&&value&&value!=='*')return value;
       return labels[norm(type)] || (value && value !== '*' ? `${type}：${value}` : type) || '';
     }).filter(Boolean))];
     if (values.length) return values.join('、');
@@ -77,6 +78,9 @@
     });
     setTextIfChanged('#accountRole', labels);
     setTextIfChanged('#accountScope', scopeText());
+    const view=state.permissions.SCHEDULE_VERSION_VIEW||{};
+    const scoped=view.scopes?.length===1&&view.scopes[0]==='workshop'&&view.workshops?.length;
+    setTextIfChanged('#pageScope',state.ready?'范围：'+(scoped?view.workshops.join('、'):scopeText()):'');
     setTextIfChanged('#accountRoleSummary', labels);
     setTextIfChanged('#accountScopeSummary', scopeText());
   }

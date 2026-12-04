@@ -6,7 +6,8 @@ import json
 from fastapi import HTTPException
 from sqlalchemy import text
 
-from app.services.execution_completion import apply_report_completion
+from app.services.dispatch_boundary import PENDING_SCHEDULE, is_plan_paused
+from app.services.execution_completion import report_progress
 from app.services.ids import new_id
 from app.services.mes_dispatch import acknowledge_tasks, refresh_order_execution
 
@@ -36,8 +37,13 @@ def _execution(db, payload, event_time, event_type, *, plan_report=False):
     task_id = payload.get('taskId')
     if not isinstance(task_id, str) or not task_id:
         raise HTTPException(422, detail={'code': 'TASK_ID_REQUIRED', 'message': '执行事实必须提供 taskId'})
-    task = db.execute(text('''select t.*,v.c_schedule_status,d.c_first_batch_id
+    # Both ERP sync paths take this lock exclusively. Read the effective task
+    # after it is acquired and keep the normal task/receipt update order.
+    db.execute(text("select pg_advisory_xact_lock_shared(hashtext('aps:erp-order-lines'))"))
+    task = db.execute(text('''select t.*,v.c_schedule_status,d.c_first_batch_id,
+            active.c_task_id is not null as effective
         from t_aps_task_schedule_task t
+        left join v_aps_effective_schedule_task active on active.c_task_id=t.c_task_id
         join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
         left join t_int_mes_dispatch_task d on d.c_schedule_version_id=t.c_schedule_version_id and d.c_task_id=t.c_task_id
         where t.c_task_id=:task for update of t'''), {'task': task_id}).mappings().first()
@@ -45,6 +51,14 @@ def _execution(db, payload, event_time, event_type, *, plan_report=False):
         raise HTTPException(422, detail={'code': 'MES_TASK_NOT_FOUND', 'message': 'taskId 不存在于 APS 任务事实'})
     if task['c_schedule_status'] not in {'formal', 'archived'}:
         raise HTTPException(409, detail={'code': 'MES_TASK_VERSION_INVALID', 'message': '候选任务不能接收生产执行实绩'})
+    if task['c_task_status'] == 'cancelled':
+        raise HTTPException(409, detail={'code': 'MES_TASK_CANCELLED', 'message': '已取消任务不能接收生产报工'})
+    if not task['effective']:
+        raise HTTPException(409, detail={'code': 'REPORT_PLAN_CHANGED', 'message': '订单列表已更新，本次未提交'})
+    if is_plan_paused(task):
+        raise HTTPException(409, detail={'code': 'PLAN_TASK_PAUSED', 'message': '任务已暂停，请恢复任务并完成重排后再报工'})
+    if task['c_task_status'] == PENDING_SCHEDULE:
+        raise HTTPException(409, detail={'code': 'PLAN_TASK_PENDING_SCHEDULE', 'message': '任务待排产，请生成滚动版本后再报工'})
     # A durable dispatch reservation is also valid while its receipt is pending:
     # MES can report execution before its delivery acknowledgement arrives.
     # Task state alone never proves that anything was sent to MES.
@@ -62,8 +76,6 @@ def _execution(db, payload, event_time, event_type, *, plan_report=False):
         {'task':task_id,'order':task['c_order_id'],'process':task['c_order_process_id']}).scalar():
         raise HTTPException(409, detail={'code':'MES_TASK_REMAINDER_REPLANNED',
             'message':'该任务已按报工数量结转，请将新增执行实绩关联当前正式计划的余量任务'})
-    if task['c_task_status'] == 'cancelled':
-        raise HTTPException(409, detail={'code': 'MES_TASK_CANCELLED', 'message': '已取消任务不能接收生产报工'})
     for field, column, code in (
         ('scheduleVersionId', 'c_schedule_version_id', 'MES_VERSION_MISMATCH'),
         ('orderId', 'c_order_id', 'MES_ORDER_MISMATCH'),
@@ -96,7 +108,7 @@ def _execution(db, payload, event_time, event_type, *, plan_report=False):
             where c_task_id=:task and c_event_type in ('report','completed','scrap')'''), {'task': task_id}).scalar_one()
         if current + report > planned:
             raise HTTPException(422, detail={'code': 'MES_QUANTITY_EXCEEDS_PLAN', 'message': '累计报工数量超过计划数量'})
-    if task['c_task_status'] == 'completed' and event_type != 'completed':
+    if task['c_task_status'] == 'completed' and event_type not in {'completed','report'}:
         raise HTTPException(409, detail={'code': 'MES_TASK_ALREADY_COMPLETED', 'message': '已完成任务禁止继续普通报工或变更执行状态'})
     if event_type == 'completed' and db.execute(text("select 1 from t_mes_actual_execution where c_task_id=:task and c_event_type='completed' limit 1"), {'task': task_id}).scalar():
         raise HTTPException(409, detail={'code': 'MES_COMPLETION_DUPLICATE', 'message': '同一任务不允许重复完成事件'})
@@ -164,7 +176,7 @@ def receive_mes_event(payload, db, user, *, device_defaults=False, plan_report=F
          'type': event_type, 'qty': report, 'time': event_time, 'status': equipment_status, 'data': data, 'key': key})
     completion = {}
     if task:
-        if event_type in {'started', 'report', 'scrap', 'paused'}:
+        if event_type in {'started', 'report', 'completed', 'scrap', 'paused'}:
             state = 'paused' if event_type == 'paused' else 'running'
             allowed = ['running', 'in_progress', 'dispatched'] if state == 'paused' else ['planned', 'ready', 'dispatched', 'paused', 'in_progress']
             db.execute(text('''update t_aps_task_schedule_task set c_task_status=:state,b_frozen=true,
@@ -174,7 +186,7 @@ def receive_mes_event(payload, db, user, *, device_defaults=False, plan_report=F
                 n_expected_version=n_expected_version+1,d_update_time=now()
                 where c_task_id=:task and c_task_status=any(:allowed)'''), {'task': task['c_task_id'], 'state': state, 'allowed': allowed})
         if event_type in {'report', 'completed'}:
-            completion = apply_report_completion(db, task['c_task_id'], event_id, event_type, user['sub'])
+            completion = report_progress(db, task['c_task_id'])
         if plan_report:
             db.execute(text('''insert into t_aud_log_operation_log
                 (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_after_data,c_result_status)

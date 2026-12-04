@@ -94,7 +94,9 @@ document.addEventListener('keydown', function(e){
     async function persistResource(item, method='PUT') {
       if(!backendActive()) return;
       const path=method==='POST'?'/aps/resources':`/aps/resources/${encodeURIComponent(item.code)}`;
+      const ticket=window.BZEngineIssues?.capture('device',item.code,item.processCodes);
       await window.BZApi.request(path,{method,body:JSON.stringify(resourcePayload(item))});
+      window.BZEngineIssues?.saved(ticket);
       item.workshopBindingStatus=item.line?'active':'pending';
       item.shop=item.line;
     }
@@ -1143,6 +1145,9 @@ document.addEventListener('keydown', function(e){
       $('#deviceDrawer').classList.toggle('process-adaptation-mode',currentDrawerMode==='process-adaptation');
       const titleEl = document.querySelector('.drawer-title');
       if (titleEl) titleEl.textContent = title;
+      const repair=window.BZEngineIssues?.target;
+      $('#drawerSave').textContent=repair?.kind==='device'?'保存并返回':'保存';
+      $('#drawerCancel').textContent=repair?.kind==='device'?'取消并返回':'取消';
       $('#drawerFoot').style.display = editable ? 'flex' : 'none';
       $('#drawerMask').classList.add('open');
       $('#deviceDrawer').classList.add('open');
@@ -1199,7 +1204,7 @@ document.addEventListener('keydown', function(e){
       const waitHours=binding?.bindingData?.processWaitHours ?? 24;
       currentDrawerMode='process-binding';
       currentEditCodes=[item.code];
-      currentProcessBindingEdit={bindingId:binding?.bindingId||'',processCode,processName,prepPending};
+      currentProcessBindingEdit={bindingId:binding?.bindingId||'',revision:binding?.revision,processCode,processName,prepPending};
       $('#deviceDrawer').classList.add('full-width');
       $('#drawerContent').className='drawer-form-card';
       $('#drawerContent').innerHTML=`
@@ -1211,6 +1216,7 @@ document.addEventListener('keydown', function(e){
         <div class="drawer-field"><div class="drawer-label" id="bindingProcessWaitLabel">工艺等待时间（小时）</div><input class="drawer-input" id="bindingProcessWaitHours" aria-labelledby="bindingProcessWaitLabel" type="number" min="0" step="any" value="${escapeHtml(waitHours)}" placeholder="默认 24 小时" title="前道工序完工后，到此工序开始生产前的最短等待时间"></div>
         ${dimensionRangeEditorHtml(item)}
         <div class="drawer-field full"><div class="drawer-field-tip">开班首项任务免计工序准备和换膜时间。班中或加班换膜时，两项用时相加。</div></div>`;
+      $('#drawerContent').dataset.edited='';
       openDrawerPanel('编辑设备工艺参数',true);
       setTimeout(()=>$('#bindingStandardTakt')?.focus(),0);
     }
@@ -1415,12 +1421,18 @@ document.addEventListener('keydown', function(e){
         const prepValue=currentProcessBindingEdit.prepPending&&prepInput===''?null:Number(prepInput);
         const waitInput=$('#bindingProcessWaitHours');
         const waitHours=waitInput.value.trim()===''?24:Number(waitInput.value);
+        const ticket=window.BZEngineIssues?.capture('device',item.code,currentProcessBindingEdit.processCode);
+        if(ticket&&window.BZEngineIssues.target.tab==='takt'&&!(Number(taktValue)>0)){
+          const input=$('#bindingStandardTakt');input.setCustomValidity('请输入大于 0 的节拍，并选择单位。');
+          let error=$('#taktFieldError');if(!error){error=document.createElement('small');error.id='taktFieldError';input.after(error)}
+          error.textContent=input.validationMessage;input.focus();input.oninput=()=>{input.setCustomValidity('');error.remove()};return;
+        }
         const dimensionResult=readDimensionRange();
         if(taktValue!==''&&(!Number.isFinite(Number(taktValue))||Number(taktValue)<0)){showToast('标准节拍必须是非负数字','warn');return}
         if(prepValue!==null&&(!Number.isFinite(prepValue)||prepValue<0)){showToast('设备换膜时间必须是非负数字','warn');return}
         if(waitInput.validity.badInput||!Number.isFinite(waitHours)||waitHours<0){showToast('工艺等待时间必须是有效的非负小时数','warn');return}
         if(!dimensionResult.valid){showToast(dimensionResult.message,'warn');return}
-        const payload={processCode:currentProcessBindingEdit.processCode,standardTakt:taktValue===''?null:Number(taktValue),taktUnit:$('#bindingTaktUnit')?.value||'piece/hour',prepMinutes:prepValue,processWaitHours:waitHours,dimensionRange:dimensionResult.value};
+        const payload={expectedRevision:currentProcessBindingEdit.revision,processCode:currentProcessBindingEdit.processCode,standardTakt:taktValue===''?null:Number(taktValue),taktUnit:$('#bindingTaktUnit')?.value||'piece/hour',prepMinutes:prepValue,processWaitHours:waitHours,dimensionRange:dimensionResult.value};
         try{
           const path=currentProcessBindingEdit.bindingId?`/aps/resources/process-bindings/${encodeURIComponent(currentProcessBindingEdit.bindingId)}`:`/aps/resources/${encodeURIComponent(item.code)}/process-bindings`;
           const result=await window.BZApi.request(path,{method:currentProcessBindingEdit.bindingId?'PUT':'POST',body:JSON.stringify(payload)});
@@ -1428,9 +1440,18 @@ document.addEventListener('keydown', function(e){
           const binding=(item.processBindings||[]).find(x=>x.processCode===currentProcessBindingEdit.processCode);
           if(binding)Object.assign(binding,{standardTakt:result.standardTakt??payload.standardTakt,taktUnit:result.taktUnit||payload.taktUnit,prepMinutes:result.prepMinutes??payload.prepMinutes});
           if(binding)binding.bindingData={...binding.bindingData,processWaitHours:result.processWaitHours??waitHours};
-          closeDrawer();showToast('设备工艺参数已保存','success');
+          closeDrawer();window.BZEngineIssues?.saved(ticket);showToast('设备工艺参数已保存','success');
           await hydrateBackendDevices();
-        }catch(error){showToast(error.message||'设备工艺参数保存失败','warn')}
+        }catch(error){
+          const message=error.message||'设备工艺参数保存失败';
+          if(ticket){
+            let field=$('#bindingSaveError');
+            if(!field){field=document.createElement('p');field.id='bindingSaveError';field.setAttribute('role','alert');$('#drawerContent').append(field)}
+            field.textContent=message;
+            if(error.status===409){const latest=document.createElement('button');latest.textContent='查看最新配置';latest.onclick=()=>openDeviceConfiguration(window.BZEngineIssues.target);field.append(latest)}
+          }
+          showToast(message,'warn')
+        }
         return;
       }
       if (currentDrawerMode === 'add') {
@@ -1635,8 +1656,17 @@ document.addEventListener('keydown', function(e){
 
     $('#exportBtn').addEventListener('click', exportCsv);
     $('#drawerClose').addEventListener('click', closeDrawer);
-    $('#drawerCancel').addEventListener('click', closeDrawer);
-    $('#drawerSave').addEventListener('click', saveDrawerEdit);
+    $('#drawerContent').addEventListener('input',e=>e.currentTarget.dataset.edited='yes');
+    $('#drawerCancel').addEventListener('click',()=>{
+      if(window.BZEngineIssues?.target?.kind==='device'){
+        if($('#drawerContent').dataset.edited==='yes'&&!confirm('放弃本次编辑并返回排产？'))return;
+        closeDrawer();window.BZEngineIssues.returnToSource();
+      }else closeDrawer();
+    });
+    $('#drawerSave').addEventListener('click',async event=>{
+      const button=event.currentTarget;if(button.disabled)return;
+      button.disabled=true;try{await saveDrawerEdit()}finally{button.disabled=false}
+    });
     $('#drawerMask').addEventListener('click', closeDrawer);
     document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
 

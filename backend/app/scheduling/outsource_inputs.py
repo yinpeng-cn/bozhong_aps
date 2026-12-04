@@ -5,6 +5,7 @@ from math import ceil
 
 from sqlalchemy import text
 
+from app.services.dispatch_boundary import PENDING_SCHEDULE
 from app.services.duration import duration_to_minutes, route_step_timing
 from app.services.order_route import ensure_order_route, order_route_locked_sql, select_order_variant
 
@@ -71,7 +72,7 @@ def load_order_policies(db, order_ids, *, lock_routes=True):
                                      separators=(',',':'), default=str).encode()).hexdigest()
         effective_route = (order.get('bound_route_id') if order.get('route_locked') else None) or variant.get('routeId') or order['route_id']
         policies[oid] = {'revision': frozen.get('revision') or revision,
-                         'route': order['route_id'], 'rules': config.get('outsourceRules') or {},
+                         'orderAliases':sorted(keys), 'route': order['route_id'], 'rules': config.get('outsourceRules') or {},
                          'effectiveRoute': effective_route,
                          'variant': frozen.get('variant') or variant.get('code'), 'steps': variant.get('processes'),
                          'locked': bool(order.get('route_locked')), 'takt': config.get('takt') or {},
@@ -271,9 +272,7 @@ def device_changeovers(bindings):
 def dispatch_blocks(db, rows):
     external = [row for row in rows if (row.get('j_schedule_details') or {}).get('processingMode') == 'outsource'
                 and row.get('c_task_status') != 'cancelled']
-    if not external:
-        return {}
-    policies = load_order_policies(db, {row['c_order_id'] for row in external})
+    policies = load_order_policies(db, {row['c_order_id'] for row in external}) if external else {}
     waiting = {}
     blocks = {}
     for row in external:
@@ -283,8 +282,18 @@ def dispatch_blocks(db, rows):
         blocks[row['c_task_id']] = '委外加工通过委外任务发出'
         if not fact or fact['status'] not in RECEIVED or fact['quantity'] < float(row['n_plan_quantity']):
             waiting[oid] = min(waiting.get(oid, row['n_sequence_no']), row['n_sequence_no'])
+    unscheduled = {}
     for row in rows:
-        stage = waiting.get(row['c_order_id'])
-        if stage is not None and row.get('n_sequence_no') is not None and row['n_sequence_no'] > stage:
+        sequence = row.get('n_sequence_no')
+        if row.get('c_task_status') in ('paused', PENDING_SCHEDULE) and sequence is not None:
+            order = row['c_order_id']
+            unscheduled[order] = min(unscheduled.get(order, sequence), sequence)
+    for row in rows:
+        order, sequence = row['c_order_id'], row.get('n_sequence_no')
+        if sequence is None:
+            continue
+        if order in unscheduled and sequence > unscheduled[order] and row.get('c_task_status') in ('planned', 'ready'):
+            blocks.setdefault(row['c_task_id'], '前序工序已暂停或待排产，重排后才能下发')
+        if order in waiting and sequence > waiting[order]:
             blocks.setdefault(row['c_task_id'], '前序委外尚未足量回厂验收')
     return blocks

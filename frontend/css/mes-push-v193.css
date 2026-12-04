@@ -10,3 +10,5 @@
 .mes-card{min-height:520px;height:calc(100vh - 330px)}
 .mes-table-wrap{max-height:calc(100vh - 430px)}
 @media(max-width:1200px){.mes-card{height:calc(100vh - 370px);min-height:460px}.mes-table-wrap{max-height:calc(100vh - 470px)}}
+
+.mes-state.blocked{background:#fff3df;color:#8c5415}

@@ -4,5 +4,4 @@ __pycache__/
 .env*
 !.env.example
 !.env.production.example
-!env/.env.dev
 *.py[cod]

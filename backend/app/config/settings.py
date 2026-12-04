@@ -20,7 +20,7 @@ class Settings(BaseSettings):
 
     environment: str = "dev"
     app_name: str = "Bozhong APS"
-    app_version: str = "0.1.0"
+    app_version: str = "1.0.3"
     database_url: str = "postgresql+psycopg://ling@localhost:5432/bozhong_schema"
     database_echo: bool = False
     api_prefix: str = "/api/v1"

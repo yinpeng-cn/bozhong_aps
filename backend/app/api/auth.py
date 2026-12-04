@@ -91,6 +91,9 @@ def current_permissions(user=Depends(get_current_user), db: Session = Depends(ge
             item['actions'].append(row['c_permission_action'])
         if row['c_scope_type'] not in item['scopes']:
             item['scopes'].append(row['c_scope_type'])
+        if row['c_scope_type']=='workshop':
+            values=(row['j_scope_config'] or {}).get('values') or []
+            item['workshops']=sorted(set(item.get('workshops',[]))|set(values))
         if row['c_role_code'] not in item['roles']:
             item['roles'].append(row['c_role_code'])
     scope_rows = db.execute(text('''select c_scope_type,c_scope_value,c_principal_type,c_principal_id

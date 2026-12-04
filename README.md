@@ -36,7 +36,7 @@ python3 -m pip install -r backend/requirements.txt
 bash backend/run_dev.sh
 ```
 
-运行配置为 `backend/env/.env.dev`。页面地址：<http://127.0.0.1:8001/prototype/>；接口文档：<http://127.0.0.1:8001/docs>。
+首次启动时从 `backend/env/.env.example` 复制一份 `backend/env/.env.dev`，填入本地数据库和接入配置。页面入口为 <http://127.0.0.1:8001/prototype/>，接口文档在 <http://127.0.0.1:8001/docs>。
 
 需要金蝶同步时，安装 Node-RED 后执行：
 
@@ -44,16 +44,44 @@ bash backend/run_dev.sh
 bash backend/integrations/node-red/run_local.sh
 ```
 
+## RK 升级到 v1.0.3
+
+在 RK 的仓库克隆目录执行以下命令。
+
+```bash
+git fetch origin lj refs/tags/v1.0.2:refs/tags/v1.0.2 +refs/tags/v1.0.3:refs/tags/v1.0.3
+git switch --detach v1.0.3
+sudo bash deploy/rk-update.sh v1.0.3
+```
+
+脚本使用 `/etc/bozhong-aps/backend.env` 的数据库配置做备份。首次升级到 `v1.0.3` 时执行迁移 050，并更新新版本涉及的 Node-RED 项目函数。已经安装过 `v1.0.3` 的 RK 更新同版代码时跳过迁移 050。客户环境配置和 Node-RED 凭据文件继续由原服务目录管理。备份目录会在运行时打印，其中的 `database.dump` 是更新前的快照。
+
+用 `sudo bash deploy/rk-update.sh --rollback` 回退最近一次成功升级的程序和流程。数据库保留已执行的迁移和升级后的业务数据。
+
 ## 第三方读取滚动计划和设备能力
 
 两个接口共用公网基础地址和滚动计划的只读账号。通过 `POST /api/v1/auth/login` 提交 JSON 对象 `{"username":"账号","password":"密码"}`，将响应中的 `accessToken` 用于后续查询。已有有效令牌可直接复用。
 
+两个 GET 接口共用 `page`、`page_size` 和 `search`。默认返回第 1 页，每页 20 条；`page_size` 可设为 1–100。搜索使用一个关键词，按字面匹配子串，忽略首尾空白和英文大小写。省略关键词可浏览账号有权查看的全部匹配记录。
+
+| 接口 | 每条记录 | 可搜索字段 |
+| --- | --- | --- |
+| `/api/v1/aps/device-capabilities` | 一台设备，返回在 `items` 中 | 设备编码、名称、所属车间、设备状态（开机、关机、维修） |
+| `/api/v1/aps/schedule-results` | 一条排产任务，返回在 `tasks` 中；`versions` 附带本页任务所属的版本 | 版本 ID、编号、类型及状态，任务 ID，订单 ID、工单号、销售单号、产品编码，车间、设备编码及名称、工序编码及名称 |
+
+两者都返回 `page`、`pageSize`、`total`（搜索后可见的记录总数）和 `totalPages`。原来依赖一次请求读取全量的调用方，请按相同关键词及每页条数，从第 1 页读到 `totalPages`。无匹配时总页数为 0；页码超出末页时列表为空，仍返回实际总数。
+
 ```bash
-curl --fail --silent --show-error "$APS_BASE_URL/api/v1/aps/device-capabilities" \
-  -H "Authorization: Bearer $APS_TOKEN"
+curl --fail --silent --show-error --get "$APS_BASE_URL/api/v1/aps/device-capabilities" \
+  -H "Authorization: Bearer $APS_TOKEN" \
+  --data-urlencode 'search=印刷' --data 'page=1' --data 'page_size=20'
+
+curl --fail --silent --show-error --get "$APS_BASE_URL/api/v1/aps/schedule-results" \
+  -H "Authorization: Bearer $APS_TOKEN" \
+  --data-urlencode 'search=MO-102' --data 'page=1' --data 'page_size=20'
 ```
 
-`GET /api/v1/aps/device-capabilities` 一次返回当前可见设备，响应由设备数 `total` 和设备列表 `items` 组成。`GET /api/v1/aps/schedule-results` 一次返回排产版本和排产任务。
+排程响应中的 `taskCount` 等于 `total`，`versionCount` 为所有匹配任务涉及的不同版本数。同一版本的任务可跨页，合并版本时按 `c_schedule_version_id` 去重。需要单独列出版本（含可见的空版本）可使用 `GET /api/v1/aps/schedule-versions`。
 
 | 设备字段 | 含义 |
 | --- | --- |
@@ -63,6 +91,8 @@ curl --fail --silent --show-error "$APS_BASE_URL/api/v1/aps/device-capabilities"
 | `workshop` | 所属车间，未绑定时为“待配置” |
 | `supportedSize` | `unit` 为 mm，`label` 与页面显示一致。长、宽、高的边界使用 `lengthMin/Max`、`widthMin/Max`、`heightMin/Max`。省略的边界表示该方向不限，全部省略时显示“不限尺寸”。 |
 | `processes` | 完整工序数组，每项含编码 `code`、名称 `name`、优先级 `priority`。0 表示未设优先级。历史记录只有名称且无法确定编码时，编码为 `null`。无工序时返回 `[]`。 |
+
+手动升级时，先备份数据库并记录当前应用、金蝶适配器和 Node-RED 流版本。按编号执行至 `backend/sql/050_erp_order_line_status.sql`，然后依次发布后端、金蝶适配器、生产同步流和前端。适配器使用 Node-RED 本次请求的 APS 令牌读取稳定行标识，令牌需具备主数据同步权限。RK 默认访问 `http://127.0.0.1:8010`，自定义环境可用 `APS_BASE_URL` 覆盖。核对全量与增量日志的 `identityReview`、完工明细及原 MES 批次后再恢复自动作业。回退时保留同步、报工、回执与迁移新增的列和表，逐批核对在途派工。
 
 升级现场库先执行 `backend/sql/049_device_capability_view.sql`。迁移首次按现有排产版本读取角色及其范围初始化“设备与能力查询”权限，之后可在权限管理中单独调整。
 
@@ -106,7 +136,8 @@ cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18091
 - 数据库升级包含 `backend/sql/039_sync_adoption_integrity.sql`。
 - Node-RED 将完整 ERP 快照提交到 `POST /api/v1/integration/erp/full-sync`，请求包含 `batchId`、`sourceUpdatedAt`、`ordersComplete: true` 和 `entities` 数组集合。所有实体在同一事务内合并；任一实体失败则整批回滚。增量数据不能标记为完整快照。
 - 全量同步保留 APS 排程、执行实绩和人工物料确认；源端不再提供的订单退出计划池，历史记录继续保留。同批次同内容可重试，内容冲突或旧快照返回 409。旧 `/erp/full-reset` 已停用，返回 `FULL_RESET_DISABLED`，不删除数据。
-- 进入“生产计划池”时会自动触发一次 K3 全量同步，并通过 `GET /api/v1/integration/erp/sync-status` 等待整批快照提交完成后再读取订单列表；不再用固定等待时间猜测同步是否完成。同步失败时保留上次已提交的计划池数据并提示用户。页面上的“同步 ERP 订单”按钮使用同一等待链路。
+- 进入生产计划池直接读取已提交的订单。点击“同步 ERP 订单”时，前端向 `POST /api/v1/integration/erp/k3/full-sync?scope=orders` 发起订单刷新。金蝶仍完整读取 180 天活单窗口并核对需跟踪明细的明确终态；新订单、更换产品、数量变化或缺少产品主档时，同批读取相关 BOM 和工艺。已有订单的其余主数据由定时同步更新。日历同步和未指定 `scope` 的全量触发仍读取完整基础资料。
+- 页面按批次轮询 `GET /api/v1/integration/erp/sync-status`，事务提交后再刷新。成功批次的 `syncScope` 表示实际执行的范围（`orders` 或 `full`），`elapsedSeconds` 为手动批次耗时。上线时同步更新后端、前端、金蝶适配器和手动 Node-RED 流程 `k3cloud_to_aps_sequential_flow.json`。
 - 候选生成时保存正式计划、订单和执行事实基线。采纳时基线已变化返回 `CANDIDATE_BASELINE_STALE`；旧候选没有基线时返回 `CANDIDATE_BASELINE_MISSING`。这两类结果仍可预览，重新预排后再采纳。
 
 ## MES 派工与回执
@@ -122,8 +153,10 @@ cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18091
 
 - 部署先执行 `backend/sql/041_mes_report_openapi.sql`。将 `MES_REPORT_OPENAPI_URL`、`MES_REPORT_OPENAPI_APPKEY` 和 `MES_REPORT_OPENAPI_SECRET` 配在服务进程的环境变量中；本地也可放在 Git 忽略的 `backend/env/.env.mes.local`。SK 仅用于后端签名。未配置 OpenAPI 地址时继续兼容旧 `NODERED_MES_ACTUAL_TRIGGER_URL`。
 - “滚动计划 → 手动同步报工”需要 `MES_PUSH` 写权限。配置 OpenAPI 后，该按钮分页拉取无业务筛选的 MES 报工明细；完整读取成功后才更新缺失状态。部分 MES 部署会忽略分页参数并重复返回首批数据，系统会暂存已返回的明细并保留历史记录的在场状态，页面会明确提示“分页未生效”，避免把未返回的数据误标为缺失。空结果不生成实绩；上游 HTTP、业务或分页错误不改变已导入的记录。
-- MES 当前未返回稳定明细 ID、APS 任务 ID 或实际报工时间。按报工单号、工单 ID、物料 ID、工序 ID 合并未变明细；同组重复或内容变化标记冲突，不自动计量。点“核对入账”，选择工单、物料和工序匹配的已下发任务，并填写实际报工时间。使用现有执行事件入账，沿用数量、完成冻结与事务校验；重复确认同一条不会重复计量。没有匹配任务或没有报工的任务仍待确认。
-- `POST /api/v1/integration/mes/events` 与兼容入口 `/api/v1/integration/mes/device-events` 共用执行事件处理。开工 `started`、报工 `report`、完工 `completed`、暂停 `paused` 和废品 `scrap` 必须指定 `taskId`、带时区的 `eventTime`，任务须属于正式或已归档版本且存在原下发记录。候选任务返回 409 `MES_TASK_VERSION_INVALID`，无下发记录返回 409 `MES_TASK_NOT_DISPATCHED`。回执未到但已有持久下发预留的任务可接收先到的执行事件；原版本归档后仍接收其有效迟到实绩。
-- 可选的 `scheduleVersionId`、`batchId`、`orderId`、`orderProcessId`、`resourceId`、`resourceCode` 必须与原任务/下发边界一致。两个入口共享 `eventId`、`idempotencyKey` 的去重范围；同键同内容重试返回 `duplicate: true`，内容冲突返回 409。事件写入、完成冻结、订单状态及派工确认在同一事务提交。
-- `reportQuantity`、`goodQuantity`、`scrapQuantity` 为有限非负数，最多6位小数，上限 `999999999999.999999`。未给报工数量时取良品与废品之和；两者之和不能超过报工量，累计数量不能超过计划。NaN、无穷大、负数和不合法精度返回 422 `MES_QUANTITY_INVALID`，累计超量返回 `MES_QUANTITY_EXCEEDS_PLAN`；已有计划或累计实绩异常时返回 409 `MES_STORED_QUANTITY_INVALID`，不自动修改历史数据。
-- 设备故障 `device_fault` 和恢复 `device_recovered` 必须关联有效设备，并分别保存故障/恢复状态；生产完工通过统一完成处理更新任务和订单。两个入口保留现有“报工剩余量不超过300默认完成”的规则，记录的实际完成数量保持原值。
+- MES 当前未返回稳定明细 ID、APS 任务 ID 或实际报工时间。按报工单号、工单 ID、物料 ID、工序 ID 合并未变明细；同组重复或内容变化标记冲突，不自动计量。点“核对入账”后按工单、物料、工序和可核对的销售单号匹配有效任务。正式版本可核对入账，已归档版本须有有效原派工记录。接口未提供实际报工时间时记录入账时间。重复确认只返回原事件。
+- `POST /api/v1/integration/mes/events` 与兼容入口 `/api/v1/integration/mes/device-events` 共用执行事件处理。开工 `started`、报工 `report`、完工 `completed`、暂停 `paused` 和废品 `scrap` 必须指定 `taskId`、带时区的 `eventTime`，任务须属于正式或已归档版本且存在原下发记录。候选任务返回 409 `MES_TASK_VERSION_INVALID`，无下发记录返回 409 `MES_TASK_NOT_DISPATCHED`。回执未到但已有持久下发预留的任务可接收先到的执行事件；原版本归档后，订单行仍有效且余量尚未拆排时，原派工任务仍可接收迟到实绩。
+- 可选的 `scheduleVersionId`、`batchId`、`orderId`、`orderProcessId`、`resourceId`、`resourceCode` 必须与原任务/下发边界一致。两个入口共享 `eventId`、`idempotencyKey` 的去重范围；同键同内容重试返回 `duplicate: true`，内容冲突返回 409。执行事件、任务执行锁和派工确认在同一事务提交。
+- `reportQuantity`、`goodQuantity`、`scrapQuantity` 为有限非负数，最多6位小数，上限 `999999999999.999999`。未给报工数量时取良品与废品之和；两者之和不能超过本次报工量。普通报工允许超产，实报照实累计，可滚动数量最低为零。废品事件仍执行累计数量上限。非法数字或精度返回 422 `MES_QUANTITY_INVALID`。
+- 设备故障 `device_fault` 和恢复 `device_recovered` 必须关联有效设备。
+- 金蝶明细状态 5 同步成功后，该行退出当前计划、派工选择和报工。随后首次送达的生产报工返回 409，不新增实绩或计算余量。已入账事件按原幂等键和内容重放只返回确认。完工前的实报量、历史计划和原派工回执可查询。
+- 金蝶明细仍有效时，MES 完成事件只记录实绩。计划 500 件、已报 200 件时，符合手动拆排条件的任务可以重排剩余 300 件。
