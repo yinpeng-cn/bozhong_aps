@@ -347,34 +347,29 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             filtered_total = int(db.execute(text(f'''select count(*) from t_ord_base_production_order o
                 {master_joins}
                 where {clause}'''), params).scalar() or 0)
-    route_labels, global_line_map = {}, {}
-    if rows:
-        # Include siblings outside this filter/page so line suffixes stay stable.
-        # Variant labels use every active sibling; display labels use visible ones.
+    route_labels = {}
+    variant_rows = [row for row in rows if (row['_configured_route'] or {}).get('variants')]
+    if variant_rows:
+        # Historic route variants can refer to a line by its old suffixed label.
         line_rows = db.execute(text(f'''select * from (
-            select o.c_order_id,o.c_order_no,o.c_order_line_no,o.route_lines,o.route_index,
-                count(*) over(partition by coalesce(nullif(o.c_order_no,''),o.c_order_id)) as visible_lines,
-                row_number() over(partition by coalesce(nullif(o.c_order_no,''),o.c_order_id) order by o.c_order_id) as visible_index
-            from (
-                select src.*,count(*) over(partition by c_order_no) as route_lines,
-                    row_number() over(partition by c_order_no order by c_order_id) as route_index
-                from t_ord_base_production_order src
-                where c_order_no=any(:line_order_nos) and c_order_status<>'source_excluded' and not b_source_excluded
-                  and {order_window_sql('src')}
-            ) o where o.n_order_quantity>=500 and {scope_predicate}
+            select src.c_order_id,src.c_order_no,src.c_order_line_no,
+                count(*) over(partition by src.c_order_no) as route_lines,
+                row_number() over(partition by src.c_order_no order by src.c_order_id) as route_index
+            from t_ord_base_production_order src
+            where src.c_order_no=any(:line_order_nos) and src.c_order_status<>'source_excluded'
+              and not src.b_source_excluded and {order_window_sql('src')}
         ) lines where c_order_id=any(:line_order_ids)'''), {
-            **params,
-            'line_order_nos': list(dict.fromkeys(row['c_order_no'] for row in rows)),
-            'line_order_ids': list(dict.fromkeys(row['c_order_id'] for row in rows)),
+            'line_order_nos': list({row['c_order_no'] for row in variant_rows}),
+            'line_order_ids': [row['c_order_id'] for row in variant_rows],
         }).mappings()
         for line in line_rows:
-            order_id, order_no, line_no = line['c_order_id'], line['c_order_no'], line['c_order_line_no']
-            route_labels[order_id] = f"{order_no}-{str(line_no or line['route_index']).zfill(2)}" if line['route_lines'] > 1 else order_no
-            global_line_map[order_id] = (line['visible_lines'], str(line_no or line['visible_index']).zfill(2))
+            order_no = line['c_order_no']
+            line_no = str(line['c_order_line_no'] or line['route_index']).zfill(2)
+            route_labels[line['c_order_id']] = f'{order_no}-{line_no}' if line['route_lines'] > 1 else order_no
     sequence_counts=Counter(str(row.get('n_plan_sequence')) for row in rows if row.get('n_plan_sequence') is not None)
     items=[]; status_updates=[]
     for row_index, row in enumerate(rows, start=1):
-        item=dict(row); base_order_no=str(item.get('c_order_no') or item.get('c_order_id') or '')
+        item=dict(row)
         structure=item.pop('_route_structure', None)
         if not item.get('c_route_process_path') and isinstance(structure,list):
             # Legacy routes can contain an ordered source structure before
@@ -400,13 +395,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         item['c_product_display_name']=product_name if product_name != product_code else None
         item['c_customer_name_source']=customer_name or customer_code
         item['c_product_name_source']=product_name or product_code
-        global_count,global_line=global_line_map.get(str(item.get('c_order_id') or ''),(1,str(item.get('c_order_line_no') or 1).zfill(2)))
-        if global_count > 1:
-            line_no=global_line
-            item['c_order_line_no']=line_no
-            item['c_order_display_no']=f'{base_order_no}-{line_no}'
-        else:
-            item['c_order_display_no']=base_order_no
+        item['c_order_display_no'] = item['c_order_no'] or item['c_order_id']
         configured = item.pop('_configured_route', None) or {}
         selected = select_order_variant(configured.get('variants'), item['c_order_id'], route_labels.get(item['c_order_id']))
         steps = selected.get('processes') or configured.get('processes')

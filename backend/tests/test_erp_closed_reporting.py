@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.api.integration import sync_orders
-from app.api.scheduling import adopt
+from app.api.scheduling import adopt, adoption_preview
 from app.schemas.api import AdoptRequest
 from app.services.mes_execution import receive_mes_event
 from app.services.mes_openapi_reports import _source_key, confirm_report, list_reports, report_candidates, stage_reports
@@ -77,6 +77,34 @@ def test_closed_line_rejects_new_vouchers_and_events_but_replays_existing_event(
     assert db.scalar(text('select sum(n_report_quantity) from t_mes_actual_execution where c_task_id=:line'),
                      {'line':key+'a'}) == 200
 
+
+
+def test_adoption_preview_compares_task_facts_across_versions(db):
+    key = uuid4().hex
+    formal, candidate, line = key+'-formal', key+'-candidate', key+'-line'
+    db.execute(text("update t_aps_version_schedule_version set c_schedule_status='archived' where c_schedule_status='formal'"))
+    for version, status in ((formal, 'formal'), (candidate, 'candidate')):
+        db.execute(text("""insert into t_aps_version_schedule_version
+            (c_schedule_version_id,c_schedule_version_no,c_schedule_version_type,c_schedule_status,
+             c_rule_version_id,c_data_baseline_id,c_created_by)
+            values(:id,:id,'candidate',:status,:id,:id,'user-admin')"""), {'id': version, 'status': status})
+    db.execute(text("""insert into t_ord_base_production_order
+        (c_order_id,c_order_no,c_customer_id,c_product_id,n_order_quantity,c_quantity_unit)
+        values(:line,:key,:key,:key,500,'件')"""), {'line': line, 'key': key})
+    for version, steps in ((formal, [('same', 500), ('changed', 500), ('removed', 500)]),
+                           (candidate, [('same', 500), ('changed', 250), ('added', 500)])):
+        for step, quantity in steps:
+            db.execute(text("""insert into t_aps_task_schedule_task
+                (c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_task_status,n_plan_quantity)
+                values(:task,:version,:line,:step,'planned',:quantity)"""),
+                {'task':version+'-'+step, 'version':version, 'line':line, 'step':step, 'quantity':quantity})
+
+    preview = adoption_preview(candidate, db, {'sub': 'user-admin'})
+    assert preview['currentVersionNo'] == formal
+    assert preview['candidateVersionNo'] == candidate
+    assert [preview[field] for field in ('addedTaskCount','changedTaskCount','inheritedTaskCount','removedTaskCount')] == [1, 1, 1, 1]
+    assert db.scalar(text('select c_schedule_status from t_aps_version_schedule_version where c_schedule_version_id=:id'),
+                     {'id':candidate}) == 'candidate'
 
 
 def test_stale_rolling_candidate_recovers_only_original_selection(db):

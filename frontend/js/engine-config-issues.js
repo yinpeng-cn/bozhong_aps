@@ -11,6 +11,7 @@
     <div id="engineIssueList"></div><footer><span id="engineIssueStatus" role="status"></span>
     <button type="button" class="outline" id="engineIssueResumeDraft" hidden>返回工艺草稿</button>
     <button type="button" class="outline" id="engineIssueCheck">重新校验</button>
+    <button type="button" class="primary" id="engineIssueRunReady" hidden>仅排通过校验的订单</button>
     <button type="button" class="primary" id="engineIssueReturn">返回排产引擎</button></footer>`;
   const tracker=document.createElement('aside');
   tracker.id='engineIssueTracker';
@@ -86,6 +87,10 @@
   function summary(){
     const required=groups.filter(g=>g.required);
     const affected=new Set(required.flatMap(g=>[...g.orderIds]));
+    if(session.allowReadySubset){
+      const ready=session.items.filter(item=>item.ready).length;
+      return `${session.orders.length} 条订单明细 · ${ready} 条通过校验${affected.size?` · ${affected.size} 条待处理`:''}`;
+    }
     return required.length?session.orders.length+' 张已选，'+required.length+' 项待处理，影响 '+affected.size+' 张订单':
       session.orders.length+' 张已选，排产条件已满足';
   }
@@ -103,6 +108,10 @@
     $('engineIssueStatus').textContent=status;
     $('engineIssueCheck').disabled=session.checking||opening;
     $('engineIssueResumeDraft').hidden=!session.processDraftBlocked;
+    const readyCount=session.items.filter(item=>item.ready).length;
+    $('engineIssueRunReady').hidden=!session.allowReadySubset||!readyCount||page!=='engine';
+    $('engineIssueRunReady').disabled=session.checking||opening;
+    $('engineIssueRunReady').textContent=`仅排通过校验的订单（${readyCount}）`;
     const mayEdit=window.BZAccess?.state.ready && window.BZAccess.can('MASTER_DATA_WRITE','write');
     $('engineIssueList').innerHTML=groups.map((group,index)=>{
       const contexts=[...group.contexts].filter(Boolean).map(esc);
@@ -137,11 +146,11 @@
     if(dialog.open)dialog.close();
     render();
   }
-  function track(orders,items,conflicts=[]){
+  function track(orders,items,conflicts=[],{allowReadySubset=false}={}){
     reset();
     const formalTaskIds=[...new Set(conflicts.flatMap(c=>[c.formalToolingTaskId,...(c.configIssues||[]).map(i=>i.formalToolingTaskId)]).filter(Boolean))];
     session={orders:orders.map(r=>({c_order_id:r.c_order_id,c_order_no:r.c_order_no,c_product_id:r.c_product_id})),
-      conflicts,items,formalTaskIds,source:page()||'engine',scroll:window.scrollY,sourceControl:document.activeElement?.id,checking:false,error:'',id:operationId()};
+      conflicts,items,formalTaskIds,allowReadySubset,source:page()||'engine',scroll:window.scrollY,sourceControl:document.activeElement?.id,checking:false,error:'',id:operationId()};
     persist();
     groups=normalize(items,conflicts);
     if(!groups.length){reset();return false}
@@ -171,6 +180,7 @@
         if(selection?.owner===owner())sessionStorage.setItem('bz.engine.selection',JSON.stringify({...selection,ids:selection.ids.filter(id=>!removed.has(id))}))
       }
       session.items=result.items.filter(r=>visible.has(r.orderId));
+      if(session.allowReadySubset)window.dispatchEvent(new CustomEvent('bz:engine-readiness-checked',{detail:{items:session.items}}));
       const retained=session.conflicts.filter(c=>!removed.has(c.orderId)&&c.rerunRequired!==false);
       groups=normalize(session.items,retained);
       const target=session.target;
@@ -335,6 +345,11 @@
     dialog.close();
   };
   $('engineIssueCheck').onclick=()=>requestCheck();
+  $('engineIssueRunReady').onclick=()=>{
+    if(!session?.allowReadySubset||session.checking||opening)return;
+    const ids=session.items.filter(item=>item.ready).map(item=>item.orderId);
+    if(ids.length){dialog.close();window.BZEngineRunReadyOrders?.(ids)}
+  };
   $('engineIssueReturn').onclick=()=>{closeEditors();goTo(session.source);dialog.close()};
   entry.onclick=showList;
   tracker.querySelector('button').onclick=showList;

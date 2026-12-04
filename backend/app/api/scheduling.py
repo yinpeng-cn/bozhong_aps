@@ -7,6 +7,7 @@ from app.services.execution_completion import (
     remaining_to_schedule,
 )
 from app.services.workshop_binding import process_workshops
+from collections import Counter
 from datetime import datetime, timezone, timedelta
 from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -683,6 +684,48 @@ def _rolling_retry(db, user_id, version_id):
     return _remaining_rolling_selection(db, user_id, source, selection['taskIds'])
 
 
+def _adoption_task_impact(current, candidate):
+    fields = ('c_order_id', 'c_order_process_id', 'c_resource_id', 'd_plan_start_time',
+              'd_plan_end_time', 'n_plan_quantity', 'c_task_status')
+    before = Counter(tuple(row[field] for field in fields) for row in current)
+    after = Counter(tuple(row[field] for field in fields) for row in candidate)
+    inherited = (before & after).total()
+    removed_by_process, added_by_process = Counter(), Counter()
+    for key, count in (before - after).items():
+        removed_by_process[key[:2]] += count
+    for key, count in (after - before).items():
+        added_by_process[key[:2]] += count
+    changed = (removed_by_process & added_by_process).total()
+    return {'addedTaskCount': len(candidate) - inherited - changed, 'changedTaskCount': changed,
+            'inheritedTaskCount': inherited, 'removedTaskCount': len(current) - inherited - changed}
+
+
+@router.get('/schedule-versions/{version_id}/adoption-preview')
+def adoption_preview(version_id: str, db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_ADOPT'))):
+    cte, params, restricted = visible_tasks(db, user['sub'], effective_only=True)
+    rows = db.execute(text(cte + ''' select v.c_schedule_version_id, v.c_schedule_version_no, v.c_schedule_status,
+        v.n_expected_version, t.c_task_id, t.c_order_id, t.c_order_process_id, t.c_resource_id,
+        t.d_plan_start_time, t.d_plan_end_time, t.n_plan_quantity, t.c_task_status
+        from t_aps_version_schedule_version v
+        left join visible_tasks t using(c_schedule_version_id)
+        where v.c_schedule_version_id=:version or v.c_schedule_version_id=(
+            select c_schedule_version_id from t_aps_version_schedule_version where c_schedule_status='formal'
+            order by d_adopted_time desc nulls last limit 1)'''), {**params, 'version': version_id}).mappings().all()
+    proposed = [row for row in rows if row['c_schedule_version_id'] == version_id]
+    if not proposed or proposed[0]['c_schedule_status'] != 'candidate':
+        raise HTTPException(409, detail={'code':'VERSION_NOT_CANDIDATE','message':'候选版本不存在或已处理'})
+    candidate = [row for row in proposed if row['c_task_id']]
+    if restricted and not candidate:
+        raise HTTPException(403, detail={'code':'DATA_SCOPE_DENIED','message':'候选版本不在当前数据范围内'})
+    formal = [row for row in rows if row['c_schedule_status'] == 'formal']
+    current = [row for row in formal if row['c_task_id']]
+    visible_formal = current if restricted else formal
+    return {'candidateVersionNo': proposed[0]['c_schedule_version_no'],
+            'currentVersionNo': visible_formal[0]['c_schedule_version_no'] if visible_formal else None,
+            'expectedVersion': proposed[0]['n_expected_version'], 'scopeFiltered': restricted,
+            **_adoption_task_impact(current, candidate)}
+
+
 @router.post('/schedule-versions/{version_id}/adopt')
 def adopt(version_id: str, body: AdoptRequest, db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_ADOPT'))):
     lock_adoption_state(db)
@@ -888,6 +931,7 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
             return {'sourceVersionId':body.schedule_version_id,'sourceVersionNo':source['c_schedule_version_no'],
                     'selectedTaskCount':len(requested or selected_ids),'affectedTaskCount':len(selected_ids),
                     'affectedOrderCount':len(selected_orders),
+                    'affectedProductionOrderCount':len({row['c_order_no'] or row['c_order_id'] for row in selected_rows}),
                     'pausedTaskCount':sum(row['c_task_status']=='paused' for row in all_rows),
                     'pausedPredecessors':[
                         {'taskId':row['c_task_id'],'orderNo':row['c_order_no'],'productId':row['c_product_id'],

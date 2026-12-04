@@ -772,7 +772,8 @@ def _pool_routes(db: Session) -> dict:
         order['c_product_display_name']=name if name != str(row['c_product_id'] or '').strip() else None
         base=str(row['c_order_no'] or row['c_order_id'] or '')
         line=str(row['c_order_line_no'] or row['line_index']).zfill(2)
-        order['c_order_display_no']=f'{base}-{line}' if row['line_count'] > 1 else base
+        order['c_order_display_no'] = base
+        order['legacy_route_order_key'] = f'{base}-{line}' if row['line_count'] > 1 else base
         orders.append(order)
         if row['c_route_id'] is not None:
             items.setdefault(row['c_route_id'],{

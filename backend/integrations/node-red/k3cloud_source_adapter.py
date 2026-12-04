@@ -426,7 +426,7 @@ def _sales_demand_customers(client: K3Client, order_rows: list) -> dict[str, tup
     refs = {
         str(row[12]).strip()
         for row in order_rows
-        if isinstance(row, list) and len(row) > 12 and not str(row[10] or "").strip() and row[12]
+        if isinstance(row, list) and len(row) > 12 and not str(row[10] or "").strip() and str(row[12] or "").strip()
     }
     if not refs:
         return {}
@@ -770,7 +770,6 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
     # human-facing order number, material and process fields below.
     order_id_occurrences: dict[str, int] = {}
     unmapped_customer_orders: list[str] = []
-    unmapped_lines: list[tuple[str, dict]] = []
     excluded_status_counts: dict[str, int] = {}
     excluded_bill_type_count = 0
     excluded_quantity_count = 0
@@ -816,27 +815,18 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
             customer_code, customer_name = sales_demand_customers[sales_demand_no]
         customer_id = customer_code
         base_order_id = f"{fid}-{product_code}"
-        if not customer_id:
-            unmapped_customer_orders.append(str(order_no))
-            if not include_terminal_orders:
-                # A missing customer prevents importing new rows. Existing
-                # lines still count as present in the complete ERP window.
-                unmapped_lines.append((base_order_id, {
-                    "sourceHeaderId": str(fid), "sourceEntryId": str(row[17]),
-                    "orderTime": order_time, "orderQuantity": float(source_quantity),
-                    "billTypeCode": _mo_status(row[15]), "businessStatus": business_status,
-                    "membershipOnly": True, "sourceUpdateTime": now,
-                }))
-            continue
         plan_start = _plan_time(row[7], 'FPlanStartDate')
         plan_finish = _plan_time(row[8], 'FPlanFinishDate', required=True)
-        customers.setdefault(customer_id, {
-            "customerId": customer_id,
-            "customerCode": customer_code or customer_id,
-            "customerName": customer_name or customer_id,
-            "customerGrade": "C",
-            "sourceUpdateTime": now,
-        })
+        if customer_id:
+            customers.setdefault(customer_id, {
+                "customerId": customer_id,
+                "customerCode": customer_code or customer_id,
+                "customerName": customer_name or customer_id,
+                "customerGrade": "C",
+                "sourceUpdateTime": now,
+            })
+        else:
+            unmapped_customer_orders.append(str(order_no))
         occurrence = order_id_occurrences.get(base_order_id, 0)
         order_id_occurrences[base_order_id] = occurrence + 1
         order_id = base_order_id if occurrence == 0 else f"{base_order_id}-{occurrence + 1}"
@@ -871,23 +861,14 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
             "sourceUpdateTime": now,
         })
 
-    membership_only = []
-    for base_order_id, line in unmapped_lines:
-        occurrence = order_id_occurrences.get(base_order_id, 0)
-        order_id_occurrences[base_order_id] = occurrence + 1
-        line["orderId"] = base_order_id if occurrence == 0 else f"{base_order_id}-{occurrence + 1}"
-        membership_only.append(line)
-
     existing = tracked_source_lines(aps_token)
-    resolved, terminal_updates = resolve_order_lines(client, orders + membership_only, existing, now)
-    membership_only = [row for row in resolved if row.get('membershipOnly')]
-    orders = [row for row in resolved if not row.get('membershipOnly')]
+    orders, terminal_updates = resolve_order_lines(client, orders, existing, now)
 
     if orders_only:
         # Always return the complete order window and explicit terminal updates.
         # Only new lines, changed quantities/products or missing product masters
         # need BOM/route detail reads during a manual order-pool refresh.
-        pool_entities = {'customers': list(customers.values()), 'orders': orders + membership_only + terminal_updates}
+        pool_entities = {'customers': list(customers.values()), 'orders': orders + terminal_updates}
         needed = _products_for_order_refresh(orders, existing)
         products = {code: product for code, product in products.items() if code in needed}
         pool_snapshot = {'sourceUpdatedAt': now, 'ordersComplete': True, 'entities': pool_entities,
@@ -1068,14 +1049,8 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
             continue
         calendar.append({"calendarId": str(row[0]), "workshopCode": str(row[6] or "") if len(row) > 6 else None, "calendarDate": str(row[3]), "workingDay": bool(row[7]) if len(row) > 7 and row[7] is not None else True, "workPeriods": ([{"name": "K3", "start": str(row[4] or ""), "end": str(row[5] or ""), "break": 0}] if len(row) > 5 and row[4] and row[5] else []), "sourceUpdateTime": now})
 
-    # Some K3 production documents are internal semi-finished-goods orders
-    # (for example SCDD03_SYS) and intentionally have neither FCustId nor a
-    # referenced sales-demand document.  They cannot be written as APS
-    # customer orders without inventing a customer.  Keep the valid customer
-    # orders in this batch and expose the skipped source documents in the
-    # diagnostics so Node-RED/APS can report the data-quality gap.
     process_count = sum(len(route.get("processes") or []) for route in routes)
-    return {"sourceUpdatedAt": now, "ordersComplete": not include_terminal_orders, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders + membership_only + terminal_updates, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders), "terminalUpdates": len(terminal_updates)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
+    return {"sourceUpdatedAt": now, "ordersComplete": not include_terminal_orders, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders + terminal_updates, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders), "terminalUpdates": len(terminal_updates)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
 
 
 class Handler(BaseHTTPRequestHandler):

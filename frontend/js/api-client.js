@@ -57,11 +57,22 @@
     },
     evaluations: () => request('/aps/evaluations'),
     schedule: (orderIds, ruleVersionId=null, {pendingOnly=false,sourceVersionId=null}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly,source_version_id:sourceVersionId})}),
-    scheduleReadiness: (orderIds=[],formalTaskIds=[]) => {
-      const query = new URLSearchParams();
-      orderIds.forEach(id => query.append('order_ids', id));
-      formalTaskIds.forEach(id => query.append('formal_task_ids', id));
-      return request(`/aps/schedule-readiness?${query}`);
+    scheduleReadiness: async (orderIds=[],formalTaskIds=[]) => {
+      const check = ids => {
+        const query = new URLSearchParams();
+        ids.forEach(id => query.append('order_ids', id));
+        formalTaskIds.forEach(id => query.append('formal_task_ids', id));
+        return request(`/aps/schedule-readiness?${query}`);
+      };
+      if(orderIds.length<=40)return check(orderIds);
+      const merged={ready:true,selectionChanged:false,items:[],blocked:[],formalToolingIssues:[],remainingOrderIds:[]};
+      for(let offset=0;offset<orderIds.length;offset+=40){
+        const batch=await check(orderIds.slice(offset,offset+40));
+        merged.ready &&= batch.ready;
+        merged.selectionChanged ||= batch.selectionChanged;
+        for(const key of ['items','blocked','formalToolingIssues','remainingOrderIds'])merged[key].push(...batch[key]);
+      }
+      return merged;
     },
     versions: () => request('/aps/schedule-versions'),
     risks: () => request('/aps/risks'),

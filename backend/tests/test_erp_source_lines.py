@@ -60,10 +60,11 @@ def test_manual_refresh_only_reads_catalogs_needed_for_orders():
     assert adapter._products_for_order_refresh(orders,existing) == {'Pquantity','changed','Pmissing','Pnew'}
 
 
-def test_order_only_snapshot_keeps_full_membership_and_terminal_updates(monkeypatch):
+@pytest.mark.parametrize(('customer', 'sale'), [('C1', 'SO'), ('', ' ')])
+def test_order_only_snapshot_keeps_full_membership_and_terminal_updates(monkeypatch, customer, sale):
     from datetime import datetime
     now = datetime.now(adapter.ZoneInfo('Asia/Shanghai')).date().isoformat()
-    rows = [[101,'MO',now,'C','P','Product',500,now,now,'org','C1','customer','SO','','3',
+    rows = [[101,'MO',now,'C','P','Product',500,now,now,'org',customer,customer,sale,'','3',
              'SCDD03_SYS','type',1]]
     def read(client, start, end, *, page_size, complete):
         assert complete
@@ -78,6 +79,9 @@ def test_order_only_snapshot_keeps_full_membership_and_terminal_updates(monkeypa
     assert set(snapshot['entities']) == {'orders','customers'}
     orders = snapshot['entities']['orders']
     assert [r['orderId'] for r in orders]==['old-a','old-b']
+    assert orders[0]['customerId'] == customer
+    assert orders[0]['productId'] == 'P' and not orders[0].get('membershipOnly')
+    assert [row['customerId'] for row in snapshot['entities']['customers']] == ([customer] if customer else [])
     assert orders[1]['statusOnly'] and orders[1]['businessStatus']=='5'
 
 
@@ -105,3 +109,28 @@ def test_sales_customer_lookup_batches_missing_header_customers_and_pages():
     rows = [[None]*10+[None,None,ref] for ref in refs]+[[None]*10+['already','customer','skip']]
     assert set(adapter._sales_demand_customers(source, rows)) == set(refs)
     assert len(source.calls)==3 and all('skip' not in cond for cond,_ in source.calls)
+
+
+def test_erp_order_without_customer_can_be_locked_and_later_linked(db):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    from app.api.integration import sync_orders
+    from app.api.orders import lock_order
+
+    key = uuid4().hex
+    now = datetime.now(timezone.utc)
+    order = {'orderId': key, 'productId': 'PRODUCT', 'orderQuantity': 3000, 'quantityUnit': '件',
+             'businessStatus': '4', 'customerDueTime': now.isoformat(), 'materialReadyStatus': 'UNKNOWN',
+             'sourceUpdateTime': now.isoformat()}
+    user = {'sub': 'test-planner'}
+    assert sync_orders({'items': [order]}, db, user)['created'] == 1
+    lookup = text('''select c_customer_id,c_customer_grade_snapshot,b_locked from t_ord_base_production_order
+                     where c_order_id=:id''')
+    assert tuple(db.execute(lookup, {'id': key}).one()) == ('', 'C', False)
+    assert lock_order(key, locked=True, db=db, user=user)['locked']
+    order.update(customerId='ERP-CUSTOMER-'+key, sourceUpdateTime=(now + timedelta(seconds=1)).isoformat())
+    assert sync_orders({'items': [order]}, db, user)['updated'] == 1
+    assert tuple(db.execute(lookup, {'id': key}).one()) == (order['customerId'], 'C', True)

@@ -235,7 +235,11 @@
   function status(row){
     if(row.paused)return '已暂停';
     if(row.pendingSchedule)return '待排产';
-    return row.erpStatus||'金蝶状态待同步';
+    if(row.taskStatus==='completed')return '已完成';
+    if(['running','in_progress'].includes(row.taskStatus)||row.actual>0)return '执行中';
+    if(row.taskStatus==='dispatched'||row.dispatchStatus==='success')return '已下发';
+    if(['planned','ready','delayed'].includes(row.taskStatus))return '未开工';
+    return '状态待确认';
   }
   function rolling(row){return row.canRoll&&!row.paused?row.rollingQuantity??Math.max(0,row.plan-(row.actual??0)):0}
   function quantityGap(row){return row.actual===null?'尚未报工':row.plan>row.actual?'距计划 '+(row.plan-row.actual).toLocaleString():row.plan<row.actual?'超产 '+(row.actual-row.plan).toLocaleString():'与计划相符'}
@@ -2181,7 +2185,8 @@
       const qty = rolling(row);
       return `<tr data-id="${esc(row.id)}" class="${row.paused?'actual-paused':''}">
         <td><input class="actual-check" type="checkbox" aria-label="选择 ${esc(row.order)} ${esc(row.process)}" ${selected.has(row.id)?'checked':''} ${selectable?'':'disabled'}></td>
-        <td><span class="actual-state ${state==='未完成'?'gap':'missing'}">${esc(state)}</span></td>
+        <td><span class="actual-state ${state==='已完成'?'done':state==='执行中'?'gap':'missing'}">${esc(state)}</span>
+          <small class="actual-erp-status">金蝶：${esc(row.erpStatus||'待同步')}</small></td>
         <td><b>${esc(row.order)}</b><small>${esc(row.product)}</small></td>
         <td><b>${esc(row.process)}</b><small>${esc(row.device)}</small></td>
         <td><b>${esc(row.date||'—')}</b><small>${esc(row.time)}</small></td>
@@ -2355,7 +2360,8 @@
         <div class="impact-grid">
           <div><b>${preview.affectedTaskCount}</b><span>待重排任务</span></div>
           <div><b>${Number(preview.remainingQuantity).toLocaleString()}</b><span>待重排件数</span></div>
-          <div><b>${preview.affectedOrderCount}</b><span>涉及订单</span></div>
+          <div><b>${preview.affectedProductionOrderCount??preview.affectedOrderCount}</b><span>${preview.affectedProductionOrderCount==null?'涉及订单明细':'涉及订单'}</span>
+            ${preview.affectedProductionOrderCount==null?'':`<small>${preview.affectedOrderCount} 条订单明细</small>`}</div>
           <div><b>${preview.pausedTaskCount}</b><span>已暂停</span></div>
         </div>
         <div class="impact-list">
@@ -2570,13 +2576,17 @@
         device:codes.get(item.c_resource_id)||item.c_resource_id||item.device||'—',
         plan:Number(item.n_plan_quantity||item.plan||0),
         actual:item.has_report===false||item.actual_quantity==null?null:Number(item.actual_quantity),
-        erpStatus:item.erp_business_status,completed:item.c_order_status==='completed',canRoll:item.can_roll_default===true,
+        erpStatus:item.erp_business_status,taskStatus:item.c_task_status,dispatchStatus:item.dispatch_status,canRoll:item.can_roll_default===true,
         canChangePlanStatus:item.can_change_plan_status===true,dispatchBatch:item.dispatch_batch,
         rollingQuantity:item.rolling_quantity==null?null:Number(item.rolling_quantity),
         paused:item.c_task_status==='paused',pendingSchedule:item.c_task_status==='pending_schedule',
         remark:item.c_task_status==='paused'?(item.c_freeze_reason||''):''
       };
     });
+    const filterDates=[...new Set(actualTasks.map(task=>task.date).filter(Boolean))].sort();
+    const dateSelect=$('#actualDateFilter'),previousDate=dateSelect.value;
+    dateSelect.replaceChildren(new Option('全部日期',''),...filterDates.map(date=>new Option(date,date)));
+    if(filterDates.includes(previousDate))dateSelect.value=previousDate;
   }
   function hydrateBackendActuals(scheduleVersionId, items){
     const backendVersion=officialBackendSnapshot?.backendVersion;

@@ -1356,6 +1356,8 @@
 .rolling-order-task:last-child{border-bottom:0}
 .rolling-order-task strong,.rolling-order-task small{display:block;overflow-wrap:anywhere}
 .rolling-order-task small{margin-top:3px;color:#667b91}
+.actual-table .actual-erp-status{display:block;margin-top:3px;color:#65778a;white-space:nowrap}
+.impact-grid small{display:block;margin-top:4px;color:#65778a}
 .rolling-order-state{justify-self:start;padding:3px 7px;border-radius:4px;color:#235da7;background:#edf5ff;white-space:nowrap}
 .rolling-order-state.is-paused{background:#fff3df;color:#8c5415}
 .rolling-order-quantity{text-align:right;white-space:nowrap}

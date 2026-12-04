@@ -160,7 +160,7 @@
     if(!route)return null;
     const list=listForRoute(route),specific=list.slice(1);
     return specific.find(v=>v.orders?.includes(orderMeta[order]?.id||order))
-      ||specific.find(v=>v.orders?.includes(orderLabel(order)))||list[0]||null;
+      ||specific.find(v=>v.orders?.includes(orderMeta[order]?.legacyKey||order))||list[0]||null;
   }
   function canonicalProcessName(value){const name=String(value||'');return name.includes('印刷')?'印刷':name}
   function taskTools(task){
@@ -282,10 +282,11 @@
     clearOrderMeta();
     const byRoute=new Map();
     (items||[]).forEach(order=>{
-      const display=String(order.c_order_display_no||order.c_order_no||order.c_order_id||'').trim();
+      const display=String(order.c_order_no||order.c_order_display_no||order.c_order_id||'').trim();
       if(!display)return;
       const meta={
         id:String(order.c_order_id||display),
+        legacyKey:String(order.legacy_route_order_key||order.c_order_display_no||display),
         route:String(order.c_route_code||order.c_route_id||'').trim(),
         routeId:String(order.c_route_id||'').trim(),
         routeCode:String(order.c_route_code||'').trim(),
@@ -295,7 +296,8 @@
         status:String(order.c_order_status||'').trim(),
         display
       };
-      [display,order.c_order_id].filter(Boolean).forEach(key=>{orderMeta[String(key)]=meta});
+      orderMeta[meta.legacyKey]=meta;
+      orderMeta[meta.id]=meta;
       // 工艺配置需要能定位到计划池中的锁定订单；之前这里只收集
       // scheduled/dispatched/completed，导致待排产订单在路线页显示为
       // “当前无排产工单”，用户无法为这张订单找到对应的路线和工时。
