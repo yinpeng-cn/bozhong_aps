@@ -152,6 +152,7 @@ def attach_run_issues(db, conflicts, operations, orders, resources, inherited):
                'routeId': order.get('routeId') or formal.get('c_route_id'),
                'routeCode': order.get('routeCode') or formal.get('c_route_code'),
                'effectiveRouteId': order.get('effectiveRouteId'), 'routeVariant': order.get('routeVariant'),
+               'processId': formal.get('c_process_id'),
                'processCode': conflict.get('processCode') or op.get('process_code') or formal.get('c_process_code'),
                'processName': conflict.get('processName') or op.get('process_name') or formal.get('c_process_name')}
         base = {**ctx, 'code': code, 'taskId': task_id, 'rerunRequired': True,
@@ -174,6 +175,11 @@ def attach_run_issues(db, conflicts, operations, orders, resources, inherited):
             targets = missing_route_issue(conflict.get('editableRouteId'),ctx['productId'])['targets']
         elif code == 'ROUTE_DURATION_MISSING':
             targets = [process_target(ctx, 'takt')]
+            resource = by_ref.get(conflict.get('resourceId') or formal.get('c_resource_id'))
+            if resource and _editable_device(resource):
+                targets.insert(0, device_target(resource, ctx['processCode'], 'takt'))
+        elif code == 'ROUTE_VARIANT_CHANGED':
+            targets = [process_target(ctx, 'structure')]
         elif code in ('OUTSOURCE_RULE_INVALID', 'OUTSOURCE_MODE_INVALID', 'OUTSOURCE_LOT_LIMIT', 'OUTSOURCE_CAPACITY_INSUFFICIENT'):
             targets = [process_target(ctx, 'outsource')]
         conflict['configIssues'] = [{**base, 'targets': targets}]

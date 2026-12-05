@@ -40,6 +40,8 @@ def ensure_order_route(db, order_id, route_id, effective_rows):
         from t_ord_route_order_process where c_order_id=:id and c_process_status<>'superseded'"""),
         {'id': order_id}).mappings().all()
     desired = {(row['n_sequence_no'], row['c_process_id']) for row in effective_rows}
+    quantities = {(row['n_sequence_no'], row['c_process_id']): row.get('n_planned_quantity')
+                  for row in effective_rows}
     current = {(row['n_sequence_no'], row['c_process_id']) for row in existing}
     retired = [row['c_order_process_id'] for row in existing if (row['n_sequence_no'], row['c_process_id']) not in desired]
     if retired:
@@ -49,4 +51,5 @@ def ensure_order_route(db, order_id, route_id, effective_rows):
         db.execute(text("""insert into t_ord_route_order_process
             (c_order_process_id,c_order_id,c_route_id,c_process_id,n_sequence_no,n_planned_quantity)
             values (:id,:order,:route,:process,:seq,:qty)"""),
-            {'id': new_id('op'), 'order': order_id, 'route': route_id, 'process': pid, 'seq': seq, 'qty': quantity})
+            {'id': new_id('op'), 'order': order_id, 'route': route_id, 'process': pid, 'seq': seq,
+             'qty': quantities[seq, pid] if quantities[seq, pid] is not None else quantity})

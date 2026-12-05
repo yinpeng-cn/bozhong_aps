@@ -9,6 +9,7 @@ from app.db.session import get_db
 from app.services.adoption_baseline import lock_plan_writer
 from app.security import get_current_user, require_permission, apply_interface_scope, scope_allows
 from app.services.ids import new_id
+from app.services.material_status import purchase_readiness
 from app.services.customer_grade import current_customer_grade
 from app.services.order_window import erp_order_time, erp_order_window
 from app.services.error_codes import ERP_ORDER_IDEMPOTENCY_PAYLOAD_CONFLICT
@@ -105,7 +106,7 @@ _ERP_ORDER_WRITE_ROWS = """jsonb_to_recordset(cast(:rows as jsonb)) as incoming(
     bill_type_code text, bill_type_name text, has_plan_start boolean, has_plan_finish boolean,
     material text, grade text, source_time timestamptz, route_id text, route_code text, spec text,
     material_code text, sales_order_no text, remark text, source_metadata jsonb, order_type text,
-    explicit_active boolean, header text, entry text
+    explicit_active boolean, header text, entry text, purchase_materials jsonb, purchase_arrival timestamptz
 )"""
 
 _ERP_ORDER_UPDATE = text(f"""
@@ -117,7 +118,13 @@ _ERP_ORDER_UPDATE = text(f"""
         c_erp_bill_type_name=coalesce(incoming.bill_type_name,o.c_erp_bill_type_name),
         d_erp_plan_start_time=case when incoming.has_plan_start then incoming.plan_start else o.d_erp_plan_start_time end,
         d_erp_plan_finish_time=case when incoming.has_plan_finish then incoming.plan_finish else o.d_erp_plan_finish_time end,
-        c_material_ready_status=case when o.c_material_ready_status in ('READY','齐套','已齐套')
+        j_purchase_materials=coalesce(incoming.purchase_materials,o.j_purchase_materials),
+        d_expected_arrival_time=case when incoming.purchase_materials is not null and not o.b_material_exception_active
+                                     then incoming.purchase_arrival else o.d_expected_arrival_time end,
+        c_material_ready_status=case when o.b_material_exception_active then o.c_material_ready_status
+                                     when incoming.purchase_materials is not null then incoming.material
+                                     when o.j_purchase_materials is not null then o.c_material_ready_status
+                                     when o.c_material_ready_status in ('READY','齐套','已齐套')
                                      then o.c_material_ready_status else incoming.material end,
         c_customer_grade_snapshot=coalesce(incoming.grade,o.c_customer_grade_snapshot),
         c_route_id=coalesce(incoming.route_id,o.c_route_id),c_route_code=coalesce(incoming.route_code,o.c_route_code),
@@ -146,11 +153,11 @@ _ERP_ORDER_INSERT = text(f"""
         d_customer_due_time,d_order_time,c_material_ready_status,c_customer_grade_snapshot,
         c_route_id,c_route_code,c_specification,c_material_code,c_sales_order_no,c_order_remark,
         j_route_snapshot,c_order_type,d_source_update_time,d_erp_plan_start_time,d_erp_plan_finish_time,
-        c_erp_bill_type_code,c_erp_bill_type_name,c_erp_source_header,c_erp_source_entry
+        c_erp_bill_type_code,c_erp_bill_type_name,c_erp_source_header,c_erp_source_entry,j_purchase_materials,d_expected_arrival_time
     )
     select id,no,line,customer,product,qty,unit,due,order_time,material,grade,route_id,route_code,spec,
         material_code,sales_order_no,remark,source_metadata,order_type,source_time,plan_start,plan_finish,
-        bill_type_code,bill_type_name,header,entry
+        bill_type_code,bill_type_name,header,entry,purchase_materials,purchase_arrival
     from {_ERP_ORDER_WRITE_ROWS}
 """)
 
@@ -239,6 +246,14 @@ def merge_erp_orders(payload: dict, db: Session, *, snapshot_locked: bool = Fals
         oid=str(item.get('orderId') or item.get('order_id') or '')
         if 'identityReview' in item:
             review.append({'orderId': oid, 'orderNo': item.get('orderNo'), 'entries': item['identityReview']})
+            if item.get('purchaseIdentityUnresolved') and item.get('membershipOnly'):
+                db.execute(text("""update t_ord_base_production_order set j_purchase_materials='[]'::jsonb,
+                    c_material_ready_status=case when b_material_exception_active then c_material_ready_status else 'UNKNOWN' end,
+                    d_expected_arrival_time=case when b_material_exception_active then d_expected_arrival_time end,
+                    d_update_time=now()
+                    where c_order_id=:id and c_erp_source_entry is null and j_purchase_materials is null
+                      and (d_source_update_time is null or d_source_update_time<=:source)"""),
+                    {'id':oid, 'source':_source_time(item.get('sourceUpdateTime'))})
             ignored += 1
             continue
         header, entry = item.get('sourceHeaderId'), item.get('sourceEntryId')
@@ -261,6 +276,14 @@ def merge_erp_orders(payload: dict, db: Session, *, snapshot_locked: bool = Fals
         # Keep ERP metadata separate from the user's free-form remark. The
         # plan-pool response combines the two in its existing remark column.
         source_metadata = {'erpBusinessStatus': business_status} if business_status else {}
+        if 'imposition' in item:
+            imposition = item['imposition']
+            if imposition is not None and (not isinstance(imposition, dict)
+                    or not isinstance(imposition.get('processFlags', {}), dict)
+                    or not isinstance(imposition.get('denominators', []), list)):
+                raise HTTPException(422, detail={'code':'ERP_IMPOSITION_INVALID',
+                    'message':f'订单 {oid} 的拼版数据格式无效'})
+            source_metadata['erpImposition'] = imposition
         if not eligible or item.get('membershipOnly') is True or item.get('statusOnly'):
             changed = 0
             if oid:
@@ -346,6 +369,17 @@ def merge_erp_orders(payload: dict, db: Session, *, snapshot_locked: bool = Fals
             'explicit_active': business_status in ('计划','计划确认','下达','开工'),
             'header': str(header) if entry else None, 'entry': str(entry) if entry else None,
         }
+        if 'purchaseMaterials' in item:
+            try:
+                materials = item['purchaseMaterials']
+                if not isinstance(materials, list):
+                    raise ValueError('用料清单必须是数组')
+                readiness = purchase_readiness(materials)
+            except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+                raise HTTPException(422, detail={'code':'ERP_PURCHASE_MATERIAL_INVALID',
+                                                 'message':f'订单 {oid} 的采购明细无效'}) from exc
+            values.update(purchase_materials=materials, material=readiness['status'],
+                          purchase_arrival=readiness['expectedArrivalTime'])
         if existing is not None:
             updated += 1
             if lookup is None:

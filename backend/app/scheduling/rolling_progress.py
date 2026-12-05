@@ -14,6 +14,9 @@ def inherited_details(row):
 
 
 def can_split_reported(row):
+    # A cumulative report alone never ends work on the original booking.
+    if not row.get('explicit_completion'):
+        return False
     if row.get('dispatch_status') not in (None, 'success'):
         return False
     state = row.get('c_task_status')
@@ -67,4 +70,5 @@ def reported_prefix(source):
                 break
         details.update(end=end.isoformat(), workSegments=prefix, processingMinutes=count)
     return {**source, 'n_plan_quantity':actual, 'd_plan_end_time':end, 'c_task_status':'completed',
+            '_actual_completion_at':source.get('last_production_report_at'),
             'c_freeze_reason':'已报工数量滚动结转', 'b_frozen':True, 'j_schedule_details':details}

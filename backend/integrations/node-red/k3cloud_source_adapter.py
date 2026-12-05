@@ -13,9 +13,10 @@ import json
 import os
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -504,7 +505,8 @@ K3_MO_ORDER_FILTER = f"{K3_MO_TYPE_QUANTITY_FILTER} AND FStatus NOT IN ('5','6',
 K3_MO_ORDER_FIELDS = (
     "FID,FBillNo,FDate,FDocumentStatus,FMaterialId.FNumber,FMaterialId.FName,FQty,FPlanStartDate,"
     "FPlanFinishDate,FPrdOrgId.FNumber,FCustId.FNumber,FCustId.FName,FSaleOrderNo,"
-    "FMaterialId.FSpecification,FStatus,FBillType.FNumber,FBillType.FName,FTreeEntity_FEntryId"
+    "FMaterialId.FSpecification,FStatus,FBillType.FNumber,FBillType.FName,FTreeEntity_FEntryId,"
+    "F_PMGG_Combo,F_PMGG_Decimal,FBomId"
 )
 K3_MO_ORDER_SORT = "FID DESC,FTreeEntity_FEntryId ASC"
 
@@ -530,7 +532,7 @@ def production_order_rows(client: K3Client, order_from, order_until, *, page_siz
         if not page:
             return order_rows
         for row in page:
-            if not isinstance(row, list) or len(row) != 18 or not row[0] or not row[17]:
+            if not isinstance(row, list) or len(row) != 21 or not row[0] or not row[17]:
                 raise K3Error('生产订单分页缺少明细 ID，未更新计划池')
             try:
                 key = (int(row[0]), int(row[17]))
@@ -712,7 +714,7 @@ def _product_catalog(client, product_code, route_form, route_candidates, bom_ind
     return bom, bom_key, errors, {}, [], []
 
 
-def _read_product_catalogs(client, product_codes, route_form, route_by_product, bom_index):
+def _parallel_k3_reads(client, keys, read):
     """Use a few independent HTTP connections within the same K3 login and deadline."""
     state = threading.local()
     sessions = []
@@ -724,15 +726,21 @@ def _read_product_catalogs(client, product_codes, route_form, route_by_product, 
         sessions.append(worker.session)
         state.client = worker
 
-    def read(code):
-        return _product_catalog(state.client, code, route_form, route_by_product.get(code, ()), bom_index)
+    def run(key):
+        return read(state.client, key)
 
     try:
         with ThreadPoolExecutor(max_workers=6, initializer=init_worker) as pool:
-            yield from pool.map(read, product_codes)
+            yield from pool.map(run, keys)
     finally:
         for session in sessions:
             session.close()
+
+
+def _read_product_catalogs(client, product_codes, route_form, route_by_product, bom_index):
+    def read(worker, code):
+        return _product_catalog(worker, code, route_form, route_by_product.get(code, ()), bom_index)
+    return _parallel_k3_reads(client, product_codes, read)
 
 
 def _products_for_order_refresh(orders, existing):
@@ -745,6 +753,191 @@ def _products_for_order_refresh(orders, existing):
                 or Decimal(str(old['orderQuantity'])) != Decimal(str(order['orderQuantity']))):
             needed.add(order['productId'])
     return needed
+
+
+def _bom_quantity_rows(client, fields, condition, sort):
+    offset = 0
+    previous = None
+    while True:
+        rows = client.query('ENG_BOM', fields, condition, limit=1000, start_row=offset, order_by=sort)
+        if not rows:
+            return
+        if rows == previous or any(not isinstance(row, list) or len(row) != 4 for row in rows):
+            raise K3Error('工单 BOM 数量配置查询返回了重复页或不完整的明细')
+        yield from rows
+        previous = rows
+        offset += len(rows)
+
+
+def _attach_imposition(client, orders):
+    """Read the checkbox and paper denominator from the BOM assigned to each MO line."""
+    by_bom = defaultdict(list)
+    mixed = set()
+    for order in orders:
+        profile = order['imposition']
+        count = Decimal(profile['count'] or '0')
+        if not count.is_finite() or count < 0:
+            raise K3Error('金蝶生产工单拼数无效')
+        if not profile['bomId'] or count == 0 or (profile['type'] == '1' and count == 1
+                                                and float(order['orderQuantity']).is_integer()):
+            continue
+        by_bom[profile['bomId']].append(profile)
+        if profile['type'] == '2':
+            mixed.add(profile['bomId'])
+    ids = sorted(by_bom)
+    if any(not value.isascii() or not value.isdecimal() for value in ids):
+        raise K3Error('生产工单 BOM 标识无效，无法核对工序计划数')
+
+    def read(worker, group):
+        flags = defaultdict(dict)
+        denominators = defaultdict(set)
+        for bom, _, code, checked in _bom_quantity_rows(worker,
+                'FID,F_ywzc_gxid,F_ywzc_gxid.FNumber,F_ywzc_gxid.F_PMGG_CHECKBOX',
+                'FID IN (' + ','.join(group) + ') AND F_ywzc_gxid > 0', 'FID ASC,F_ywzc_gxid ASC'):
+            if code and isinstance(checked, bool):
+                rule = flags[str(bom)]
+                code = str(code).strip()
+                rule[code] = checked if rule.get(code, checked) == checked else None
+        mixed_group = [bom for bom in group if bom in mixed]
+        if mixed_group:
+            for bom, _, _, value in _bom_quantity_rows(worker,
+                    'FID,FMaterialIdChild,FMaterialIdChild.FNumber,FDenominator',
+                    'FID IN (' + ','.join(mixed_group) + ") AND FMaterialIdChild.FNumber LIKE '10%'",
+                    'FID ASC,FMaterialIdChild ASC,FDenominator ASC'):
+                denominators[str(bom)].add(str(Decimal(str(value or 0)).normalize()))
+        return group, flags, denominators
+
+    groups = [ids[start:start+100] for start in range(0, len(ids), 100)]
+    results = _parallel_k3_reads(client, groups, read) if len(groups) > 1 else (read(client, group) for group in groups)
+    for group, flags, denominators in results:
+        for bom in group:
+            for profile in by_bom[bom]:
+                profile['processFlags'] = flags[bom]
+                profile['denominators'] = sorted(denominators[bom])
+
+
+def _purchase_pages(client, form, fields, condition, sort, key_columns):
+    """Use a stable entry/link order, including when K3 caps the requested page size."""
+    offset = 0
+    previous = None
+    while True:
+        page = client.query(form, fields, condition, limit=2000, start_row=offset, order_by=sort)
+        if not page:
+            return
+        for row in page:
+            if not isinstance(row, list) or len(row) != len(fields.split(',')):
+                raise K3Error(f'{form} 返回了不完整的物料明细')
+            key = tuple(int(row[i] or 0) for i in key_columns)
+            if previous is not None and key <= previous:
+                raise K3Error(f'{form} 物料明细分页返回重复或乱序行')
+            previous = key
+            yield row
+        offset += len(page)
+
+
+def _purchase_qty(value):
+    number = Decimal(str(value or 0))
+    if not number.is_finite() or number < 0:
+        raise K3Error('采购申请数量或入库数量无效')
+    return number
+
+
+def _attach_purchase_materials(client, orders):
+    """Join the MO line to its PPBOM and the requisition's source-entry links."""
+    active = {(o['sourceHeaderId'], o['sourceEntryId']): o for o in orders}
+    for order in orders:
+        order['purchaseMaterials'] = []
+    numbers = sorted({o['orderNo'] for o in orders})
+    groups = [numbers[start:start+200] for start in range(0, len(numbers), 200)]
+    if len(groups) < 2:
+        for group in groups:
+            _read_purchase_group(client, group, active)
+    else:
+        def read(worker, group):
+            _read_purchase_group(worker, group, active)
+        # Each group owns distinct production documents and hence disjoint orders.
+        list(_parallel_k3_reads(client, groups, read))
+
+
+def _read_purchase_group(client, group, active):
+    quoted = ','.join("'" + number.replace("'", "''") + "'" for number in group)
+    documents = set(group)
+    headers = {key[0] for key, order in active.items() if order['orderNo'] in documents}
+    if any(not header.isascii() or not header.isdecimal() for header in headers):
+        raise K3Error('生产订单源单头标识无效，无法读取用料清单')
+    by_entry = {}
+    by_material = defaultdict(set)
+    materials = {}
+    demand_by_owner = {}
+    base_required = defaultdict(Decimal)
+    fields = ('FID,FEntity_FEntryId,FMOId,FMOEntryId,FMOBillNo,FMaterialId2.FNumber,'
+              'FMaterialId2.FName,FUnitId2.FNumber,FMustQty,FBaseMustQty')
+    for bom, entry, mo, line, bill, code, name, unit, qty, base in _purchase_pages(
+            client, 'PRD_PPBOM', fields, 'FMOId IN (' + ','.join(sorted(headers)) + ')',
+            'FID ASC,FEntity_FEntryId ASC', (0, 1)):
+        if not code or not entry or Decimal(str(qty or 0)) <= 0:
+            continue
+        owner = (str(mo), str(line))
+        demand_by_owner[owner] = bill
+        key = (owner, code, unit)
+        material = materials.setdefault(key, dict(materialCode=code, materialName=name or code,
+                                                   unit=unit, requiredQuantity=0, purchases=[]))
+        required = _purchase_qty(qty)
+        material['requiredQuantity'] += required
+        base_required[key] += _purchase_qty(base)
+        by_entry[str(bom), str(entry)] = key
+        by_material[bill, code, unit].add(key)
+    fields = ('FID,FEntity_FEntryId,FEntity_Link_FLinkId,FBillNo,FDEMANDBILLNO,'
+              'FMaterialId.FNumber,FUnitId.FNumber,FReqQty,FStockQty,FArrivalDate,FBaseUnitQty,'
+              'FEntity_Link_FSTableName,FEntity_Link_FSBillId,FEntity_Link_FSId,FEntity_Link_FBaseUnitQty')
+    condition = (f"FCancelStatus='A' AND FDocumentStatus='C' AND (FDEMANDBILLNO IN ({quoted}) "
+                 f"OR ((FDEMANDBILLNO IS NULL OR FDEMANDBILLNO='') AND FBillNo IN ({quoted})))")
+    entries = defaultdict(list)
+    for row in _purchase_pages(client, 'PUR_Requisition', fields, condition,
+                               'FID ASC,FEntity_FEntryId ASC,FEntity_Link_FLinkId ASC', (0, 1, 2)):
+        entries[row[0], row[1]].append(row)
+    for rows in entries.values():
+        _, entry, _, bill, demand, code, unit, requested, received, date, base = rows[0][:11]
+        requested, received = _purchase_qty(requested), _purchase_qty(received)
+        demand = str(demand or '').strip() or bill
+        linked = any(r[2] for r in rows)
+        weights = defaultdict(Decimal)
+        if linked:
+            # The denominator includes shares belonging to inactive MO lines, too.
+            total = sum(_purchase_qty(r[14]) for r in rows)
+            for row in rows:
+                target = by_entry.get((str(row[12]), str(row[13])))
+                if (target and str(row[11]).upper() == 'T_PRD_PPBOMENTRY'
+                        and target[1] == code and demand_by_owner[target[0]] == demand):
+                    weights[target] += _purchase_qty(row[14])
+        else:
+            # A manually entered requisition can be attributed by demand bill
+            # and material only when the entire bill has a single owner.
+            owners = by_material.get((demand, code, unit), set())
+            if len(owners) != 1:
+                continue
+            weights[next(iter(owners))] = total = Decimal(1)
+        for key, weight in weights.items():
+            if not weight or not total or key[0] not in active:
+                continue
+            material = materials[key]
+            numerator, denominator = weight, total
+            if unit != material['unit']:
+                # Convert the purchase unit through the two ERP base quantities.
+                if not requested or not base or not base_required[key]:
+                    continue
+                numerator *= _purchase_qty(base) * material['requiredQuantity']
+                denominator *= requested * base_required[key]
+            def allocated(quantity):
+                return float((quantity * numerator / denominator).quantize(Decimal('0.000001'), rounding=ROUND_DOWN))
+            material['purchases'].append(dict(billNo=bill, entryId=str(entry), unit=unit,
+                requestedQuantity=float(requested), receivedQuantity=float(received),
+                expectedQuantity=allocated(requested), availableQuantity=allocated(received),
+                arrivalTime=_plan_time(date, 'FArrivalDate')))
+    for (owner, _, _), material in materials.items():
+        if owner in active:
+            material['requiredQuantity'] = float(material['requiredQuantity'])
+            active[owner]['purchaseMaterials'].append(material)
 
 
 def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = False,
@@ -865,6 +1058,9 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
             "specification": specification or product.get("specification"),
             "salesOrderNo": sales_demand_no or None,
             "orderQuantity": float(quantity or 0),
+            "imposition": {"type": str(row[18] or '').strip(),
+                           "count": str(row[19]) if row[19] not in (None, '') else None,
+                           "bomId": str(row[20] or '')},
             "quantityUnit": "件",
             "plannedStartTime": plan_start,
             "plannedFinishTime": plan_finish,
@@ -876,6 +1072,13 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
 
     existing = tracked_source_lines(aps_token)
     orders, terminal_updates = resolve_order_lines(client, orders, existing, now)
+
+    _attach_imposition(client, orders)
+    _attach_purchase_materials(client, orders)
+    for update in terminal_updates:
+        if 'identityReview' in update:
+            update['purchaseIdentityUnresolved'] = True
+            update['sourceUpdateTime'] = now
 
     if orders_only:
         # Always return the complete order window and explicit terminal updates.
@@ -976,19 +1179,6 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
         raise
     except K3Error:
         pass
-    # Readiness lines use BOM quantities and live stock rows when available.
-    readiness = []
-    readiness_time = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
-    for order in orders:
-        product = products.get(order["productId"], {})
-        for item in (product.get("bom") or {}).get("items", []):
-            stock = material_rows.get(item["materialCode"], item)
-            required = float(item.get("requiredQuantity") or 0) * float(order["orderQuantity"] or 0)
-            available = float(stock.get("availableQuantity") or 0)
-            # Readiness is a snapshot calculated during this synchronization;
-            # use the batch timestamp so it can update the just-created order
-            # even when the inventory record itself has an older ERP timestamp.
-            readiness.append({"orderId": order["orderId"], "materialId": item["materialId"], "materialCode": item["materialCode"], "requiredQuantity": max(required, 0.0001), "availableQuantity": max(available, 0), "materialReadyStatus": "READY" if available >= required and required > 0 else "SHORTAGE", "sourceUpdateTime": readiness_time})
     # K3 can contain multiple BOM records sharing a displayed number. APS has
     # a unique (routeCode, version) key, so retain the source number in
     # j_route_data and make the transport key deterministic for duplicates.
@@ -1000,7 +1190,7 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
         seen_route_codes.add((str(route["routeCode"]), str(route["routeVersion"])))
     if orders_only:
         pool_entities.update(products=list(products.values()), routes=routes,
-                             resources=list(resource_rows.values()), materialReadiness=readiness,
+                             resources=list(resource_rows.values()),
                              materialInventory=list(material_rows.values()))
         return pool_snapshot
 
@@ -1063,7 +1253,7 @@ def build_payload(*, include_terminal_orders: bool = False, orders_only: bool = 
         calendar.append({"calendarId": str(row[0]), "workshopCode": str(row[6] or "") if len(row) > 6 else None, "calendarDate": str(row[3]), "workingDay": bool(row[7]) if len(row) > 7 and row[7] is not None else True, "workPeriods": ([{"name": "K3", "start": str(row[4] or ""), "end": str(row[5] or ""), "break": 0}] if len(row) > 5 and row[4] and row[5] else []), "sourceUpdateTime": now})
 
     process_count = sum(len(route.get("processes") or []) for route in routes)
-    return {"sourceUpdatedAt": now, "ordersComplete": not include_terminal_orders, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialReadiness": readiness, "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders + terminal_updates, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders), "terminalUpdates": len(terminal_updates)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
+    return {"sourceUpdatedAt": now, "ordersComplete": not include_terminal_orders, "entities": {"customers": list(customers.values()), "products": list(products.values()), "routes": routes, "toolChangeover": [], "materialInventory": list(material_rows.values()), "resources": list(resource_rows.values()), "calendar": calendar, "shiftTemplates": shift_templates, "orders": orders + terminal_updates, "mesEvents": [], "mesDeviceEvents": [], "mesReceipts": []}, "sourceDiagnostics": {"orderDateFilter": {"field": "FDate", "days": K3_MO_WINDOW_DAYS, "fromInclusive": order_from.isoformat(), "toExclusive": order_until.isoformat(), "excludedAfterQuery": len(order_rows) - len(dated_orders)}, "orderQuantityFilter": {"field": "FQty", "minimumInclusive": 500, "excludedAfterQuery": excluded_quantity_count}, "orderBillTypeFilter": {"field": "FBillType.FNumber", "allowedCodes": list(K3_MO_BILL_TYPES), "allowedNames": list(K3_MO_BILL_TYPES.values()), "excludedAfterQuery": excluded_bill_type_count}, "orderStatusFilter": {"field": "FStatus", "excludedCodes": ["5", "6", "7"], "excludedNames": ["完工", "结案", "结算"], "sourceReturned": len(order_rows), "excludedAfterQuery": excluded_status_counts, "eligibleOrders": len(orders), "terminalUpdates": len(terminal_updates)}, "routeSource": "ENG_Route with BOM fallback", "resourceSource": resource_form, "calendarSource": calendar_form, "shiftSource": shift_form, "salesDemandCustomerSource": sales_demand_form, "routeCount": len(routes), "routeProcessCount": process_count, "routesWithoutProcesses": sum(1 for route in routes if not route.get("processes")), "resourceCount": len(resource_rows), "calendarCount": len(calendar), "shiftTemplateCount": len(shift_templates), "customerCount": len(customers), "unmappedCustomerOrderCount": len(unmapped_customer_orders), "unmappedCustomerOrders": unmapped_customer_orders[:100], "bomSyncErrorCount": len(bom_sync_errors), "bomSyncErrors": bom_sync_errors[:100], "standardTimePolicy": "K3 Activity1Qty only; missing remains zero and blocks scheduling"}}
 
 
 class Handler(BaseHTTPRequestHandler):

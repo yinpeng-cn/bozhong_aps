@@ -16,7 +16,8 @@ BASELINE_SQL = '''select jsonb_build_object(
     'outsourcing', (select md5(jsonb_agg(to_jsonb(x) order by x.c_task_id)::text)
         from t_aps_outsource_task x where x.c_task_status in ('已确认待发出','已回厂验收','已完成')),
     'events', (select md5(coalesce(jsonb_agg(to_jsonb(e) order by e.c_event_id)::text,'[]'))
-        from t_mes_actual_execution e),
+        from t_mes_actual_execution e where e.c_task_id is not null
+          or e.j_event_data->>'source' is distinct from 'mes-report-openapi'),
     'dispatch', (select md5(coalesce(jsonb_agg(to_jsonb(d) order by d.c_schedule_version_id,d.c_task_id)::text,'[]'))
         from t_int_mes_dispatch_task d),
     'receipts', (select md5(coalesce(jsonb_agg(to_jsonb(r) order by r.c_receipt_id)::text,'[]'))
@@ -58,6 +59,9 @@ def require_current_baseline(db, saved):
         raise HTTPException(409, detail={'code': 'CANDIDATE_BASELINE_MISSING',
             'message': '该候选缺少生成时的执行基线，请重新预排；原预排结果仍可查看'})
     current = current_adoption_baseline(db)
+    if 'mesScheduleReports' in saved:
+        from app.scheduling.mes_intake import approved_mes_reports, mes_reports_fingerprint
+        current['mesScheduleReports'] = mes_reports_fingerprint(approved_mes_reports(db, saved['mesScheduleReports']))
     if 'outsourcing' not in saved:
         # Earlier candidates have no outsourcing decisions. Current routing and
         # any newly committed work are checked when validating their tasks.

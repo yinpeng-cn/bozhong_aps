@@ -13,6 +13,8 @@ source_release_commit=291ef2057dbb41f52c3873c27bc58ab409f0152f
 migration_release_commit=cf4b4d4fce9515eb93af74fb8c2066d66be2c38a
 backend_env=/etc/bozhong-aps/backend.env
 migration=backend/sql/050_erp_order_line_status.sql
+purchase_migration=backend/sql/051_order_purchase_materials.sql
+completed_orders_migration=backend/sql/052_exclude_completed_orders_from_schedule.sql
 flow_template=backend/integrations/node-red/aps_production_sync_flow.json
 manual_flow_template=backend/integrations/node-red/k3cloud_to_aps_sequential_flow.json
 services=(bozhong-backend bozhong-k3-adapter bozhong-nodered)
@@ -122,7 +124,7 @@ PY
 
 prepare_database() {
     systemd-run --quiet --wait --pipe --collect --property="EnvironmentFile=$backend_env" \
-        /usr/bin/python3 - "$backup" "$1" <<'PY'
+        /usr/bin/python3 - "$backup" "$@" <<'PY'
 import os
 from pathlib import Path
 import subprocess
@@ -130,7 +132,7 @@ import sys
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 backup = Path(sys.argv[1])
-migration = sys.argv[2]
+migrations = [path for path in sys.argv[2:] if path]
 url = urlsplit(os.environ.get('DATABASE_URL', ''))
 if url.scheme.split('+', 1)[0] not in ('postgres', 'postgresql') or not url.path.strip('/'):
     sys.exit('后端服务配置中缺少有效的 PostgreSQL DATABASE_URL。')
@@ -156,8 +158,9 @@ database = ['--no-password', '--dbname', dsn]
 if subprocess.run(['pg_dump', *database, '--format=custom', '--file', str(temporary_dump)], env=environment).returncode:
     sys.exit('数据库备份失败，迁移未执行。')
 temporary_dump.rename(backup / 'database.dump')
-if migration and subprocess.run(['psql', '-X', *database, '--set', 'ON_ERROR_STOP=1', '--file', migration], env=environment).returncode:
-    sys.exit('数据库迁移 050 执行失败。')
+for migration in migrations:
+    if subprocess.run(['psql', '-X', *database, '--set', 'ON_ERROR_STOP=1', '--file', migration], env=environment).returncode:
+        sys.exit(f'数据库迁移 {Path(migration).name} 执行失败。')
 PY
 }
 
@@ -281,15 +284,13 @@ main() {
             fi
         fi
     fi
-    if [[ -n "$migration_path" ]]; then
-        command -v psql >/dev/null || fail '缺少命令：psql'
-    fi
+    command -v psql >/dev/null || fail '缺少命令：psql'
     write_flow_template "$flow_base" "$backup/old-template.json"
     write_flow_template "$revision" "$backup/new-template.json"
     cp -a -- "$flow_file" "$backup/old-flows.json"
     prepare_flow "$backup/old-flows.json" "$backup/old-template.json" "$backup/new-template.json" "$backup/new-flows.json" "$installed_template"
     git -C "$repo" archive "$revision" | tar --no-same-owner -xf - -C "$release"
-    [[ -f "$release/backend/app/main.py" && -f "$release/frontend/index.html" && -f "$release/$migration" ]] || fail '新版本不完整。'
+    [[ -f "$release/backend/app/main.py" && -f "$release/frontend/index.html" && -f "$release/$migration" && -f "$release/$purchase_migration" && -f "$release/$completed_orders_migration" ]] || fail '新版本不完整。'
     printf '%s\n' "$revision" > "$release/.bozhong-release"
     chown -R --reference="$(readlink -f -- "$current")" -- "$release"
     chmod --reference="$(readlink -f -- "$current")" -- "$release"
@@ -302,12 +303,8 @@ main() {
     trap 'exit 143' TERM
     systemctl stop "${services[@]}"
     cmp -s -- "$flow_file" "$backup/old-flows.json" || fail '备份后 Node-RED 流程有变更，请重新运行升级。'
-    if [[ -n "$migration_path" ]]; then
-        printf '%s\n' '正在备份数据库并执行迁移 050。'
-    else
-        printf '%s\n' '正在备份数据库。'
-    fi
-    prepare_database "$migration_path" || fail "数据库准备失败，请核对备份目录：$backup"
+    printf '%s\n' '正在备份数据库并更新订单物料和排产状态规则。'
+    prepare_database "$migration_path" "$release/$purchase_migration" "$release/$completed_orders_migration" || fail "数据库准备失败，请核对备份目录：$backup"
     mv -T -- "$current" "$backup/current"
     ln -s -- "$release" "$current"
     if ! cmp -s -- "$backup/old-flows.json" "$backup/new-flows.json"; then

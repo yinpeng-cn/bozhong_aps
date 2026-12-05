@@ -16,7 +16,7 @@ from .constraint_model import (
     ConstraintService, TRANSITION_FIELDS,
     merge_intervals,
     as_constraints,
-    ToolingDisplay,
+    ToolingDisplay, operation_setup_family, operation_setup_key,
 )
 from .constraint_validator import validate_plan
 from .occupancy import fixed_task_facts, occupies_plan_capacity, timestamp
@@ -26,7 +26,11 @@ from .planning_models import PlanningSnapshot, ScenarioPolicy
 from .schedule_seed import primary_placements, verify_placements
 from .solver_result import SolverResult
 from app.services.customer_grade import CUSTOMER_GRADE_WEIGHTS, normalize_customer_grade
+from app.services.execution_completion import overdue_production_resources, production_in_progress
 from app.services.process_wait import inherited_process_wait_minutes, process_wait_minutes
+
+
+MAX_SCHEDULE_SOLVE_SECONDS = 120
 
 try:
     from ortools.sat.python import cp_model
@@ -108,6 +112,28 @@ def bind_working_point(model, wall, work, windows, selected, name, *, finish=Fal
         model.add(sum(flags) == selected)
 
 
+def delivery_objective(model, criteria):
+    """Give each priority more weight than all lower priorities combined."""
+    objective, bound = 0, 0
+    for name, metric, maximum in criteria:
+        # CP-SAT uses signed 64-bit integers. On very large batches retain
+        # the higher priorities at full resolution and bucket the lowest ones.
+        levels = (1 << 60) // (bound + 1)
+        if levels < 2 or maximum == 0:
+            continue
+        divisor = maximum // levels + 1
+        upper = maximum // divisor
+        if divisor > 1:
+            raw = model.new_int_var(0, maximum, f'{name}_raw')
+            model.add(raw == metric)
+            bucket = model.new_int_var(0, upper, f'{name}_bucket')
+            model.add_division_equality(bucket, raw, divisor)
+            metric = bucket
+        objective = objective * (upper + 1) + metric
+        bound = bound * (upper + 1) + upper
+    return objective
+
+
 class MachineTransitions:
     """Share identical transition inputs and certify when a target ignores its predecessor."""
     def __init__(self, service, code, assigned, operations, entries, tools, entry_tools, has_openings):
@@ -115,27 +141,29 @@ class MachineTransitions:
         self.code = code
         self.has_openings = has_openings
         self.profiles = [{}]
+        self.setup_keys = [None]
         keys = {}
         def options(row, choices):
             result = []
             for tool_ids, flags in choices:
                 candidate = {**row, 'selectedToolInstances': list(tool_ids)}
                 cfg = as_constraints(candidate.get('constraints') or candidate.get('_constraints'))
-                product_id = candidate.get('product_id', candidate.get('c_product_id'))
-                process = candidate.get('process_code') or candidate.get('c_process_code') or candidate.get('process_name') or candidate.get('c_process_name')
+                setup_key = operation_setup_key(candidate)
                 setup = candidate.get('resource_setup_minutes') or candidate.get('resourceSetupMinutes') or {}
                 changeover = candidate.get('resource_changeover_minutes') or {}
-                key = (product_id, process,
+                key = (setup_key,
                        'processPrepMinutes' in cfg, cfg.get('processPrepMinutes'), setup.get(str(code)), changeover.get(str(code)),
                        tuple(cfg.get(k) for k in TRANSITION_FIELDS))
                 if key not in keys:
                     keys[key] = len(self.profiles)
                     self.profiles.append(candidate)
+                    self.setup_keys.append(setup_key if all(setup_key[0]) else None)
                 result.append((keys[key], flags))
             return result
         self.exit = {i:options(operations[i],tools[i]) for i in assigned}
         self.entry = {i:options(entries[i],entry_tools[i]) if i in entry_tools else self.exit[i] for i in assigned}
         self.previous = {p for items in self.exit.values() for p,_ in items}
+        self.previous_setup_keys = {self.setup_keys[p] for p in self.previous} - {None}
         def gap(before, after):
             left, right = self.profiles[before], self.profiles[after]
             regular = service.transition(left, right, code)[0]
@@ -150,6 +178,9 @@ class MachineTransitions:
 
     def _independent(self, target):
         initial = self.gap(0, target)
+        # A matching predecessor can waive preparation charged at machine entry.
+        if initial[0] and self.setup_keys[target] in self.previous_setup_keys:
+            return None
         lookup = self.service.transition_lookup
         row = self.profiles[target]
         if lookup is not None and not lookup.has_matrix(self.code):
@@ -215,12 +246,13 @@ class UnifiedCPSATSolver:
     def _fixed_interval(model, started, horizon, row, prefix):
         facts=fixed_task_facts(row)
         if not facts['resource_id'] or not facts['setup_start'] or not facts['end']:return None
-        bs=max(0,floor((facts['setup_start']-started).total_seconds()/60))
+        bs=0 if production_in_progress(row) else max(0,floor((facts['setup_start']-started).total_seconds()/60))
         be=min(horizon,ceil((facts['end']-started).total_seconds()/60))
         return facts['resource_id'],bs,be,prefix
 
     def solve(self, snapshot: PlanningSnapshot, policy: ScenarioPolicy) -> SolverResult:
         started_at = datetime.now(timezone.utc)
+        deadline = monotonic() + self.max_time_seconds
         if not snapshot.tasks:
             return SolverResult(
                 status='feasible', solver_status='empty', tasks=[],
@@ -238,6 +270,7 @@ class UnifiedCPSATSolver:
 
         operations = {index: self._operation(task) for index, task in enumerate(snapshot.tasks)}
         formal_rows = [row for row in snapshot.formal_occupancy if occupies_plan_capacity(row)]
+        overdue_resources = overdue_production_resources(formal_rows, self.started)
         process_codes = {op.get('process_code') for op in operations.values()}
         process_codes.update(row.get('c_process_code') for row in formal_rows)
         bindings = device_bindings(self.db, process_codes - {None})
@@ -266,7 +299,7 @@ class UnifiedCPSATSolver:
                 code, message = error
                 issue = {'code': code, 'taskId': task.task_id, 'processCode': operation.get('process_code'), 'message': message}
                 (warnings if rule.get('mode') == '可委外' else conflicts).append(issue)
-            elif lot:
+            elif lot and (rule.get('mode') == '必须委外' or not policy.persist_result):
                 external_lots[index] = lot
                 key, minutes, load = lot
                 order_lead_minutes[task.order_id] = order_lead_minutes.get(task.order_id, 0) + minutes
@@ -328,6 +361,7 @@ class UnifiedCPSATSolver:
         selected_arcs = {}
         intervals_by_resource = {resource_id: [] for resource_id in resource_ids}
         tool_options = {}
+        run_minutes = defaultdict(dict)
         instance_choices = {}
         profile_machines = {}
         seed_edges = []
@@ -360,7 +394,7 @@ class UnifiedCPSATSolver:
         for rid,blocks in fixed_resource_blocks.items():
             for number,(bs,be) in enumerate(merge_intervals(blocks)):
                 intervals_by_resource.setdefault(rid,[]).append(model.new_fixed_size_interval_var(bs,be-bs,f'fixed_resource_{rid}_{number}'))
-        missing_work_calendars = []
+        unavailable_tasks = []
         for index, task in enumerate(snapshot.tasks):
             operation = operations[index]
             duration = max(1, int(task.duration_minutes))
@@ -420,9 +454,18 @@ class UnifiedCPSATSolver:
                 candidates = self.service.production_candidates(operation, task.product_id, resources, fixed=bool(fixed))
             candidates = [str(row['c_resource_id']) for row in candidates]
             if not fixed and candidates:
+                available_candidates = [rid for rid in candidates if rid not in overdue_resources]
+                if not available_candidates and external is None:
+                    unavailable_tasks.append({
+                        'code':'RESOURCE_WAITING_FOR_COMPLETION', 'taskId':task.task_id, 'orderId':task.order_id,
+                        'processCode':operation.get('process_code'),
+                        'message':'候选设备的在制工序已到计划结束时间，需等待实际完工',
+                    })
+                    continue
+                candidates = available_candidates
                 working_candidates = [rid for rid in candidates if windows_by_resource[rid]]
                 if not working_candidates and external is None:
-                    missing_work_calendars.append({
+                    unavailable_tasks.append({
                         'code': 'WORKSHOP_CALENDAR_UNAVAILABLE', 'taskId': task.task_id,
                         'orderId': task.order_id, 'processCode': operation.get('process_code'),
                         'workshopCodes': sorted({str(resource_info[rid].get('c_workshop_code') or '') for rid in candidates}),
@@ -463,12 +506,13 @@ class UnifiedCPSATSolver:
                 for rid, selected in group:
                     work_points[index, rid] = (work_setup, work_start, work_end)
                     setup_sizes[index, rid] = setup_size
+                    value = resource_duration_map.get(rid, resource_duration_map.get(str(resource_info[rid].get('c_resource_code'))))
+                    try:
+                        minutes = max(1, int(value)) if value is not None else duration
+                    except (TypeError, ValueError, OverflowError):
+                        minutes = duration
+                    run_minutes[index][rid] = minutes
                     if not fixed:
-                        value = resource_duration_map.get(rid, resource_duration_map.get(str(resource_info[rid].get('c_resource_code'))))
-                        try:
-                            minutes = max(1, int(value)) if value is not None else duration
-                        except (TypeError, ValueError):
-                            minutes = duration
                         durations.setdefault(minutes, []).append(selected)
                 for minutes, selections in durations.items():
                     if len(selections) == len(group):
@@ -512,9 +556,9 @@ class UnifiedCPSATSolver:
 
         # A movable in-house task needs at least one working minute. Building
         # machine sequencing circuits cannot recover a calendar with no open interval.
-        if missing_work_calendars:
+        if unavailable_tasks:
             return SolverResult(status='infeasible', solver_status='infeasible',
-                                conflicts=missing_work_calendars + conflicts + warnings, warnings=warnings,
+                                conflicts=unavailable_tasks + conflicts + warnings, warnings=warnings,
                                 input_snapshot_id=snapshot.snapshot_id, rule_version_id=snapshot.rule_version_id)
         vendor_capacity.bind()
         self.service.bind_no_overlap(model, intervals_by_resource)
@@ -613,6 +657,8 @@ class UnifiedCPSATSolver:
                     facts_details = as_constraints(row.get('j_schedule_details'))
                     process_bindings = bindings.get(row.get('c_process_code'), ())
                     return {'product_id':row.get('c_product_id'), 'process_code':row.get('c_process_code'),
+                            'process_name':row.get('c_process_name'),
+                            'specification':row.get('c_specification'),
                             'reprepare_tooling':facts_details.get('toolingReprepared', False),
                             'resource_changeover_minutes': device_changeovers(process_bindings),
                             'constraints':{**as_constraints(facts_details.get('routeConstraints', row.get('j_process_constraints') or row.get('_constraints'))),
@@ -761,83 +807,149 @@ class UnifiedCPSATSolver:
         makespan = model.new_int_var(0, self.horizon, 'unified_makespan')
         model.add_max_equality(makespan, [ends[i] for i in range(len(snapshot.tasks))])
         lateness = []
-        order_due_tasks = {}
+        order_due_tasks = defaultdict(list)
+        order_late_bounds = defaultdict(int)
+        fixed_order_finishes = {}
+        for row, facts in zip(formal_rows, formal_facts):
+            if row.get('c_task_status') == 'completed' or row.get('explicit_completion'):
+                continue
+            finish = facts['release']
+            if finish:
+                oid = facts['order_id']
+                fixed_order_finishes[oid] = max(finish, fixed_order_finishes.get(oid, finish))
         priority_completion = []
+        order_tasks = defaultdict(list)
+        order_weights = {}
+        delivery_first = policy.mode in ('primary', 'rolling')
+        due_by_index = {
+            i: task.due_time if task.due_time.tzinfo else task.due_time.replace(tzinfo=timezone.utc)
+            for i, task in enumerate(snapshot.tasks) if task.due_time
+        }
+        # Older snapshots can carry the customer due date on just one route step.
+        if delivery_first:
+            order_dates = defaultdict(set)
+            for i, due in due_by_index.items():
+                order_dates[snapshot.tasks[i].order_id].add(due)
+            for i, task in enumerate(snapshot.tasks):
+                dates = order_dates[task.order_id]
+                if len(dates) == 1:
+                    due_by_index.setdefault(i, next(iter(dates)))
+        due_ranks = {due: rank for rank, due in enumerate(sorted(set(due_by_index.values()), reverse=True), start=1)}
         for index, task in enumerate(snapshot.tasks):
-            operation = self._operation(task)
+            operation = operations[index]
             grade = normalize_customer_grade(operation.get('customer_grade') or operation.get('customerGrade'))
             grade_weight = self.grade_weights[grade]
-            if operation.get('urgent') or operation.get('isUrgent'):
-                grade_weight += 1000
-            # 最小化加权完工时间，使急单/高等级客户在同等可行解中优先，
-            # 同时保留全局完工时间和交期逾期作为更高层目标。
-            priority_completion.append(grade_weight * ends[index])
-            if task.due_time:
-                due = task.due_time
-                if due.tzinfo is None:
-                    due = due.replace(tzinfo=timezone.utc)
-                due_minute = max(0, int((due - self.started).total_seconds() / 60))
-                seed_deadlines[index] = due_minute
-                late = model.new_int_var(0, self.horizon, f'unified_late_{index}')
-                model.add(late >= ends[index] - due_minute)
-                model.add(late >= 0)
-                lateness.append(late)
-                order_due_tasks.setdefault(task.order_id, []).append(late)
-        scheduling_objective = 100000 * makespan + 1000 * sum(lateness) + sum(priority_completion)
-        reported_objective = scheduling_objective
+            urgent = bool(operation.get('urgent') or operation.get('isUrgent'))
+            due = due_by_index.get(index)
+            if delivery_first:
+                grade_weight = 16 * due_ranks.get(due, 0) + ceil(grade_weight / 100) + 6 * urgent
+                order_tasks[task.order_id].append(ends[index])
+                order_weights[task.order_id] = max(order_weights.get(task.order_id, 0), grade_weight)
+            else:
+                if urgent:
+                    grade_weight += 1000
+                priority_completion.append(grade_weight * ends[index])
+            if due is not None:
+                offset = int((due - self.started).total_seconds() // 60)
+                seed_deadlines[index] = offset
+                # Real past-due dates distinguish an order already weeks late
+                # from one due today when comparing the worst delay.
+                due_minute = offset if delivery_first else max(0, offset)
+                fixed_end = fixed_order_finishes.get(task.order_id) if delivery_first else None
+                fixed_late = max(0, ceil((fixed_end - due).total_seconds() / 60)) if fixed_end else 0
+                bound = max(fixed_late, self.horizon - due_minute)
+                if delivery_first:
+                    order_due_tasks[task.order_id].append(ends[index] - due_minute)
+                    if fixed_late:
+                        order_due_tasks[task.order_id].append(fixed_late)
+                else:
+                    late = model.new_int_var(0, bound, f'unified_late_{index}')
+                    model.add_max_equality(late, [ends[index] - due_minute, 0])
+                    lateness.append(late)
+                    order_due_tasks[task.order_id].append(late)
+                order_late_bounds[task.order_id] = max(order_late_bounds[task.order_id], bound)
+        order_lateness = []
+        late_orders = []
+        for order_id, late_tasks in order_due_tasks.items():
+            bound = order_late_bounds[order_id]
+            order_late = model.new_int_var(0, bound, f'order_late_{order_id}')
+            model.add_max_equality(order_late, [0, *late_tasks])
+            order_lateness.append(order_late)
+            if delivery_first and bound:
+                missed = model.new_bool_var(f'order_missed_due_{order_id}')
+                model.add(order_late > 0).only_enforce_if(missed)
+                model.add(order_late == 0).only_enforce_if(missed.Not())
+                late_orders.append(missed)
+
         preferences = []
         for i in range(len(snapshot.tasks)):
             preferred = operations[i]['constraints'].get('preferredResource')
             if preferred:
                 preferences.extend(flag for rid, flag in choices[i]
                                    if preferred not in (rid, resource_info[rid].get('c_resource_code')))
-        if preferences:
-            # Use the preferred machine only when the production objective ties.
-            scheduling_objective = (len(snapshot.tasks) + 1) * scheduling_objective + sum(preferences)
+        if delivery_first:
+            # Rank complete order lines, independent of how many operations they have.
+            for order_id, end_times in order_tasks.items():
+                finish = model.new_int_var(0, self.horizon, f'order_end_{order_id}')
+                model.add_max_equality(finish, end_times)
+                priority_completion.append(order_weights[order_id] * finish)
+            setup = {size.Index(): size for (i, _), size in setup_sizes.items() if i < len(snapshot.tasks)}
+            tie = sum(priority_completion) + 6 * sum(setup.values()) + sum(preferences)
+            tie_bound = self.horizon * (sum(order_weights.values()) + 6 * len(setup)) + len(preferences)
+            worst_bound = max(order_late_bounds.values(), default=0)
+            worst_delay = model.new_int_var(0, worst_bound, 'worst_order_delay')
+            if order_lateness:
+                model.add_max_equality(worst_delay, order_lateness)
+            total_delay = sum(order_lateness)
+            reference_criteria = [
+                ('total_delay', total_delay, sum(order_late_bounds.values())),
+                ('batch_finish', makespan, self.horizon),
+                ('order_priority_setup', tie, tie_bound),
+            ]
+            scheduling_objective = delivery_objective(model, reference_criteria)
+            delivery_criteria = [
+                ('late_orders', sum(late_orders), len(late_orders)),
+                reference_criteria[0],
+                ('worst_delay', worst_delay, worst_bound),
+                *reference_criteria[1:],
+            ]
+        else:
+            scheduling_objective = 100000 * makespan + 1000 * sum(lateness) + sum(priority_completion)
+            if preferences:
+                scheduling_objective = (len(snapshot.tasks) + 1) * scheduling_objective + sum(preferences)
+        reported_objective = scheduling_objective
         model.minimize(scheduling_objective)
-
         validation_error = model.validate()
         if validation_error:
             conflicts.append({'code': 'MODEL_INVALID', 'message': 'CP-SAT 模型校验失败', 'detail': validation_error})
-            return SolverResult(status='model_invalid', solver_status='model_invalid', conflicts=conflicts, input_snapshot_id=snapshot.snapshot_id, rule_version_id=snapshot.rule_version_id)
+            return SolverResult(status='model_invalid', solver_status='model_invalid', conflicts=conflicts,
+                                input_snapshot_id=snapshot.snapshot_id, rule_version_id=snapshot.rule_version_id)
 
-        if discretionary_choices:
-            # Measure delivery at order completion. Counting each individual
-            # late operation would outsource upstream work even when it does
-            # nothing to improve the customer's delivery date.
-            order_lateness = []
-            for order_id, late_tasks in order_due_tasks.items():
-                order_late = model.new_int_var(0, self.horizon, f'order_late_{order_id}')
-                model.add_max_equality(order_late, late_tasks)
-                order_lateness.append(order_late)
-        deadline = monotonic() + self.max_time_seconds
         seed_solver = None
-        if (policy.mode in ('primary', 'rolling') and len(snapshot.tasks) >= 24 and not conflicts
-                and fixed_indices == set(fixed_offsets)):
-            seed_deadline = monotonic() + min(8, self.max_time_seconds * .2)
-            placements = primary_placements(tasks=snapshot.tasks, operations=operations, choices=choices,
-                resources=resource_info, windows=windows_by_resource, openings=openings_by_resource, tool_options=tool_options,
+        if delivery_first and not conflicts and fixed_indices == set(fixed_offsets):
+            seed_deadline = min(deadline, monotonic() + min(8, self.max_time_seconds * .2))
+            seed_options = dict(tasks=snapshot.tasks, operations=operations, choices=choices, resources=resource_info,
+                windows=windows_by_resource, openings=openings_by_resource, tool_options=tool_options,
                 profile_machines=profile_machines, resource_blocks=fixed_resource_blocks, tool_blocks=fixed_tool_blocks,
                 fixed_offsets=fixed_offsets, edges=seed_edges + explicit_edges, releases=seed_releases,
-                deadlines=seed_deadlines, transition=transition_minutes, external_lots=external_lots,
-                supplier=vendor_capacity, horizon=self.horizon, stop_at=seed_deadline,
-                fixed_handoffs=fixed_handoffs, wait_by_choice=wait_by_choice)
-            seed_solver = verify_placements(model, cp_model, placements, choices, instance_choices, external_choices,
-                busy_starts, starts, ends, selected_arcs, fixed_offsets, seed_deadline)
+                deadlines=seed_deadlines, run_minutes=run_minutes, transition=transition_minutes, external_lots=external_lots,
+                supplier=vendor_capacity, horizon=self.horizon, stop_at=seed_deadline, fixed_handoffs=fixed_handoffs,
+                wait_by_choice=wait_by_choice, family_key=operation_setup_family)
+            for gaps, by_delivery in ((True, True), (True, False), (False, False)):
+                placements = primary_placements(**seed_options, allow_gaps=gaps, delivery_first=by_delivery)
+                seed_solver = verify_placements(model, cp_model, placements, choices, instance_choices, external_choices,
+                    busy_starts, starts, ends, selected_arcs, fixed_offsets, seed_deadline)
+                if seed_solver is not None or monotonic() >= seed_deadline:
+                    break
         remaining = max(.001, deadline - monotonic())
-        if discretionary_choices:
+        if delivery_first:
+            solver, result = self._solve_delivery(model, seed_solver, reference_criteria, delivery_criteria, deadline)
+        elif discretionary_choices:
             solver, result = self._choose_outsourcing(model, sum(order_lateness), discretionary_choices,
                                                        scheduling_objective, warnings, remaining)
         else:
             solver = self._new_solver(remaining)
             result = solver.solve(model)
-        if seed_solver is not None:
-            if result == cp_model.UNKNOWN:
-                solver, result = seed_solver, cp_model.FEASIBLE
-                warnings.append({'code':'SOLVER_VERIFIED_INCUMBENT', 'message':'优化达到时限，采用已通过完整约束验证的可行排程'})
-            elif (not discretionary_choices and result == cp_model.FEASIBLE
-                    and seed_solver.value(scheduling_objective) < solver.value(scheduling_objective)):
-                solver = seed_solver
         status_map = {
             cp_model.OPTIMAL: 'optimal',
             cp_model.FEASIBLE: 'feasible',
@@ -888,14 +1000,13 @@ class UnifiedCPSATSolver:
                         for a, b in windows_by_resource[resource_id]
                         if min(b, solver.value(ends[index])) > max(a, solver.value(starts[index]))]
             predecessor = predecessor_by_assignment.get((index,resource_id))
-            solved_duration = (operation.get('resource_duration_minutes') or {}).get(str(resource_id), (operation.get('resource_duration_minutes') or {}).get(str(resource_info[resource_id].get('c_resource_code')), task.duration_minutes))
             solved.append({'timing_constraints': operation['constraints'], 'route_snapshot': operation.get('route_snapshot') or {},
                            'route_handoff_at': operation.get('route_handoff_at'),
                            'process_wait_minutes': wait_by_choice[index][resource_id],
                            'tooling_display': display,
                            'task_id': task.task_id, 'order_id': task.order_id, 'process_id': task.process_id, 'workshop_code': resource_info[resource_id].get('c_workshop_code'), 'resource_id': resource_id,
                            'processing_mode':'inhouse', 'start': start, 'end': end, 'quantity': task.remaining_quantity, 'tool_instance_ids': [],
-                           'movable': task.movable, 'processing_minutes': int(solved_duration or task.duration_minutes), 'work_segments': segments,
+                           'movable': task.movable, 'processing_minutes': run_minutes[index][resource_id], 'work_segments': segments,
                            'setup_start': setup_start, 'setup_minutes': solver.value(setup_sizes[index, resource_id]),
                            'setup_predecessor_task_id': node_task_ids[predecessor] if predecessor is not None else None})
 
@@ -913,6 +1024,41 @@ class UnifiedCPSATSolver:
         solver.parameters.max_time_in_seconds = seconds
         solver.parameters.num_search_workers = self.workers
         return solver
+
+    def _solve_delivery(self, model, seed, reference_criteria, delivery_criteria, deadline):
+        feasible = (cp_model.OPTIMAL, cp_model.FEASIBLE)
+
+        def rank(solution, criteria):
+            return tuple(solution.value(metric) for _, metric, _ in criteria)
+
+        remaining = max(.001, deadline - monotonic())
+        late = delivery_criteria[0][1]
+        reference_search = self._new_solver(remaining if seed is not None and seed.value(late) == 0 else remaining * .65)
+        status = reference_search.solve(model)
+        reference = reference_search
+        if seed is not None and (status == cp_model.UNKNOWN or (
+                status in feasible and rank(seed, reference_criteria) < rank(reference_search, reference_criteria))):
+            reference, status = seed, cp_model.FEASIBLE
+        if status == cp_model.UNKNOWN and monotonic() < deadline:
+            reference = self._new_solver(max(.001, deadline - monotonic()))
+            return reference, reference.solve(model)
+        if status not in feasible or reference.value(late) == 0 or monotonic() >= deadline:
+            return reference, status
+
+        # All refinements run on the same batch. Keep a verified reference
+        # available and never buy one delivery by making the delays harder to recover.
+        for _, metric, _ in delivery_criteria[:3]:
+            model.add(metric <= reference.value(metric))
+        model.minimize(delivery_objective(model, delivery_criteria))
+        values = reference.response_proto.solution
+        model.clear_hints()
+        model.proto.solution_hint.vars.extend(range(len(values)))
+        model.proto.solution_hint.values.extend(values)
+        retry = self._new_solver(max(.001, deadline - monotonic()))
+        retry_status = retry.solve(model)
+        if retry_status in feasible and rank(retry, delivery_criteria) < rank(reference, delivery_criteria):
+            return retry, retry_status
+        return reference, status
 
     def _choose_outsourcing(self, model, lateness, optional, scheduling_objective, warnings, seconds=None):
         seconds = self.max_time_seconds if seconds is None else seconds

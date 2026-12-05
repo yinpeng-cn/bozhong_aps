@@ -31,9 +31,9 @@ def test_route_standard_and_order_variant_supply_timing_without_device_takt():
                    'c_resource_id':'press','c_resource_code':'P1'}
         assert device_times([binding],18000,constraints) == ({},{})
         assert duration_for_quantity(99,constraints,18000,18000) == minutes
-        task = {'product_id':'paper','process_code':'P','constraints':constraints}
-        # Consecutive orders skip changeover but each still reserves its own preparation.
-        assert resolve_transition_minutes(None,task,task)[0] == prep
+        task = {'product_id':'paper','process_code':'P','specification':'20×30cm','constraints':constraints}
+        assert resolve_transition_minutes(None,{},task)[0] == prep
+        assert resolve_transition_minutes(None,task,task)[0] == 0
         assert resolve_transition_minutes(None,task,task,opening=True)[0] == 0
 
 
@@ -92,7 +92,7 @@ def test_solver_exempts_first_opening_only_and_charges_changeover_in_overtime(mo
          'earliest_start':start+timedelta(minutes=earliest),
          'latest_finish':start+timedelta(minutes=latest) if latest else None,
          'predecessor_task_ids':[before] if before else [],
-         'metadata':{'process_code':'P','constraints':{'processPrepMinutes':10,'toolIds':['film']},
+         'metadata':{'process_code':'P','specification':'20×30cm','constraints':{'processPrepMinutes':10,'toolIds':['film']},
                      'resource_changeover_minutes':{'R':15}}}
         for key, product, earliest, latest, before in tasks])
     solver = unified_model.UnifiedCPSATSolver(None, start, 1500, max_time_seconds=5, workers=1)
@@ -107,7 +107,8 @@ def test_solver_exempts_first_opening_only_and_charges_changeover_in_overtime(mo
     assert result.status == 'optimal', result.conflicts
     actual = {task['task_id']:task for task in result.tasks}
     assert {key:value['setup_minutes'] for key,value in actual.items()} == {
-        'morning':0,'same':10,'daytime':25,'overtime':25,'next-morning':0}
+        'morning':0,'same':0,'daytime':25,'overtime':25,'next-morning':0}
+    assert actual['same']['start'] == actual['morning']['end']
     assert actual['overtime']['setup_start'] >= start+timedelta(minutes=720)
     assert actual['next-morning']['setup_start'] == start+timedelta(days=1)
     assert actual['morning']['start'] == start

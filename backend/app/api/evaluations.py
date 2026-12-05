@@ -17,6 +17,7 @@ from app.scheduling.outsource_inputs import effective_order_steps, load_order_po
 from app.services.duration import duration_for_quantity
 from app.scheduling.snapshot_builder import build_planning_snapshot
 from app.scheduling.planning_models import scenario_policy
+from app.services.material_status import purchase_readiness
 from app.scheduling.unified_model import UnifiedCPSATSolver
 
 router=APIRouter(prefix='/aps/evaluations',tags=['evaluation'])
@@ -39,7 +40,7 @@ def _evaluation_conclusion(*, finish, due, material_status, base_reasons=None):
     if finish is None:
         reasons.append({'code': 'CAPACITY_UNAVAILABLE', 'message': '当前约束下没有可行完工时间'})
         return 'UNAVAILABLE', None, reasons
-    if material_status not in ('READY', '齐套', '已齐套'):
+    if material_status not in ('READY', 'EXPECTED', '齐套', '已齐套'):
         reasons.append({'code': 'MATERIAL_NOT_READY', 'message': '物料未齐套，预计到料后开始'})
         return 'CONDITIONAL', finish, reasons
     if due is not None and finish > due:
@@ -53,7 +54,8 @@ def _finite_capacity_trial(db, process_rows, earliest, product_id=None, *, speci
         return None, None, [{'code': 'ROUTE_MISSING', 'message': '改善方案缺少工艺路线'}]
     service = ConstraintService(db, earliest, 10080)
     resources = [dict(row) for row in service.resources(require_workshop=True)]
-    formal_occupancy = db.execute(text(f"""select t.*,op.n_sequence_no,o.c_product_id,p.c_process_code,p.j_process_constraints,dispatch.c_status as dispatch_status
+    formal_occupancy = db.execute(text(f"""select t.*,op.n_sequence_no,o.c_product_id,o.c_specification,
+        p.c_process_code,p.c_process_name,p.j_process_constraints,dispatch.c_status as dispatch_status
         from v_aps_effective_schedule_task t
         join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
         left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
@@ -97,6 +99,7 @@ def _finite_capacity_trial(db, process_rows, earliest, product_id=None, *, speci
             'duration_minutes': max(1, duration or min(durations.values(),default=1)),
             'metadata': {
                 'process_code': row.get('c_process_code'),
+                'process_name': row.get('c_process_name'),
                 'route_handoff_at': row.get('routeHandoffAt'),
                 'specification': specification,
                 'constraints': constraints, 'resource_duration_minutes': durations,
@@ -135,7 +138,14 @@ def evaluate(order_id: str, db: Session=Depends(get_db), user=Depends(require_pe
     order['c_customer_grade_snapshot']=current_customer_grade(db,order.get('c_customer_id'),order.get('c_customer_grade_snapshot'))
     evaluation_id=new_id('eval'); now=datetime.now(timezone.utc)
     route_code=order.get('c_route_code') or _active_route_code(order['c_product_id'], db)
-    readiness=_material_readiness_for_product(order['c_product_id'], float(order['n_order_quantity'] or 0), db, route_code)
+    if order['j_purchase_materials'] is not None:
+        readiness = purchase_readiness(order['j_purchase_materials'])
+        if not order['b_material_exception_active']:
+            order['c_material_ready_status'] = readiness['status']
+            arrival = readiness['expectedArrivalTime']
+            order['d_expected_arrival_time'] = datetime.fromisoformat(arrival) if arrival else None
+    else:
+        readiness = _material_readiness_for_product(order['c_product_id'], float(order['n_order_quantity'] or 0), db, route_code)
     policy = load_order_policies(db, [order_id]).get(order_id) or {}
     process_rows = effective_order_steps(db, order_id, policy)
     if not process_rows:
@@ -212,6 +222,8 @@ def evaluate_scenarios(evaluation_id: str, payload: dict, db: Session=Depends(ge
     options=payload.get('scenarios') or [{'code':'WAIT_MATERIAL','label':'等待到料'}, {'code':'OVERTIME','label':'增加加班'}, {'code':'OUTSOURCE','label':'委外生产'}]
     snapshot=source['j_input_snapshot'] if isinstance(source['j_input_snapshot'],dict) else {}
     due=snapshot.get('d_customer_due_time') or snapshot.get('customerDueTime')
+    material = snapshot.get('materialReadiness') or {}
+    scenario_material_status = snapshot.get('c_material_ready_status') if material.get('source') == 'K3_PUR_REQUISITION' else 'READY'
     results=[]
     for option in options:
         code=str(option.get('code') or option.get('scenarioCode') or 'CUSTOM').upper()
@@ -229,9 +241,15 @@ def evaluate_scenarios(evaluation_id: str, payload: dict, db: Session=Depends(ge
                 row['j_process_constraints'] = constraints
         earliest=source['d_earliest_start_time'] or datetime.now(timezone.utc)
         if code=='WAIT_MATERIAL':
-            arrival=(snapshot.get('materialReadiness') or {}).get('arrivalDate')
+            arrival=material.get('arrivalDate')
             if arrival:
-                try: earliest=max(earliest,datetime.fromisoformat(str(arrival)+'T08:00:00+00:00'))
+                try:
+                    value = str(arrival)
+                    if len(value) == 10:
+                        value += 'T08:00:00+00:00'
+                    parsed = datetime.fromisoformat(value)
+                    if parsed.tzinfo is not None:
+                        earliest = max(earliest, parsed)
                 except ValueError: pass
         _,trial_finish,trial_reasons=_finite_capacity_trial(db,trial_rows,earliest,snapshot.get('c_product_id'),specification=snapshot.get('c_specification'),customer_grade=current_customer_grade(db,snapshot.get('c_customer_id'),snapshot.get('c_customer_grade_snapshot')),urgent=snapshot.get('b_urgent',False), due=due, quantity=float(snapshot.get('n_order_quantity') or 1)) if trial_rows else (None,None,[{'code':'ROUTE_MISSING','message':'改善方案缺少工艺路线'}])
         if code == 'OUTSOURCE' and not any(outside_allowed(row.get('j_process_constraints') or {}) for row in trial_rows):
@@ -247,7 +265,7 @@ def evaluate_scenarios(evaluation_id: str, payload: dict, db: Session=Depends(ge
         conclusion, finish, trial_reasons = _evaluation_conclusion(
             finish=finish,
             due=due_time,
-            material_status='READY',
+            material_status=scenario_material_status,
             base_reasons=trial_reasons,
         )
         new_eval=new_id('eval')

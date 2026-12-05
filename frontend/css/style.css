@@ -3105,3 +3105,5 @@ body.table-column-resizing,body.table-column-resizing *{cursor:col-resize!import
   z-index: 1;
   background: #f7f9fc;
 }
+
+.purchase-table table{min-width:820px}.purchase-table td:last-child{white-space:nowrap}.purchase-share{display:block;color:var(--muted);white-space:nowrap}

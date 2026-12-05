@@ -8,11 +8,13 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.services.order_window import order_window_sql
 from app.services.order_route import order_route_locked_sql, select_order_variant
+from app.services.operation_quantity import operation_plan_quantity
 from app.services.order_schedule_state import PREVIEWED_ORDER_SQL
 from app.services.adoption_baseline import lock_plan_writer
 from app.schemas.api import OrderCreate
 from app.security import get_current_user, require_permission, require_any_permission, get_scope_types, apply_customer_scope, scope_allows, has_permission
 from app.services.ids import new_id
+from app.services.material_status import material_allows_schedule, purchase_material_gate_sql, purchase_readiness
 from app.services.customer_grade import current_customer_grade, save_customer_grade
 from app.services.product_dimensions import parse_product_dimensions
 
@@ -21,7 +23,7 @@ router = APIRouter(prefix='/aps/orders', tags=['orders'])
 _PENDING_LOCKED_ORDER = """o.b_locked and o.c_order_status not in
     ('scheduled','dispatched','partially_dispatched','running','completed','cancelled','source_excluded')"""
 _MATERIAL_READY_VALUES = ('READY', '100%', '齐套', '已齐套')
-_READY_MATERIAL = f"upper(trim(coalesce(o.c_material_ready_status,''))) in {_MATERIAL_READY_VALUES}"
+_READY_MATERIAL = f"upper(trim(coalesce(material_gate.c_material_ready_status,''))) in {_MATERIAL_READY_VALUES}"
 _EXECUTION_ORDER_STATUSES = ('scheduled', 'dispatched', 'partially_dispatched', 'running', 'completed', 'cancelled')
 
 def _material_readiness_for_product(product_id: str, quantity: float, db: Session, route_code: str | None = None):
@@ -102,7 +104,7 @@ def material_readiness_preview(product_id: str, quantity: float = Query(..., gt=
                                user=Depends(require_any_permission('ORDER_POOL_VIEW', 'EVALUATION_USE', action='read'))):
     """实时预览评估单前三步输入对应的物料齐套和预计到料结果。"""
     if order_id:
-        order = db.execute(text('''select c_order_id,c_product_id,c_customer_id,n_order_quantity
+        order = db.execute(text('''select c_order_id,c_product_id,c_customer_id,n_order_quantity,j_purchase_materials
             from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1'''), {'id': order_id}).mappings().first()
         if not order:
             raise HTTPException(404, detail={'code': 'ORDER_NOT_FOUND', 'message': '订单不存在'})
@@ -114,6 +116,9 @@ def material_readiness_preview(product_id: str, quantity: float = Query(..., gt=
             str(product.get('c_product_id')), str(product.get('c_product_code')), str(product_id)
         }:
             raise HTTPException(403, detail={'code': 'DATA_SCOPE_DENIED', 'message': '产品与订单不匹配'})
+        if order['j_purchase_materials'] is not None:
+            return purchase_readiness(order['j_purchase_materials'],
+                                      quantity_ratio=quantity / float(order['n_order_quantity']))
     elif not (scope_allows(db, user['sub'], 'ORDER_POOL_VIEW', action='read', scope_type='business')
               or has_permission(db, user['sub'], 'EVALUATION_USE', action='read')):
         # A product-only preview has no order/customer owner context.  Deny it
@@ -136,9 +141,19 @@ def order_source_status(order_id: str, db: Session=Depends(get_db),
 
 @router.get('/{order_id}/material-readiness', dependencies=[Depends(lock_plan_writer)])
 def material_readiness(order_id: str, db: Session = Depends(get_db), user=Depends(require_permission('ORDER_POOL_VIEW', action='read'))):
-    order = db.execute(text('select c_order_id,c_product_id,c_customer_id,c_route_code,n_order_quantity,c_material_ready_status,d_expected_arrival_time from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1'), {'id': order_id}).mappings().first()
+    order = db.execute(text('select c_order_id,c_product_id,c_customer_id,c_route_code,n_order_quantity,c_material_ready_status,d_expected_arrival_time,j_purchase_materials,b_material_exception_active,c_erp_source_entry from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1'), {'id': order_id}).mappings().first()
     if not order: raise HTTPException(404, detail={'code':'ORDER_NOT_FOUND','message':'订单不存在'})
     _require_order_scope(db, user['sub'], dict(order))
+    if order['j_purchase_materials'] is not None:
+        facts = purchase_readiness(order['j_purchase_materials'])
+        manual = order['b_material_exception_active']
+        projected = facts['expectedArrivalTime']
+        arrival = order['d_expected_arrival_time'] if manual else datetime.fromisoformat(projected) if projected else None
+        return {**facts, 'orderId':order['c_order_id'], 'routeCode':order['c_route_code'],
+                'systemStatus':facts['status'],
+                'status':order['c_material_ready_status'] if manual else facts['status'],
+                'identityUnresolved':not order['c_erp_source_entry'] and not facts['items'],
+                'manualRelease':manual, 'expectedArrivalTime':arrival}
     route_code=order.get('c_route_code') or _active_route_code(order['c_product_id'],db)
     readiness=_material_readiness_for_product(order['c_product_id'],float(order['n_order_quantity'] or 0),db,route_code)
     # Viewing BOM shortages must not silently revoke an explicit release.
@@ -146,19 +161,19 @@ def material_readiness(order_id: str, db: Session = Depends(get_db), user=Depend
     status=current if current in ('READY','齐套','已齐套') else readiness['status'] if items else current
     if status != order['c_material_ready_status']:
         db.execute(text("""update t_ord_base_production_order set c_material_ready_status=:status,d_update_time=now()
-            where c_order_id=:id and c_material_ready_status is not distinct from :previous"""),
+            where c_order_id=:id and j_purchase_materials is null and c_material_ready_status is not distinct from :previous"""),
             {'status':status,'id':order['c_order_id'],'previous':current})
         db.commit()
     return {'orderId':order['c_order_id'],'status':status,'items':items,'arrivalDate':readiness.get('arrivalDate'),'expectedArrivalTime':order.get('d_expected_arrival_time'),'routeCode':route_code,'source':'BOM_INVENTORY'}
 
 @router.get('')
 def list_orders(search: str | None = None, grade: str | None = None, material_status: str | None = None,
-                material_group: Literal['ready', 'shortage'] | None = None,
+                material_group: Literal['ready', 'expected', 'shortage'] | None = None,
                 lock_status: str | None = None, stage_status: str | None = Query(None, alias='stage_status'),
                 page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                 order_ids: list[str] | None = Query(None),
                 sort: Literal['urgent_due_desc'] | None = None,
-                search_mode: Literal['contains', 'order_no_first'] = 'contains',
+                search_mode: Literal['contains', 'order_no_first', 'order_no'] = 'contains',
                 include_readiness: bool = Query(True, description='是否实时重算 BOM/库存齐套状态；路线关联只读场景可关闭'),
                 db: Session = Depends(get_db), user=Depends(require_permission('ORDER_POOL_VIEW', action='read'))):
     if include_readiness:
@@ -194,12 +209,16 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         exact_order_no = 'lower(o.c_order_no)=lower(:order_no)'
         # Resolve an exact number within the visible pool before applying tab
         # filters, so changing tabs cannot switch to a different document.
-        if search_mode == 'order_no_first' and db.execute(text(f'''
+        if search_mode in ('order_no_first', 'order_no') and db.execute(text(f'''
             select exists(select 1 from t_ord_base_production_order o
                 where {' and '.join(where)} and {exact_order_no})
         '''), {**params, 'order_no': search}).scalar():
             where.append(exact_order_no)
             params['order_no'] = search
+        elif search_mode == 'order_no':
+            where.append("o.c_order_no ilike :search escape '!'")
+            literal = search.replace('!', '!!').replace('%', '!%').replace('_', '!_')
+            params['search'] = f'%{literal}%'
         else:
             where.append('''(o.c_order_no ilike :search or o.c_order_id ilike :search
                 or o.c_customer_id ilike :search or o.c_product_id ilike :search
@@ -211,7 +230,8 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         params['order_ids'] = list(dict.fromkeys(order_ids))
     if grade: where.append("coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C')=:grade"); params['grade'] = grade
     if material_group and not include_readiness:
-        where.append(_READY_MATERIAL if material_group == 'ready' else f'not ({_READY_MATERIAL})')
+        where.append({'ready':_READY_MATERIAL, 'expected':"material_gate.c_material_ready_status='EXPECTED'",
+                      'shortage':f"not ({_READY_MATERIAL}) and material_gate.c_material_ready_status <> 'EXPECTED'"}[material_group])
     if lock_status == 'locked': where.append('o.b_locked=true')
     if lock_status == 'unlocked': where.append('o.b_locked=false')
     # When the 已锁 tab is open, its sub-tabs must be server-side
@@ -264,7 +284,7 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         outer_order_sort = pool_sort.format(row='po')
     # Expose IDs and legacy codes as equality join keys, counting a master
     # record only once when both keys are identical.
-    master_joins = '''
+    master_joins = purchase_material_gate_sql() + '''
         left join (
             select c_customer_id as lookup_key,c_customer_id,c_customer_name,c_customer_grade
             from t_mst_customer_customer
@@ -289,9 +309,10 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             coalesce(p.c_product_category,'未分类') as c_product_category,
             p.c_product_code as _product_code,
             o.n_order_quantity,o.c_quantity_unit,o.d_customer_due_time,o.c_order_status,
+            o.j_route_snapshot->'erpImposition' as _imposition,
             (o.b_locked and ({PREVIEWED_ORDER_SQL})) as b_has_candidate_preview,
             coalesce(cu.c_customer_grade,o.c_customer_grade_snapshot,'C') as c_customer_grade_snapshot,
-            o.c_material_ready_status,o.d_expected_arrival_time,o.b_locked,o.n_expected_version,o.n_plan_sequence,o.b_urgent,
+            (o.j_purchase_materials is not null) as _purchase_synced,material_gate.c_material_ready_status,material_gate.d_expected_arrival_time,o.b_locked,o.n_expected_version,o.n_plan_sequence,o.b_urgent,
             o.c_sales_order_no,
             nullif(concat_ws('；',nullif(o.j_route_snapshot->>'erpBusinessStatus',''),
                              nullif(o.c_order_remark,'')),'') as c_order_remark,
@@ -307,12 +328,13 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
     select po.c_order_id,po.c_order_no,po.c_order_line_no,po.c_customer_id,po.c_customer_name,po.grade_customer_id,
         po.c_product_id,po.c_product_name,po.c_product_category,po.n_order_quantity,po.c_quantity_unit,
         po.d_customer_due_time,po.c_order_status,po.b_has_candidate_preview,po.c_customer_grade_snapshot,po.c_material_ready_status,
-        po.d_expected_arrival_time,po.b_locked,po.n_expected_version,po.n_plan_sequence,po.b_urgent,
+        po._purchase_synced,po.d_expected_arrival_time,po.b_locked,po.n_expected_version,po.n_plan_sequence,po.b_urgent,
         po.c_sales_order_no,po.c_order_remark,po.c_order_type,po.d_erp_plan_start_time,po.d_erp_plan_finish_time,
         po.c_erp_bill_type_code,po.c_erp_bill_type_name,
         coalesce(po.c_route_id,r.c_route_id) as c_route_id,coalesce(po.c_route_code,r.c_route_code) as c_route_code,
         case when order_path.step_count>0 then order_path.path else master_path.path end as c_route_process_path,
         case when order_path.step_count>0 then order_path.code_path else master_path.code_path end as c_route_process_code_path,
+        po._imposition,case when order_path.step_count>0 then order_path.operations else master_path.operations end as _operations,
         case when order_path.step_count>0 or master_path.step_count>0 then null else r.j_route_data->'structure' end as _route_structure,
         case when r.j_route_data ? 'variants' then
             case when order_path.step_count=0 or not {order_route_locked_sql('po.c_order_id')} then r.j_route_data end
@@ -340,14 +362,18 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
     left join lateral (
         select count(*) as step_count,
             string_agg(coalesce(nullif(trim(process.c_process_name),''),nullif(trim(process.c_process_code),''),'未维护工序'), ' → ' order by op.n_sequence_no,op.c_order_process_id) as path,
-            string_agg(coalesce(nullif(trim(process.c_process_code),''),'未维护编号'), ' → ' order by op.n_sequence_no,op.c_order_process_id) as code_path
+            string_agg(coalesce(nullif(trim(process.c_process_code),''),'未维护编号'), ' → ' order by op.n_sequence_no,op.c_order_process_id) as code_path,
+            jsonb_agg(jsonb_build_object('processCode', process.c_process_code, 'processName', process.c_process_name)
+                order by op.n_sequence_no,op.c_order_process_id) filter (where po._imposition is not null) as operations
         from t_ord_route_order_process op left join t_mst_route_process process on process.c_process_id=op.c_process_id
         where op.c_order_id=po.c_order_id and op.c_process_status<>'superseded'
     ) order_path on true
     left join lateral (
         select count(*) as step_count,
             string_agg(coalesce(nullif(trim(process.c_process_name),''),nullif(trim(process.c_process_code),''),'未维护工序'), ' → ' order by process.n_sequence_no,process.c_process_id) as path,
-            string_agg(coalesce(nullif(trim(process.c_process_code),''),'未维护编号'), ' → ' order by process.n_sequence_no,process.c_process_id) as code_path
+            string_agg(coalesce(nullif(trim(process.c_process_code),''),'未维护编号'), ' → ' order by process.n_sequence_no,process.c_process_id) as code_path,
+            jsonb_agg(jsonb_build_object('processCode', process.c_process_code, 'processName', process.c_process_name)
+                order by process.n_sequence_no,process.c_process_id) filter (where po._imposition is not null) as operations
         from t_mst_route_process process where process.c_route_id=r.c_route_id
     ) master_path on true
     order by {outer_order_sort}'''),params).mappings().all()
@@ -416,12 +442,21 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
         if steps:
             item['c_route_process_path'] = ' → '.join(str(p.get('processName') or p.get('processCode') or '未维护工序') for p in steps)
             item['c_route_process_code_path'] = ' → '.join(str(p.get('processCode') or '未维护编号') for p in steps)
+        imposition = item.pop('_imposition')
+        operations = item.pop('_operations')
+        if isinstance(imposition, dict):
+            item['operationPlanQuantities'] = []
+            for step in steps or operations or []:
+                code = step.get('processCode')
+                quantity, issue = operation_plan_quantity(item['n_order_quantity'], imposition, code)
+                item['operationPlanQuantities'].append({'processCode':code,
+                    'processName':step.get('processName') or code, 'quantity':quantity, 'issue':issue})
         # 同步数据没有可靠的唯一计划序号时，用当前数据库排序生成显示序号；
         # 这是数据库结果的行号，不是前端静态演示数据。
         if item.get('n_plan_sequence') is None or sequence_counts[str(item.get('n_plan_sequence'))] > 1:
             item['n_plan_sequence']=row_index + (start if sql_paged else 0)
         current=str(item.get('c_material_ready_status') or 'UNKNOWN').upper()
-        needs_readiness=current in ('UNKNOWN','UNVERIFIED','SHORTAGE')
+        needs_readiness=not item.pop('_purchase_synced') and current in ('UNKNOWN','UNVERIFIED','SHORTAGE')
         on_page=sql_paged or start <= row_index-1 < start+page_size
         if include_readiness and needs_readiness and (material_status or recalc_material_group or on_page):
             route_code=_active_route_code(item.get('c_product_id'),db)
@@ -436,13 +471,14 @@ def list_orders(search: str | None = None, grade: str | None = None, material_st
             continue
         if recalc_material_group:
             ready = str(item['c_material_ready_status'] or '').strip().upper() in _MATERIAL_READY_VALUES
-            if ready != (recalc_material_group == 'ready'):
+            group = 'ready' if ready else 'expected' if item['c_material_ready_status'] == 'EXPECTED' else 'shortage'
+            if group != recalc_material_group:
                 continue
         items.append(item)
     if status_updates:
         for order_id,status,previous in sorted(status_updates):
             db.execute(text("""update t_ord_base_production_order set c_material_ready_status=:status,d_update_time=now()
-                where c_order_id=:id and upper(coalesce(c_material_ready_status,'UNKNOWN'))=:previous"""),
+                where c_order_id=:id and j_purchase_materials is null and upper(coalesce(c_material_ready_status,'UNKNOWN'))=:previous"""),
                 {'status':status,'id':order_id,'previous':previous})
         db.commit()
     total=filtered_total if sql_paged and filtered_total is not None else len(items)
@@ -593,16 +629,16 @@ def _material_exception_inputs(payload, enabled):
     return reason, arrival
 
 
-def _save_material_exception(db, user_id, row, *, status, reason, arrival, lock_after=False, batch_id=None):
-    before=dict(row)
+def _save_material_exception(db, user_id, row, *, enabled, status, reason, arrival, lock_after=False, batch_id=None):
+    before={k:v for k,v in row.items() if k != 'j_purchase_materials'}
     db.execute(text("""update t_ord_base_production_order
-        set c_material_ready_status=:status,
+        set c_material_ready_status=:status, b_material_exception_active=:enabled,
             d_expected_arrival_time=:arrival,
             b_locked=case when :lock_after then true else b_locked end,
             c_order_status=case when :lock_after and c_order_status not in ('scheduled','dispatched','partially_dispatched','running','completed','cancelled') then 'locked' else c_order_status end,
             n_expected_version=n_expected_version+1,d_update_time=now()
-        where c_order_id=:id"""),{'id':row['c_order_id'],'status':status,'arrival':arrival,'lock_after':lock_after})
-    after = {'enabled':status=='READY','reason':reason,'materialReadyStatus':status,
+        where c_order_id=:id"""),{'id':row['c_order_id'],'status':status,'arrival':arrival,'lock_after':lock_after,'enabled':enabled})
+    after = {'enabled':enabled,'reason':reason,'materialReadyStatus':status,
              'expectedArrivalTime':arrival.isoformat() if arrival else None,'locked':lock_after or row['b_locked']}
     if batch_id:
         after['batchId'] = batch_id
@@ -617,12 +653,16 @@ def _save_material_exception(db, user_id, row, *, status, reason, arrival, lock_
 def material_exception(order_id: str, payload: dict, db: Session=Depends(get_db), user=Depends(require_permission('ORDER_LOCK'))):
     enabled=bool(payload.get('enabled',True))
     reason, arrival = _material_exception_inputs(payload, enabled)
-    row=db.execute(text("""select c_order_id,c_customer_id,c_material_ready_status,d_expected_arrival_time,b_locked
+    row=db.execute(text("""select c_order_id,c_customer_id,c_material_ready_status,d_expected_arrival_time,b_locked,j_purchase_materials
         from t_ord_base_production_order where c_order_id=:id or c_order_no=:id limit 1 for update"""),{'id':order_id}).mappings().first()
     if not row: raise HTTPException(404,detail={'code':'ORDER_NOT_FOUND','message':'订单不存在'})
     _require_order_lock_scope(db, user['sub'], dict(row))
     status='READY' if enabled else 'SHORTAGE'
-    _save_material_exception(db, user['sub'], row, status=status, reason=reason, arrival=arrival,
+    if not enabled and row['j_purchase_materials'] is not None:
+        facts = purchase_readiness(row['j_purchase_materials'])
+        status, arrival = facts['status'], facts['expectedArrivalTime']
+        arrival = datetime.fromisoformat(arrival) if arrival else None
+    _save_material_exception(db, user['sub'], row, enabled=enabled, status=status, reason=reason, arrival=arrival,
                              lock_after=enabled and bool(payload.get('lockAfterException', False)))
     db.commit(); return {'orderId':row['c_order_id'],'enabled':enabled,'materialReadyStatus':status,'expectedArrivalTime':arrival,'reason':reason}
 
@@ -634,9 +674,10 @@ def batch_material_exception(payload: dict, db: Session=Depends(get_db), user=De
         raise HTTPException(422, detail={'code':'ORDER_IDS_REQUIRED','message':'请选择要强制齐套的已锁订单'})
     order_ids = list(dict.fromkeys(oid.strip() for oid in requested))
     reason, arrival = _material_exception_inputs(payload, True)
-    rows = db.execute(text("""select c_order_id,c_customer_id,c_order_status,c_material_ready_status,
-        d_expected_arrival_time,b_locked,b_source_excluded
-        from t_ord_base_production_order where c_order_id=any(:ids) order by c_order_id for update"""),
+    rows = db.execute(text(f"""select o.c_order_id,o.c_customer_id,o.c_order_status,material_gate.c_material_ready_status,
+        material_gate.d_expected_arrival_time,o.b_locked,o.b_source_excluded
+        from t_ord_base_production_order o {purchase_material_gate_sql()}
+        where o.c_order_id=any(:ids) order by o.c_order_id for update of o"""),
         {'ids':order_ids}).mappings().all()
     if len(rows) != len(order_ids):
         raise HTTPException(404, detail={'code':'ORDER_NOT_FOUND','message':'选中订单中有记录不存在，请刷新计划池'})
@@ -649,10 +690,10 @@ def batch_material_exception(payload: dict, db: Session=Depends(get_db), user=De
     batch_id = new_id('material')
     updated, skipped = [], []
     for row in rows:
-        if str(row['c_material_ready_status'] or '').strip().upper() in _MATERIAL_READY_VALUES:
+        if material_allows_schedule(row) or str(row['c_material_ready_status'] or '').strip().upper() in _MATERIAL_READY_VALUES:
             skipped.append(row['c_order_id'])
             continue
-        _save_material_exception(db, user['sub'], row, status='READY', reason=reason, arrival=arrival, batch_id=batch_id)
+        _save_material_exception(db, user['sub'], row, enabled=True, status='READY', reason=reason, arrival=arrival, batch_id=batch_id)
         updated.append(row['c_order_id'])
     db.commit()
     return {'batchId':batch_id,'updatedOrderIds':updated,'alreadyReadyOrderIds':skipped}

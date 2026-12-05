@@ -6,9 +6,10 @@ import os
 import httpx
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from app.api.pagination import PublicPage
 from app.db.session import get_db
 from app.services.order_window import erp_order_time, erp_order_window
 from app.services.adoption_baseline import lock_plan_writer
@@ -21,6 +22,7 @@ from app.services.error_codes import INTEGRATION_BATCH_PAYLOAD_CONFLICT
 from app.config.settings import get_settings
 from app.services.order_quantity import below_minimum_order_quantity
 from app.services.sync_transaction import DeferredCommitSession
+from app.services.schedule_visibility import visible_report_orders, visible_tasks
 from app.services.workshop_binding import workshop_options
 
 router = APIRouter(prefix='/integration', tags=['integration-sync'])
@@ -329,7 +331,7 @@ def full_sync(payload: dict, db: Session = Depends(get_db), user=Depends(require
                 results[entity] = handler(request, db=session, user=user)
         db.execute(text('''update t_ord_base_production_order o set
             c_material_ready_status=m.c_material_ready_status,d_expected_arrival_time=m.d_expected_arrival_time
-            from pg_temp.erp_prior_materials m where o.c_order_id=m.c_order_id
+            from pg_temp.erp_prior_materials m where o.c_order_id=m.c_order_id and o.j_purchase_materials is null
             and (o.c_material_ready_status,o.d_expected_arrival_time) is distinct from
                 (m.c_material_ready_status,m.d_expected_arrival_time)'''))
         window = erp_order_window(source)
@@ -553,7 +555,9 @@ def trigger_mes_actual_sync(db: Session=Depends(get_db), user=Depends(require_pe
         locked = db.execute(text("select pg_try_advisory_xact_lock(hashtext('aps:mes-report-pull'))")).scalar()
         if not locked:
             raise HTTPException(409, detail={'code': 'MES_REPORT_SYNC_RUNNING', 'message': '正在同步 MES 报工，请稍后再试'})
-        stats = stage_reports(db, fetch_reports(settings))
+        reports = fetch_reports(settings)
+        lock_plan_writer(db)
+        stats = stage_reports(db, reports)
         db.commit()
         return {'accepted': True, 'transport': 'mes-openapi', **stats}
 
@@ -581,15 +585,76 @@ def trigger_mes_actual_sync(db: Session=Depends(get_db), user=Depends(require_pe
 
 
 class MesReportConfirmation(BaseModel):
-    taskId: str = Field(min_length=1, max_length=64)
+    taskId: str | None = Field(default=None, min_length=1, max_length=64)
+    orderId: str | None = Field(default=None, min_length=1, max_length=64)
     eventTime: AwareDatetime | None = None
+
+    @model_validator(mode='after')
+    def validate_target(self):
+        if (self.taskId is None) == (self.orderId is None):
+            raise ValueError('请选择对应的排产任务或生产工单')
+        return self
 
 
 @router.get('/mes/reports')
 def mes_reports(page: int=Query(1, ge=1, le=10000), page_size: int=Query(25, ge=1, le=100),
+                inbox_only: bool = False,
                 db: Session=Depends(get_db), user=Depends(require_permission('MES_PUSH'))):
     from app.services.mes_openapi_reports import list_reports
-    return list_reports(db, page, page_size,user['sub'])
+    return list_reports(db, page, page_size, user['sub'], inbox_only=inbox_only)
+
+
+class MesScheduleIntakeRequest(BaseModel):
+    order_ids: list[str] = Field(min_length=1)
+
+
+@router.get('/mes/reports/schedule-intake')
+def mes_schedule_intake_preview(db: Session=Depends(get_db), user=Depends(require_permission('MES_PUSH'))):
+    from app.scheduling.mes_intake import intake_candidates
+    return {'items':intake_candidates(db, user['sub'])}
+
+
+@router.post('/mes/reports/schedule-intake', dependencies=[Depends(lock_plan_writer), Depends(require_permission('ORDER_LOCK')),
+                                                        Depends(require_permission('SCHEDULE_RUN'))])
+def mes_schedule_intake(payload: MesScheduleIntakeRequest, db: Session=Depends(get_db),
+                        user=Depends(require_permission('MES_PUSH'))):
+    from app.scheduling.mes_intake import confirm_mes_intake
+    result = confirm_mes_intake(db, user['sub'], payload.order_ids)
+    db.commit()
+    return result
+
+
+@router.get('/mes/report-logs')
+def mes_report_logs(paging: PublicPage = Depends(), db: Session = Depends(get_db),
+                    user=Depends(require_permission('MES_PUSH', action='read'))):
+    cte, scope, _ = visible_tasks(db, user['sub'])
+    order_cte, order_scope = visible_report_orders(db, user['sub'])
+    predicate, search = paging.sql_filter('o.c_order_no', 'o.c_order_line_no', 'o.c_product_id',
+        'p.c_process_code', 'p.c_process_name', 'e.c_event_id', "e.j_event_data->>'sourceReportCode'", 'o.c_erp_source_header')
+    rows = db.execute(text(cte + ', ' + order_cte + f''', report_logs as not materialized (
+        select e.c_event_id as "eventId", e.d_event_time as "eventTime", e.c_event_type as "eventType",
+            e.n_report_quantity as "reportQuantity", e.j_event_data->>'source' as source,
+            e.j_event_data->>'timeBasis' as "timeBasis", e.j_event_data->>'sourceReportCode' as "reportCode",
+            o.c_order_no as "orderNo", o.c_order_line_no as "orderLine", o.c_product_id as "productId",
+            o.c_erp_source_header as "manufactureOrderId",
+            p.c_process_name as "processName", p.c_process_code as "processCode",
+            v.c_schedule_version_no as "versionNo"
+        from t_mes_actual_execution e left join visible_tasks t on t.c_task_id=e.c_task_id
+        left join t_ord_base_production_order o on o.c_order_id=coalesce(t.c_order_id,e.c_order_id)
+        left join t_ord_route_order_process op on op.c_order_process_id=coalesce(t.c_order_process_id,e.c_order_process_id)
+        left join t_mst_route_process p on p.c_process_id=op.c_process_id
+        left join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
+        where e.c_event_type in ('report','completed','scrap') and {predicate}
+          and (v.c_schedule_version_id is not null or (e.c_task_id is null
+            and e.j_event_data->>'source'='mes-report-openapi'
+            and exists (select 1 from visible_report_orders where c_order_id=e.c_order_id)))
+    ), page as (
+        select * from report_logs order by "eventTime" desc,"eventId" desc limit :limit offset :offset
+    ) select total.*,page.* from (select count(*) as total from report_logs) total
+      left join page on true order by page."eventTime" desc,page."eventId" desc
+    '''), {**scope, **order_scope, **search, **paging.bounds()}).mappings().all()
+    items = [{key: value for key, value in row.items() if key != 'total'} for row in rows if row['eventId']]
+    return {**paging.metadata(rows[0]['total']), 'items': items}
 
 
 @router.get('/mes/reports/{source_key}/tasks')
@@ -602,7 +667,7 @@ def mes_report_tasks(source_key: str, db: Session=Depends(get_db), user=Depends(
 def mes_report_confirm(source_key: str, payload: MesReportConfirmation,
                        db: Session=Depends(get_db), user=Depends(require_permission('MES_PUSH'))):
     from app.services.mes_openapi_reports import confirm_report
-    result = confirm_report(db, source_key, payload.taskId, payload.eventTime, user)
+    result = confirm_report(db, source_key, payload.taskId, payload.eventTime, user, order_id=payload.orderId)
     db.commit()
     return result
 
@@ -882,9 +947,15 @@ def sync_material_readiness(payload: dict, db: Session = Depends(get_db), user=D
     items=payload.get('items') or []; batch=str(payload.get('batchId') or new_id('batch')); prev=_previous(db,'IF-ORD-005',batch,payload)
     if prev: return prev
     updated=ignored=0; latest_source_by_order={}
+    purchase_orders = set(db.execute(text("""select c_order_id from t_ord_base_production_order
+        where c_order_id=any(:ids) and j_purchase_materials is not null"""),
+        {'ids':[item.get('orderId') for item in items]}).scalars())
     for item in items:
         source=_iso_time(item.get('sourceUpdateTime'))
         order_id=item.get('orderId')
+        if order_id in purchase_orders:
+            ignored += 1
+            continue
         previous_source = latest_source_by_order.setdefault(order_id, None)
         if source and (previous_source is None or source > previous_source):
             latest_source_by_order[order_id] = source

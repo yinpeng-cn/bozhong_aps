@@ -1,7 +1,12 @@
 from pathlib import Path
 import sys
 
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import text
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.api.master import update_resource_process_binding
 from app.services.device_capabilities import device_capability_items, supported_size
 from app.scheduling.constraint_model import resource_capability_matches
 
@@ -57,3 +62,27 @@ def test_workbook_process_aliases_follow_the_selected_device_process():
     assert not resource_capability_matches(row, {'process_code': 'A1'})
     capability['processCodes'] = ['EQ-MONO-PRINT']
     assert not resource_capability_matches(row, {'process_code': '1056'})
+
+
+def test_save_process_binding_accepts_postgres_revision_with_five_fractional_digits(db):
+    db.execute(text("""insert into t_res_base_resource
+        (c_resource_id,c_resource_code,c_resource_name,c_workshop_code)
+        values ('test-revision','test-revision','自动压痕机','机械车间')"""))
+    db.execute(text("""insert into t_mst_local_process(c_process_id,c_process_code,c_process_name)
+        values ('test-revision','test-revision','压痕')"""))
+    revision = db.scalar(text("""insert into t_res_process_binding
+        (c_binding_id,c_resource_id,c_process_id,d_update_time)
+        values ('test-revision','test-revision','test-revision','2026-12-05T13:06:02.012340+08:00')
+        returning to_jsonb(d_update_time)"""))
+    assert '.01234' in revision and '.012340' not in revision
+    payload = {'expectedRevision':revision, 'standardTakt':5000, 'taktUnit':'piece/hour',
+               'prepMinutes':60, 'processWaitHours':1, 'dimensionRange':{}}
+    user = {'sub':'user-admin'}
+
+    result = update_resource_process_binding('test-revision', payload, db, user)
+
+    assert result['status'] == 'updated' and result['processWaitHours'] == 1
+    for stamp in (revision, 'invalid-iso-timestamp', None):
+        with pytest.raises(HTTPException) as error:
+            update_resource_process_binding('test-revision', {**payload, 'expectedRevision':stamp}, db, user)
+        assert error.value.status_code == 409 and error.value.detail['code'] == 'BINDING_CHANGED'

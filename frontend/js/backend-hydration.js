@@ -6,8 +6,11 @@
   const esc = value => String(value ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const fmt = value => value ? String(value).replace('T', ' ').slice(0, 16) : '—';
   const shortDateTime = value => {
-    const match = String(value || '').match(/(?:\d{4}-)?(\d{2})-(\d{2})T?(\d{2}):(\d{2})/);
-    return match ? `${Number(match[1])}/${Number(match[2])} ${match[3]}:${match[4]}` : (value || '—');
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString('zh-CN', {timeZone:'Asia/Shanghai', month:'numeric', day:'numeric',
+      hour:'2-digit', minute:'2-digit', hourCycle:'h23'});
   };
   const riskReason = item => {
     const data = item?.j_impact_data || {};
@@ -29,13 +32,12 @@
     ].filter(Boolean).join(' / ') || (full ? '' : '—');
   };
   const riskRecommendation = item => {
-    const process = item?.c_process_name || '该工序';
+    if (item?.c_reason_code === 'DUE_LATE') return riskRecommendationLines(item).join('；');
     const resource = item?.c_resource_id;
     const materialReady = String(item?.c_material_ready_status || '').toUpperCase();
     const resourceCheck = resource ? `校验${resource}能力/工装占用` : '校验设备能力/工装占用';
     const calendarCheck = '按车间班次重排';
-    if (materialReady && !['READY', '齐套', '已齐套'].includes(materialReady)) return `先处理缺料并完成齐套；${resourceCheck}；${calendarCheck}`;
-    if (item?.c_reason_code === 'DUE_LATE') return `前移${process}；${resourceCheck}；${calendarCheck}，必要时启用加班`;
+    if (materialReady && !['READY', 'EXPECTED', '齐套', '已齐套'].includes(materialReady)) return `先处理缺料并完成齐套；${resourceCheck}；${calendarCheck}`;
     if (item?.c_reason_code === 'SCHEDULE_CONFLICT') return `${resourceCheck}；校验工序先后；${calendarCheck}`;
     if (item?.c_reason_code === 'MATERIAL_SHORTAGE') return `先处理缺料并完成齐套；${resourceCheck}；${calendarCheck}`;
     return item?.j_impact_data?.reasonText || '查看约束明细后调整排产';
@@ -44,8 +46,15 @@
     const process = item?.c_process_name || '该工序';
     const resource = item?.c_resource_id;
     const materialReady = String(item?.c_material_ready_status || '').toUpperCase();
-    if (materialReady && !['READY', '齐套', '已齐套'].includes(materialReady)) return ['物料：先处理缺料并完成齐套', `资源：${resource || '设备'}能力与工装占用校验`, '排程：按车间班次重新计算'];
-    if (item?.c_reason_code === 'DUE_LATE') return [`工序：前移${process}`, `资源：${resource || '设备'}能力与工装占用校验`, '日历：按车间有效班次重排', '交期：必要时启用加班'];
+    if (item?.c_reason_code === 'DUE_LATE') {
+      const outside = ['可委外', '必须委外'].includes(item.outsource_mode)
+        ? '如需委外，可查看并确认该工序的委外任务'
+        : '如需委外，先核对工艺的委外规则，再在订单中确认';
+      const lines = ['可在车间日历设置加班', outside, '设置完成后重新排程'];
+      if (materialReady && !['READY', 'EXPECTED', '齐套', '已齐套'].includes(materialReady)) lines.unshift('先核对物料齐套时间');
+      return lines;
+    }
+    if (materialReady && !['READY', 'EXPECTED', '齐套', '已齐套'].includes(materialReady)) return ['物料：先处理缺料并完成齐套', `资源：${resource || '设备'}能力与工装占用校验`, '排程：按车间班次重新计算'];
     if (item?.c_reason_code === 'SCHEDULE_CONFLICT') return [`资源：${resource || '设备'}能力与工装占用校验`, `工艺：校验${process}前后工序`, '日历：按车间有效班次重排'];
     if (item?.c_reason_code === 'MATERIAL_SHORTAGE') return ['物料：先处理缺料并完成齐套', `资源：${resource || '设备'}能力与工装占用校验`, '排程：按车间班次重新计算'];
     return ['查看约束明细后调整排产'];
@@ -58,7 +67,11 @@
   const riskActionOptions = item => {
     const code=String(item?.c_reason_code||'').toUpperCase();
     const type=String(item?.c_risk_type||'');
-    if (code==='DUE_LATE' || type.includes('交期')) return [{type:'overtime',label:'设置加班'},{type:'device',label:'增加设备'}];
+    if (code==='DUE_LATE' || type.includes('交期')) {
+      const options = [{type:'overtime',label:'设置加班'},{type:'device',label:'增加设备'}];
+      if (item.c_process_code && ['可委外','必须委外'].includes(item.outsource_mode)) options.push({type:'outsource',label:'查看委外'});
+      return options;
+    }
     if (code==='MATERIAL_SHORTAGE' || type.includes('物料')) return [{type:'material',label:'催料跟踪'},{type:'material-release',label:'授权缺料排程'}];
     if (type.includes('报工')) return [{type:'report',label:'催报工'},{type:'rolling',label:'进入滚动计划'}];
     return [{type:'device',label:'增加设备'},{type:'sequence',label:'调整顺序'}];
@@ -310,7 +323,7 @@
       ...(lockStatus ? {lock_status: lockStatus} : {}),
       ...(lockStatus === 'locked' && stageStatus ? {stage_status: stageStatus} : {}),
       ...(lockStatus === 'locked' && materialGroup ? {material_group: materialGroup} : {}),
-      ...(search ? {search, search_mode: 'order_no_first'} : {})};
+      ...(search ? {search, search_mode: 'order_no'} : {})};
   }
 
   function poolFirstPage(query, session) {
@@ -546,7 +559,7 @@
     return [...byId.values()];
   }
 
-  async function refreshSchedule(versionsLoad, resourceLoad, isCurrent) {
+  async function refreshSchedule(versionsLoad, resourceLoad, isCurrent, activateCurrent) {
     try {
       const versions = await versionsLoad;
       if (!isCurrent()) return;
@@ -570,7 +583,9 @@
         detail.orders = Array.isArray(candidate.j_input_summary?.orders) ? candidate.j_input_summary.orders : [];
         resultPage?.loadBackendSnapshot(tasks, candidate, resources, detail.orders);
       } else {
-        resultPage?.hydrateBackendTasks(tasks, formal, undefined, resources, {deferActuals: Boolean(formal),elapsedSegments:taskResult.elapsedSegments||[]});
+        resultPage?.hydrateBackendTasks(tasks, formal, undefined, resources, {
+          activateCurrent, deferActuals: Boolean(formal), elapsedSegments: taskResult.elapsedSegments || []
+        });
       }
       window.dispatchEvent(new CustomEvent('bz:schedule-tasks-refreshed', {
         detail: {version: formal || null, tasks: formal ? tasks : []}
@@ -602,15 +617,26 @@
     }
   }
 
+  let scheduleRequest;
+  function loadSchedule(resourceLoad, options = {}) {
+    const token = accessToken();
+    const activateCurrent = Boolean(options.activateCurrent ||
+      (scheduleRequest?.token === token && scheduleRequest.activateCurrent));
+    const request = scheduleRequest = {token, activateCurrent};
+    const isCurrent = () => request === scheduleRequest && token === accessToken();
+    return refreshSchedule(api().versions(), resourceLoad, isCurrent, activateCurrent).finally(() => {
+      if (request === scheduleRequest) scheduleRequest = undefined;
+    });
+  }
+
   let refreshId = 0;
   async function refresh(options = {}) {
     const token = accessToken();
     if (!token || !api()) return;
     const id = ++refreshId;
     const isCurrent = () => id === refreshId && token === accessToken();
-    const versionsLoad = api().versions();
     const resourceLoad = optionalRead(api().request('/aps/resources'));
-    const scheduleLoad = refreshSchedule(versionsLoad, resourceLoad, isCurrent);
+    const scheduleLoad = loadSchedule(resourceLoad, options);
     const poolLoad = resetPoolOrders(poolState.lockStatus).catch(error => notify(error.message || '生产订单加载失败'));
     refreshAutomationSchedule().catch(() => {});
     try {
@@ -688,10 +714,14 @@
   window.addEventListener('bz:customer-grade-saved', () => { poolFirstPages = new Map(); });
   window.addEventListener('bz:auth-expired', () => { poolFirstPages = new Map(); });
   window.addEventListener('bz:login-success', () => refresh());
-  window.addEventListener('bz:backend-refresh', refresh);
+  window.addEventListener('bz:backend-refresh', event => refresh(event.detail || {}));
   window.addEventListener('bz:page-shown', event => {
     if (event.detail?.page === 'pool' && !poolState.loading) {
       loadPoolPage(1, poolState.pageSize, true).catch(error => notify(error.message || '生产订单加载失败'));
+    }
+    if (event.detail?.page === 'result' && document.querySelector('#result')?.dataset.resultMode === 'current'
+        && hasToken() && api() && !scheduleRequest) {
+      loadSchedule(optionalRead(api().request('/aps/resources')));
     }
   });
   if (hasToken()) window.setTimeout(() => refresh(), 0);

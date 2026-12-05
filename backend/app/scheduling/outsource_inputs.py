@@ -1,4 +1,5 @@
 """Resolve the route editor's order-specific outsourcing rules for every planning entry point."""
+
 from hashlib import sha256
 import json
 from math import ceil
@@ -8,6 +9,7 @@ from sqlalchemy import text
 from app.services.dispatch_boundary import PENDING_SCHEDULE
 from app.services.duration import duration_to_minutes, route_step_timing
 from app.services.order_route import ensure_order_route, order_route_locked_sql, select_order_variant
+from app.services.operation_quantity import operation_plan_quantity
 
 
 OUTSIDE_MODES = ('可委外', '必须委外')
@@ -21,6 +23,7 @@ def load_order_policies(db, order_ids, *, lock_routes=True):
     # Compute line suffixes over the same pool before filtering the requested IDs.
     orders = db.execute(text(f"""with pool as (
         select o.c_order_id,o.c_order_no,o.c_order_line_no,o.c_product_id,o.c_route_id,o.c_route_code,
+            o.n_order_quantity,o.j_route_snapshot->'erpImposition' as imposition,
             count(*) over(partition by coalesce(o.c_order_no,o.c_order_id)) as lines,
             row_number() over(partition by coalesce(o.c_order_no,o.c_order_id) order by o.c_order_id) as line_index
         from t_ord_base_production_order o where not o.b_source_excluded and o.c_order_status <> 'source_excluded'
@@ -72,6 +75,7 @@ def load_order_policies(db, order_ids, *, lock_routes=True):
                                      separators=(',',':'), default=str).encode()).hexdigest()
         effective_route = (order.get('bound_route_id') if order.get('route_locked') else None) or variant.get('routeId') or order['route_id']
         policies[oid] = {'revision': frozen.get('revision') or revision,
+                         'orderQuantity': order.get('n_order_quantity'), 'imposition': order.get('imposition'),
                          'orderAliases':sorted(keys), 'route': order['route_id'], 'rules': config.get('outsourceRules') or {},
                          'effectiveRoute': effective_route,
                          'variant': frozen.get('variant') or variant.get('code'), 'steps': variant.get('processes'),
@@ -98,6 +102,14 @@ def load_order_policies(db, order_ids, *, lock_routes=True):
 def effective_order_steps(db, order_id, policy, *, materialize=False):
     """Use the selected route version for planning and preserve the executed order's original chain."""
     policy = policy or {}
+    def with_plan_quantity(rows):
+        result = []
+        for row in rows:
+            quantity, issue = operation_plan_quantity(policy.get('orderQuantity'), policy.get('imposition'),
+                                                      row['c_process_code'], row.get('n_planned_quantity'))
+            result.append({**row, 'n_planned_quantity': quantity, 'plan_quantity_issue': issue})
+        return result
+
     def order_steps():
         return db.execute(text("""select op.c_order_process_id,op.c_route_id,op.c_process_id,op.n_sequence_no,
             op.n_planned_quantity,p.n_standard_duration,p.c_process_code,p.c_process_name,p.j_process_constraints
@@ -114,9 +126,9 @@ def effective_order_steps(db, order_id, policy, *, materialize=False):
             where v.c_schedule_status='formal' and t.c_order_id=:order and t.c_task_status<>'cancelled' and t.j_schedule_details ? 'routeConstraints'
             order by t.c_order_process_id,t.c_task_id"""), {'order':order_id}).mappings()
         saved = {r['c_order_process_id']: r['j_schedule_details'] for r in facts}
-        return [{**r, 'saved_route':saved.get(r['c_order_process_id'], {})} for r in rows]
+        return with_plan_quantity([{**r, 'saved_route':saved.get(r['c_order_process_id'], {})} for r in rows])
     if not route:
-        return order_steps()
+        return with_plan_quantity(order_steps())
     rows = db.execute(text("""select c_process_id,c_route_id,n_sequence_no,c_process_code,c_process_name,
         n_standard_duration,j_process_constraints from t_mst_route_process
         where c_route_id=:route order by n_sequence_no"""), {'route':route}).mappings().all()
@@ -132,11 +144,11 @@ def effective_order_steps(db, order_id, policy, *, materialize=False):
             effective.append({**selected, 'n_sequence_no':index})
         rows = effective
     elif not rows:
-        return order_steps()
+        return with_plan_quantity(order_steps())
     if materialize and rows:
-        ensure_order_route(db, order_id, route, rows)
-        return order_steps()
-    return rows
+        ensure_order_route(db, order_id, route, with_plan_quantity(rows))
+        return with_plan_quantity(order_steps())
+    return with_plan_quantity(rows)
 
 
 def process_policy(policy, name, code, original=None, saved_route=None):

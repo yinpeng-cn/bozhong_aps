@@ -9,7 +9,7 @@ from sqlalchemy import text
 from app.services.dispatch_boundary import PENDING_SCHEDULE, is_plan_paused
 from app.services.execution_completion import report_progress
 from app.services.ids import new_id
-from app.services.mes_dispatch import acknowledge_tasks, refresh_order_execution
+from app.services.mes_dispatch import acknowledge_tasks, refresh_order_execution, resolve_mes_task_id
 
 EXECUTION_EVENTS = {'started', 'report', 'completed', 'paused', 'scrap'}
 DEVICE_EVENTS = {'device_fault', 'device_recovered'}
@@ -31,6 +31,15 @@ def _quantity(value, *, stored=False):
     except (InvalidOperation, ValueError, TypeError):
         raise HTTPException(409 if stored else 422, detail={'code': code, 'message': message}) from None
     return number
+
+
+def report_quantity(payload):
+    good = _quantity(payload.get('goodQuantity'))
+    scrap = _quantity(payload.get('scrapQuantity'))
+    report = _quantity(payload['reportQuantity']) if payload.get('reportQuantity') is not None else _quantity(good + scrap)
+    if good + scrap > report:
+        raise HTTPException(422, detail={'code': 'MES_QUANTITY_INVALID', 'message': '良品与废品数量之和不能超过报工数量'})
+    return report
 
 
 def _execution(db, payload, event_time, event_type, *, plan_report=False):
@@ -95,11 +104,7 @@ def _execution(db, payload, event_time, event_type, *, plan_report=False):
     check_execution_time = not plan_report or payload.get('timeBasis') == 'reported'
     if check_execution_time and task['d_plan_start_time'] and event_time < task['d_plan_start_time']:
         raise HTTPException(422, detail={'code': 'MES_EVENT_BEFORE_TASK_START', 'message': 'eventTime 不能早于任务计划开始时间'})
-    good = _quantity(payload.get('goodQuantity'))
-    scrap = _quantity(payload.get('scrapQuantity'))
-    report = _quantity(payload['reportQuantity']) if payload.get('reportQuantity') is not None else _quantity(good + scrap)
-    if good + scrap > report:
-        raise HTTPException(422, detail={'code': 'MES_QUANTITY_INVALID', 'message': '良品与废品数量之和不能超过报工数量'})
+    report = report_quantity(payload)
     planned = _quantity(task['n_plan_quantity'], stored=True)
     if planned <= 0:
         raise HTTPException(409, detail={'code': 'MES_STORED_QUANTITY_INVALID', 'message': '任务计划数量必须大于0'})
@@ -151,7 +156,12 @@ def receive_mes_event(payload, db, user, *, device_defaults=False, plan_report=F
     report = Decimal(0)
     equipment_status = None
     if event_type in EXECUTION_EVENTS:
-        task, report = _execution(db, payload, event_time, event_type, plan_report=plan_report)
+        incoming = payload
+        if not plan_report:
+            task_id = resolve_mes_task_id(db,payload.get('taskId'),payload.get('scheduleVersionId'),payload.get('batchId'))
+            if task_id != payload.get('taskId'):
+                incoming = {**payload,'taskId':task_id}
+        task, report = _execution(db, incoming, event_time, event_type, plan_report=plan_report)
     else:
         resource = payload.get('resourceId') or payload.get('resourceCode')
         if not resource:

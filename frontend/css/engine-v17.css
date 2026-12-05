@@ -214,6 +214,7 @@
 #engineIssueDialog footer { flex-wrap:wrap; justify-content:flex-end; }
 #engineIssueEntry:not([hidden]) + #engineReadinessReview { display:none; }
 .engine-readiness-reason { display:block; margin-top:3px; color:var(--muted); font-size:12px; white-space:normal; }
+.engine-config-open { border:0; cursor:pointer; }
 .engine-adoption-dialog { width:min(580px,calc(100vw - 32px)); padding:0; border:1px solid var(--line); border-radius:10px; color:var(--text); background:#fff; }
 .engine-adoption-dialog::backdrop { background:#10223f70; }
 .engine-adoption-dialog header,.engine-adoption-dialog footer { padding:14px 18px; }

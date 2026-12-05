@@ -456,6 +456,27 @@ def tooling_unavailable_intervals(db, tool_instance_id, started, horizon):
             continue
     return merge_intervals(blocks)
 
+def operation_setup_family(operation):
+    product = operation.get('product_id') or operation.get('c_product_id')
+    process = (operation.get('process_code') or operation.get('c_process_code')
+               or operation.get('process_name') or operation.get('c_process_name'))
+    spec = operation.get('specification') or operation.get('c_specification')
+    size = parse_product_dimensions(spec, allow_labels=True)
+    if size is None:
+        size = ''.join(str(spec or '').upper().split())
+    return product, process, size
+
+
+def operation_setup_key(operation):
+    return (operation_setup_family(operation), tuple(sorted(set(operation.get('selectedToolInstances') or ()))))
+
+
+def same_setup_family(previous, current, *, require_size=False):
+    before = operation_setup_key(previous)
+    product, process, size = before[0]
+    return bool(product and process and (size or not require_size) and before == operation_setup_key(current))
+
+
 def transition_minutes(previous, current, force=False, *, opening=False):
     """Return sequence-dependent setup when product, process or tooling changes.
 
@@ -464,13 +485,7 @@ def transition_minutes(previous, current, force=False, *, opening=False):
     with the same product, process and tooling while still reserving parameter
     adjustment time when the process changes on the same machine.
     """
-    previous_process = (previous.get('process_code') or previous.get('c_process_code')
-                        or previous.get('process_name') or previous.get('c_process_name'))
-    current_process = (current.get('process_code') or current.get('c_process_code')
-                       or current.get('process_name') or current.get('c_process_name'))
-    same_product = previous.get('product_id', previous.get('c_product_id')) == current.get('product_id', current.get('c_product_id'))
-    same_process = previous_process == current_process
-    if not force and same_product and same_process:
+    if not force and same_setup_family(previous, current):
         return 0
     pc = as_constraints(previous.get('constraints') or previous.get('_constraints'))
     cc = as_constraints(current.get('constraints') or current.get('_constraints'))
@@ -532,13 +547,10 @@ def debug_time_minutes(db, previous, current, resource_code=None, lookup=None):
     """
     if db is None or not previous or not current:
         return None, None
-    previous_product = previous.get('product_id', previous.get('c_product_id'))
     current_product = current.get('product_id', current.get('c_product_id'))
-    previous_process = (previous.get('process_code') or previous.get('c_process_code')
-                        or previous.get('process_name') or previous.get('c_process_name'))
     current_process = (current.get('process_code') or current.get('c_process_code')
                        or current.get('process_name') or current.get('c_process_name'))
-    if previous_product == current_product and previous_process == current_process:
+    if same_setup_family(previous, current):
         return 0, None
     if not current_product or not current_process:
         return None, None
@@ -592,6 +604,8 @@ def resolve_transition_minutes(db, previous, current, resource_code=None, force=
     所有排程入口都必须通过该函数，确保矩阵优先级、组合工装语义和
     默认转换规则保持一致；调用方只负责把结果绑定到具体设备选择变量。
     """
+    if not force and same_setup_family(previous, current, require_size=True):
+        return 0, None
     cc = as_constraints(current.get('constraints') or current.get('_constraints'))
     pc = as_constraints(previous.get('constraints') or previous.get('_constraints'))
     prep = 0 if opening else max(0, ceil(float(cc.get('processPrepMinutes', cc.get('setupMinutes')) or 0)))
@@ -605,10 +619,7 @@ def resolve_transition_minutes(db, previous, current, resource_code=None, force=
 def _changeover_minutes(db, previous, current, resource_code, force, tool_changeovers, lookup, opening):
     # A generic matrix/default must not charge unchanged product, process and
     # selected tooling again merely because this is another production order.
-    same_product = previous.get('product_id', previous.get('c_product_id')) == current.get('product_id', current.get('c_product_id'))
-    def process_key(row):
-        return row.get('process_code') or row.get('c_process_code') or row.get('process_name') or row.get('c_process_name')
-    if previous and not force and same_product and process_key(previous) == process_key(current):
+    if not force and same_setup_family(previous, current):
         return 0, None
     args = (db, previous, current, resource_code) if lookup is None else (db, previous, current, resource_code, lookup)
     debug, debug_id = debug_time_minutes(*args)
