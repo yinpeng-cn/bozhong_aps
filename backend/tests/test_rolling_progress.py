@@ -49,8 +49,8 @@ def test_mes_completion_event_keeps_partial_quantity_available_for_manual_rollin
     assert rolling_task_selection([row], ['reported'], ['reported'])[0] == {'reported'}
 
 
-def test_only_explicit_partial_and_unstarted_downstream_can_move():
-    selected = task()
+def test_finished_partial_can_move_alongside_planned_successors():
+    selected = task(explicit_completion=True)
     other = task('other', 3)
     before = task('before', 1, report_event_count=0, b_frozen=False,c_task_status='planned')
     after = {**before, 'c_task_id':'after', 'n_sequence_no':4}
@@ -65,7 +65,7 @@ def test_default_replan_includes_unpaused_successors_and_blocks_dispatch():
     paused = {**planned, 'c_task_id':'paused', 'c_task_status':'paused', 'n_sequence_no':2}
     after = {**planned, 'c_task_id':'after', 'n_sequence_no':3}
     other = {**planned, 'c_task_id':'independent', 'c_order_id':'other-order'}
-    reported = task('reported', 2, c_order_id='other-order', dispatch_status='success')
+    reported = task('reported', 2, c_order_id='other-order', dispatch_status='success', explicit_completion=True)
     protected = {**other, 'c_task_id':'mes', 'c_task_status':'dispatched', 'b_frozen':True, 'dispatch_status':'success'}
     done = {**other, 'c_task_id':'done', 'c_task_status':'completed'}
     rows = [planned, paused, after, other, reported, protected, done]
@@ -111,7 +111,7 @@ def test_replan_preview_groups_visible_tasks_only_from_routes_with_scheduling_wo
 
 
 def test_verified_split_retains_working_segments_and_single_event_source():
-    source=task()
+    source=task(explicit_completion=True)
     history=reported_prefix(source)
     assert history['n_plan_quantity']==2700 and history['d_plan_end_time']==START+timedelta(minutes=570)
     assert history['j_schedule_details']['processingMinutes']==270
@@ -134,3 +134,16 @@ def test_verified_split_retains_working_segments_and_single_event_source():
         assert validate([history,{**remainder,**altered}])=={} and errors==['ROLLING_PROGRESS_CHANGED']
     assert validate([history,history,remainder])=={} and errors
     assert validate([history])=={} and errors
+
+
+def test_partial_report_locks_running_task_and_allows_later_tasks_to_plan_and_dispatch():
+    running = task()
+    successor = task('next-step', 3, c_resource_id='other', c_task_status='planned',
+                     report_event_count=0, actual_quantity=0, b_frozen=False)
+    same_machine = {**successor, 'c_task_id':'next-order', 'c_order_id':'another', 'c_resource_id':'press'}
+    rows = [running, successor, same_machine]
+    selectable, split = _default_rolling_tasks(rows)
+    assert selectable == {'next-step','next-order'} and not split
+    assert rolling_task_selection(rows, ['reported','next-step'], ['reported'])[3] == ['reported']
+    assert rolling_task_selection(rows, ['next-step'])[0] == {'next-step'}
+    assert dispatch_blocks(None, rows) == {}

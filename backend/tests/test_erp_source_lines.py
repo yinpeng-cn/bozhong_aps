@@ -83,12 +83,33 @@ def test_manual_refresh_only_reads_catalogs_needed_for_orders():
     assert adapter._products_for_order_refresh(orders,existing) == {'Pquantity','changed','Pmissing','Pnew'}
 
 
+def test_imposition_uses_the_assigned_bom_and_pages_the_source():
+    class SourceBoms:
+        def query(self, form, fields, condition, *, limit, start_row, order_by):
+            assert form == 'ENG_BOM'
+            if 'F_PMGG_CHECKBOX' in fields:
+                assert 'FID IN (10,20)' in condition
+                rows = [[10,1,'P',True], [10,2,'K',False], [20,1,'P',True]]
+            else:
+                assert "FID IN (20)" in condition and "LIKE '10%'" in condition
+                rows = [[20,101,'101001',3], [20,102,'101002',3.0]]
+            return rows[start_row:start_row+1]
+
+    single = {'type':'1','count':'4','bomId':'10'}
+    mixed = {'type':'2','count':'4','bomId':'20'}
+    adapter._attach_imposition(SourceBoms(), [
+        {'orderQuantity':3001,'imposition':single}, {'orderQuantity':3001,'imposition':mixed},
+    ])
+    assert single['processFlags'] == {'P':True,'K':False} and single['denominators'] == []
+    assert mixed['processFlags'] == {'P':True} and mixed['denominators'] == ['3']
+
+
 @pytest.mark.parametrize(('customer', 'sale'), [('C1', 'SO'), ('', ' ')])
 def test_order_only_snapshot_keeps_full_membership_and_terminal_updates(monkeypatch, customer, sale):
     from datetime import datetime
     now = datetime.now(adapter.ZoneInfo('Asia/Shanghai')).date().isoformat()
     rows = [[101,'MO',now,'C','P','Product',500,now,now,'org',customer,customer,sale,'','3',
-             'SCDD03_SYS','type',1]]
+             'SCDD03_SYS','type',1,'1',1,1612262]]
     def read(client, start, end, *, page_size, complete):
         assert complete
         return rows
@@ -97,11 +118,17 @@ def test_order_only_snapshot_keeps_full_membership_and_terminal_updates(monkeypa
     monkeypatch.setattr(adapter, 'tracked_source_lines', lambda token: existing)
     source = Source([[101,1,'P','3','SO'],[101,2,'P','5','SO']])
     monkeypatch.setattr(adapter, 'K3Client', lambda **kwargs: source)
+    def read_purchases(client, orders):
+        assert [o['orderId'] for o in orders] == ['old-a']
+        orders[0]['purchaseMaterials'] = []
+    monkeypatch.setattr(adapter, '_attach_purchase_materials', read_purchases)
     snapshot = adapter.build_payload(orders_only=True)
     assert snapshot['ordersComplete']
     assert set(snapshot['entities']) == {'orders','customers'}
     orders = snapshot['entities']['orders']
     assert [r['orderId'] for r in orders]==['old-a','old-b']
+    assert orders[0]['purchaseMaterials'] == [] and 'purchaseMaterials' not in orders[1]
+    assert orders[0]['imposition'] == {'type':'1','count':'1','bomId':'1612262'}
     assert orders[0]['customerId'] == customer
     assert orders[0]['productId'] == 'P' and not orders[0].get('membershipOnly')
     assert [row['customerId'] for row in snapshot['entities']['customers']] == ([customer] if customer else [])
@@ -157,3 +184,27 @@ def test_erp_order_without_customer_can_be_locked_and_later_linked(db):
     order.update(customerId='ERP-CUSTOMER-'+key, sourceUpdateTime=(now + timedelta(seconds=1)).isoformat())
     assert sync_orders({'items': [order]}, db, user)['updated'] == 1
     assert tuple(db.execute(lookup, {'id': key}).one()) == (order['customerId'], 'C', True)
+
+
+def test_purchase_links_allocate_once_even_when_one_sibling_is_outside_the_pool():
+    class PurchaseSource:
+        def query(self, form, fields, filters, *, limit, start_row, order_by):
+            # Simulate K3 returning at most one row per page.
+            if form == 'PRD_PPBOM':
+                rows = [[i, i+10, 100, i, 'MO', 'M', '纸', 'Pcs', 100, 100] for i in (1, 2)]
+            else:
+                assert 'FDEMANDBILLNO' in filters and 'FStockQty' in fields
+                rows = [[90, 10, i, 'REQ', 'MO', 'M', 'Pcs', 200, 60, '2026-12-11T13:30:00',
+                         200, 'T_PRD_PPBOMENTRY', str(i), str(i+10), 100] for i in (1, 2)]
+                rows.append([90, 11, None, 'REQ', 'MO', 'M', 'Pcs', 300, 300, None,
+                             300, None, None, None, None])  # Ambiguous without a source link.
+            return rows[start_row:start_row+1]
+
+    active = [{'sourceHeaderId':'100', 'sourceEntryId':'1', 'orderNo':'MO'}]
+    adapter._attach_purchase_materials(PurchaseSource(), active)
+    item, = active[0]['purchaseMaterials']
+    purchase, = item['purchases']
+    assert item['requiredQuantity'] == 100
+    assert (purchase['requestedQuantity'], purchase['receivedQuantity']) == (200, 60)
+    assert (purchase['expectedQuantity'], purchase['availableQuantity']) == (100, 30)
+    assert purchase['arrivalTime'] == '2026-12-11T13:30:00+08:00'

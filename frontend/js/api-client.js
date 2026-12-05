@@ -56,7 +56,7 @@
       return {...first, items: [ ...(first.items || []), ...pages.flatMap(page => page.items || []) ]};
     },
     evaluations: () => request('/aps/evaluations'),
-    schedule: (orderIds, ruleVersionId=null, {pendingOnly=false,sourceVersionId=null}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly,source_version_id:sourceVersionId})}),
+    schedule: (orderIds, ruleVersionId=null, {pendingOnly=false,sourceVersionId=null,requireReady=false}={}) => request('/aps/schedule-runs', {method:'POST',body:JSON.stringify({order_ids:orderIds,rule_version_id:ruleVersionId,algorithm_mode:'quick',pending_only:pendingOnly,source_version_id:sourceVersionId,require_ready:requireReady})}),
     scheduleReadiness: async (orderIds=[],formalTaskIds=[]) => {
       const check = ids => {
         const query = new URLSearchParams();
@@ -84,8 +84,11 @@
     retryMesCompensation: id => request(`/integration/mes/compensations/${encodeURIComponent(id)}/retry`, {method:'POST', body:'{}'}),
     closeMesCompensation: id => request(`/integration/mes/compensations/${encodeURIComponent(id)}/close`, {method:'POST', body:'{}'}),
     syncMesActual: () => request('/integration/mes/actual-sync', {method:'POST', body:'{}'}),
-    mesReports: page => request(`/integration/mes/reports?page=${encodeURIComponent(page)}`),
+    mesReports: page => request(`/integration/mes/reports?${new URLSearchParams({page,inbox_only:true})}`),
+    mesReportLogs: page => request(`/integration/mes/report-logs?page=${encodeURIComponent(page)}`),
     mesReportTasks: key => request(`/integration/mes/reports/${encodeURIComponent(key)}/tasks`),
+    mesScheduleIntake: () => request('/integration/mes/reports/schedule-intake'),
+    confirmMesScheduleIntake: orderIds => request('/integration/mes/reports/schedule-intake', {method:'POST',body:JSON.stringify({order_ids:orderIds})}),
     confirmMesReport: (key, payload) => request(`/integration/mes/reports/${encodeURIComponent(key)}/confirm`, {method:'POST', body:JSON.stringify(payload)}),
     rules: () => request('/aps/rules'),
     permissionSummary: () => request('/aps/permissions/summary'),

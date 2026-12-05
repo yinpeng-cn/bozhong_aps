@@ -23,7 +23,9 @@ def persist_deadline_risks(db, version_id):
     late_tasks = db.execute(text(f"""select t.c_task_id,t.c_order_id,t.c_order_process_id,
         t.d_plan_end_time,o.d_customer_due_time
         from t_aps_task_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
-        where t.c_schedule_version_id=:version and t.c_task_status<>'cancelled'
+        where t.c_schedule_version_id=:version and t.c_task_status not in ('cancelled','completed','paused','pending_schedule')
+          and not exists (select 1 from t_aps_risk_schedule_risk existing
+              where existing.c_task_id=t.c_task_id and existing.c_reason_code='DUE_LATE')
           and t.d_plan_end_time>o.d_customer_due_time and not ({closed})"""),
         {'version':version_id}).mappings().all()
 

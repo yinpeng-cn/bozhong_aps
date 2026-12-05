@@ -1,9 +1,12 @@
 from app.services.schedule_rules import scheduling_rule, grade_order
 from app.services.schedule_visibility import visible_tasks
-from app.services.dispatch_boundary import DISPATCH_FACT, PENDING_SCHEDULE, can_change_plan_status, is_plan_paused
+from app.services.material_status import material_allows_schedule, purchase_material_gate_sql
+from app.services.dispatch_boundary import DISPATCH_FACT, PENDING_SCHEDULE, can_change_plan_status, can_reschedule_dispatch, is_plan_paused
 from app.services.order_quantity import below_minimum_order_quantity
+from app.services.operation_quantity import apply_rolling_operation_quantities
 from app.services.execution_completion import (
     COMPLETION_TOLERANCE, TOLERANCE_COMPLETION_REASON, REPORT_PROGRESS_SQL,
+    production_in_progress,
     remaining_to_schedule,
 )
 from app.services.workshop_binding import process_workshops
@@ -20,26 +23,31 @@ from app.api.orders import _order_scope_allowed
 from app.api.pagination import PublicPage
 from app.security import get_current_user, require_permission
 from app.scheduling.engine import run_schedule
-from app.scheduling.outsource_inputs import route_snapshot, effective_order_steps, load_order_policies, outside_allowed, process_policy, committed_parts, device_bindings, device_changeovers, device_times, RECEIVED, dispatch_blocks
-from app.services.duration import duration_for_quantity
+from app.scheduling.mes_intake import approved_mes_reports, mes_handoff
+from app.scheduling.outsource_inputs import effective_order_steps, load_order_policies, outside_allowed, process_policy, committed_parts, device_bindings, device_changeovers, device_times, dispatch_blocks
 from app.services.ids import new_id
 from app.services.adoption_baseline import current_adoption_baseline, save_adoption_baseline, lock_adoption_state, require_current_baseline, lock_plan_writer
 from app.services.sync_transaction import DeferredCommitSession
-from app.services.customer_grade import current_customer_grade
-from app.scheduling.work_details import schedule_details, valid_schedule_details
-from app.scheduling.constraint_model import ConstraintService, resolve_transition_minutes
-from app.scheduling.configuration_diagnostics import ConfigurationDiagnostics, missing_route_issue, process_target
+from app.services.mes_dispatch import repush_schedule_revisions
+from app.scheduling.work_details import valid_schedule_details
+from app.scheduling.constraint_model import ConstraintService, operation_setup_key, resolve_transition_minutes
+from app.scheduling.configuration_diagnostics import ConfigurationDiagnostics, attach_run_issues, missing_route_issue, process_target
 from app.scheduling.outsource_capacity import assess_outsource
+from app.scheduling.risks import persist_deadline_risks
 from app.scheduling.transition_lookup import TransitionLookup
 from app.scheduling.snapshot_builder import build_planning_snapshot
 from app.scheduling.planning_models import scenario_policy
-from app.scheduling.unified_model import UnifiedCPSATSolver
+from app.scheduling.unified_model import MAX_SCHEDULE_SOLVE_SECONDS, UnifiedCPSATSolver
 import json
 from hashlib import sha256
 from math import ceil
 from app.scheduling.version_validation import validate_version
 from app.scheduling.occupancy import occupies_plan_capacity
-from app.scheduling.rolling_progress import can_split_reported, inherited_details, reported_prefix, split_tag
+from app.scheduling.rolling_progress import can_split_reported
+from app.scheduling.rolling_work import (
+    insert_inherited_task, prepare_rolling_work, rolling_capability_conflicts, rolling_planning_tasks, rolling_quantity_conflicts,
+    rolling_remaining as _rolling_remaining, replanned_details, unchanged_dispatch,
+)
 
 ROLLING_PROTECTED_STATUSES = frozenset({'completed', 'cancelled', 'in_progress', 'running', 'dispatched', 'paused'})
 
@@ -55,12 +63,7 @@ def _unstarted_rolling_task(row):
             and not row.get('report_event_count') and not row.get('dispatch_status'))
 
 
-def _rolling_remaining(row):
-    return remaining_to_schedule(row['n_plan_quantity'], row.get('actual_quantity'), row.get('report_event_count'),
-                                 row['c_task_status'] in ('completed', 'cancelled'))
-
-
-def _default_rolling_tasks(rows):
+def _default_rolling_tasks(rows, *, revise_dispatches=False):
     movable, partial = set(), set()
     for row in rows:
         if not _rolling_order_eligible(row) or row['c_task_status'] == 'paused':
@@ -69,6 +72,8 @@ def _default_rolling_tasks(rows):
         if can_split_reported(row):
             movable.add(task_id)
             partial.add(task_id)
+        elif revise_dispatches and can_reschedule_dispatch(row) and row.get('dispatch_task_id'):
+            movable.add(task_id)
         elif _unstarted_rolling_task(row) and can_change_plan_status(row) and _rolling_remaining(row) > 0:
             movable.add(task_id)
     return movable, partial
@@ -147,47 +152,9 @@ def _rolling_write_scope(db, user_id, task_ids):
     return eligible
 
 
-def _solve_rolling_unified(db, rows, inherited_rows, started, rule):
+def _solve_rolling_unified(db, rows, inherited_rows, started, rule, resources):
     """Solve rolling work with the same model used by primary and promise."""
-    resources=[dict(row) for row in ConstraintService(db, started, 1440).resources(require_workshop=True)]
-    tasks=[]
-    grade_cache={}
-    for row in rows:
-        constraints=row.get('_constraints') or row.get('j_process_constraints') or {}
-        if isinstance(constraints, str):
-            try:
-                constraints=json.loads(constraints)
-            except json.JSONDecodeError:
-                constraints={}
-        customer_id=row.get('c_customer_id')
-        if customer_id not in grade_cache:
-            grade_cache[customer_id]=current_customer_grade(db,customer_id,row.get('c_customer_grade_snapshot'))
-        duration=max(1,ceil(row['_duration'].total_seconds()/60))
-        tasks.append({
-            'task_id': str(row['c_task_id']),
-            'order_id': str(row['c_order_id']),
-            'process_id': str(row['c_order_process_id']),
-            'product_id': row.get('c_product_id'),
-            'quantity': float(row.get('_remaining') or row.get('n_plan_quantity') or 0),
-            'remaining_quantity': float(row.get('_remaining') or row.get('n_plan_quantity') or 0),
-            'duration_minutes': duration,
-            'due_time': row.get('d_customer_due_time'),
-            'earliest_start': row.get('d_expected_arrival_time'),
-            'movable': True,
-            'metadata': {
-                'constraints': constraints,
-                'route_snapshot': row.get('_route_snapshot', {}),
-                'route_handoff_at': (row.get('j_schedule_details') or {}).get('routeHandoffAt'),
-                'specification': row.get('c_specification'),
-                'customer_grade': grade_cache[customer_id],
-                'urgent': bool(row.get('b_urgent')),
-                'process_code': row.get('c_process_code'),
-                'resource_duration_minutes': row.get('_device_durations', {}),
-                'resource_setup_minutes': row.get('_device_setups', {}),
-                'resource_changeover_minutes': row.get('_device_changeovers', {}),
-                'sequence': row.get('n_sequence_no') or 0,
-            },
-        })
+    tasks = rolling_planning_tasks(db, rows)
     fixed_rows=[dict(row) for row in inherited_rows if occupies_plan_capacity(row)]
     original_chains={}
     for row in [*rows,*fixed_rows]:
@@ -213,7 +180,7 @@ def _solve_rolling_unified(db, rows, inherited_rows, started, rule):
     inherited_release=max([0]+[max(0,(row['d_plan_end_time']-started).total_seconds()/60)
         for row in fixed_rows if row['c_order_id'] in selected_orders])
     horizon=max(14*1440,planning_minutes*4)+ceil(max(release_minutes,inherited_release))+1
-    result=UnifiedCPSATSolver(db, started, horizon, max_time_seconds=30, workers=8, grade_order=grade_order(rule['j_rule_snapshot'])).solve(snapshot, scenario_policy('rolling'))
+    result=UnifiedCPSATSolver(db, started, horizon, max_time_seconds=MAX_SCHEDULE_SOLVE_SECONDS, workers=8, grade_order=grade_order(rule['j_rule_snapshot'])).solve(snapshot, scenario_policy('rolling'))
     if result.status not in ('optimal', 'feasible', 'timeout_with_solution'):
         sources = {str(row['c_task_id']): row for row in rows}
         conflicts = []
@@ -239,9 +206,9 @@ def _solve_rolling_unified(db, rows, inherited_rows, started, rule):
         row['_solved'] = by_id[row['c_task_id']]
     return [(row, by_id[row['c_task_id']]['resource_id'], by_id[row['c_task_id']]['start'], by_id[row['c_task_id']]['end']) for row in rows]
 
-def _solve_rolling_cp_sat(db, rows, inherited_rows, started, rule):
+def _solve_rolling_cp_sat(db, rows, inherited_rows, started, rule, resources):
     """Compatibility name for the single shared rolling solver entry point."""
-    return _solve_rolling_unified(db, rows, inherited_rows, started, rule)
+    return _solve_rolling_unified(db, rows, inherited_rows, started, rule, resources)
 
 
 router=APIRouter(prefix='/aps',tags=['scheduling'])
@@ -267,21 +234,24 @@ def schedule_readiness(
     if not requested:
         raise HTTPException(422, detail={'code': 'ORDER_IDS_REQUIRED', 'message': '至少选择一条待排产订单'})
 
-    orders = db.execute(text("""select c_order_id,c_order_no,c_customer_id,c_route_id,c_route_code,c_product_id,c_specification,
-            n_order_quantity,c_material_ready_status,b_locked,c_order_status,b_source_excluded,j_route_snapshot->>'erpBusinessStatus' as erp_status
-        from t_ord_base_production_order where c_order_id=any(:ids)"""), {'ids':requested}).mappings()
+    orders = db.execute(text(f"""select o.c_order_id,o.c_order_no,o.c_customer_id,o.c_route_id,o.c_route_code,o.c_product_id,o.c_specification,
+            o.n_order_quantity,material_gate.c_material_ready_status,material_gate.d_expected_arrival_time,
+            o.b_locked,o.c_order_status,o.b_source_excluded,o.j_route_snapshot->>'erpBusinessStatus' as erp_status
+        from t_ord_base_production_order o {purchase_material_gate_sql()} where o.c_order_id=any(:ids)"""), {'ids':requested}).mappings()
     visible = {row['c_order_id']: row for row in orders
                if _order_scope_allowed(db, user['sub'], row, permission_code='SCHEDULE_RUN')}
     released = {oid for oid, row in visible.items() if row['erp_status'] in ('已完工','完工','结案','结算')}
     policy_ids = [oid for oid in visible if oid not in released]
     policies = load_order_policies(db, policy_ids, lock_routes=False)
+    mes_reports = approved_mes_reports(db, policy_ids)
     progress_rows = db.execute(text("""select coalesce(e.c_order_id,t.c_order_id) as order_id,
             coalesce(e.c_order_process_id,t.c_order_process_id) as process_id,sum(e.n_report_quantity) as actual
         from t_mes_actual_execution e left join t_aps_task_schedule_task t on t.c_task_id=e.c_task_id
         where coalesce(e.c_order_id,t.c_order_id)=any(:ids) and e.c_event_type in ('report','completed')
         group by 1,2"""), {'ids': policy_ids}).mappings()
     progress = {(r['order_id'], r['process_id']): r['actual'] or 0 for r in progress_rows}
-    max_lead = ((datetime.max.date() - datetime.now(timezone.utc).date()).days - 2) * 1440
+    started = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    max_lead = ((datetime.max.date() - started.date()).days - 2) * 1440
     diagnostics = None
     items = []
     for order_id in requested:
@@ -313,8 +283,8 @@ def schedule_readiness(
             item.update({'reasonCode': 'ORDER_QUANTITY_BELOW_MINIMUM', 'reason': '订单数量小于500，不参与排程'})
             items.append(item)
             continue
-        if order.get('c_material_ready_status') not in ('READY','齐套','已齐套'):
-            item.update({'reasonCode': 'MATERIAL_NOT_READY', 'reason': '物料未齐套，默认阻断排程'})
+        if order_id not in mes_reports and not material_allows_schedule(order):
+            item.update({'reasonCode': 'MATERIAL_NOT_READY', 'reason': '物料未齐套，采购预计到货已过期或无法覆盖缺口'})
             items.append(item)
             continue
 
@@ -326,9 +296,25 @@ def schedule_readiness(
             continue
         if diagnostics is None:
             diagnostics = ConfigurationDiagnostics(db)
+        if order_id in mes_reports:
+            handoff, issues = mes_handoff(order, process_rows, policy, mes_reports[order_id], started, diagnostics)
+            item['mesInProgress'] = handoff if not issues else None
+            if issues:
+                item['configIssues'].extend(issues)
+                items.append(item)
+                continue
+            process_rows = [row for row in process_rows if row['n_sequence_no'] > handoff['sequence']]
+            if not material_allows_schedule(order):
+                item.update(reasonCode='MATERIAL_NOT_READY',reason='物料未齐套，采购预计到货已过期或无法覆盖缺口')
+                items.append(item)
+                continue
         for row in process_rows:
             saved = row.get('saved_route') or {}
             code, name = row.get('c_process_code'), row.get('c_process_name')
+            if row.get('plan_quantity_issue'):
+                item['configIssues'].append({'processId':row['c_process_id'],'processCode':code,'processName':name,
+                                             'code':'OPERATION_QUANTITY_UNRESOLVED','message':row['plan_quantity_issue']})
+                continue
             constraints, commitment = process_policy(policy, name, code, row.get('j_process_constraints'), saved)
             planned = float(row.get('n_planned_quantity') or order['n_order_quantity'])
             key = (order['c_order_id'], row.get('c_order_process_id'))
@@ -339,7 +325,7 @@ def schedule_readiness(
             for quantity, part in committed_parts(remaining, constraints, commitment):
                 rule = part.get('outsourceRule') or {}
                 lot, error = assess_outsource(rule, {'process_code': code}, quantity, max_lead)
-                if lot:
+                if lot and rule.get('mode') == '必须委外':
                     continue
                 if error and rule.get('mode') != '可委外':
                     process = {'processId': row.get('c_process_id'), 'processCode': code, 'processName': name}
@@ -374,7 +360,7 @@ def schedule_readiness(
 @router.post('/schedule-runs')
 def schedule(body: ScheduleRunRequest, db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_RUN'))):
     return run_schedule(db,body.order_ids,body.rule_version_id,body.algorithm_mode,user['sub'],
-                        pending_only=body.pending_only,source_version_id=body.source_version_id)
+                        pending_only=body.pending_only,source_version_id=body.source_version_id,require_ready=body.require_ready)
 
 @router.get('/schedule-versions')
 def versions(
@@ -532,7 +518,7 @@ def _read_task_items(db, cte, scope, version_ids, task_ids=None):
     rows=db.execute(text(cte + f''' select t.*,mes.c_status as c_mes_dispatch_status,mes.c_first_batch_id as c_mes_first_batch_id,
         o.c_order_status,o.j_route_snapshot->>'erpBusinessStatus' as erp_business_status,o.c_order_no,o.c_product_id,product.c_product_name,o.c_route_id,o.c_route_code,o.c_sales_order_no,o.c_customer_id,
         coalesce(cu.c_customer_name,o.c_customer_id) as c_customer_name,o.d_customer_due_time,
-        o.c_specification,o.n_order_quantity,o.c_material_ready_status,op.n_sequence_no,p.c_process_name,p.c_process_code,
+        o.c_specification,o.n_order_quantity,material_gate.c_material_ready_status,op.n_sequence_no,p.c_process_name,p.c_process_code,
         p.n_standard_duration,p.c_duration_unit,p.j_process_constraints,resource.c_resource_code,resource.c_resource_name,
         coalesce(nullif(t.j_schedule_details->>'workshopCode',''),resource.c_workshop_code) as c_workshop_code,
         resource.b_enabled as resource_enabled,
@@ -540,6 +526,7 @@ def _read_task_items(db, cte, scope, version_ids, task_ids=None):
         from {task_source} t
         left join lateral ({DISPATCH_FACT}) mes on true
         left join t_ord_base_production_order o on o.c_order_id=t.c_order_id
+        {purchase_material_gate_sql()}
         left join lateral (
             select nullif(trim(p.c_product_name),'') as c_product_name
             from t_mst_product_product p
@@ -577,6 +564,7 @@ def _read_task_items(db, cte, scope, version_ids, task_ids=None):
         timing,_ = process_policy(None, row['c_process_name'], row['c_process_code'],
                                   {**(row['j_process_constraints'] or {}), **(details.get('routeTiming') or {})})
         return {'product_id':row['c_product_id'],'process_code':row['c_process_code'],'process_name':row['c_process_name'],
+                'specification':row['c_specification'],
                 'constraints':timing,'selectedToolInstances':details.get('toolInstanceIds',[])}
 
     previous={}
@@ -591,8 +579,8 @@ def _read_task_items(db, cte, scope, version_ids, task_ids=None):
         predecessor=previous.get(machine)
         details=saved[item['c_task_id']]
         if details.get('processingMode') != 'outsource' and item['c_resource_code']:
-            selected_tools = details.get('toolInstanceIds', [])
             target = operation(item)
+            setup_key = operation_setup_key(target)
             device_changeovers_by_code = changeovers_by_process.get(item['c_process_code'], {})
             placed = {**target,'reprepare_tooling':True,'resource_changeover_minutes':device_changeovers_by_code}
             prior = operation(predecessor) if predecessor else {}
@@ -603,6 +591,7 @@ def _read_task_items(db, cte, scope, version_ids, task_ids=None):
             item['replanPreparation'] = {
                 'toolMinutes':0,
                 'hasTooling':False,
+                'setupKey':json.dumps(setup_key, ensure_ascii=False) if all(setup_key[0]) else None,
                 'processMinutes':target['constraints'].get('processPrepMinutes',target['constraints'].get('setupMinutes')),
                 'originalResource':item['c_resource_code'],
                 'equipmentChangeovers':device_changeovers_by_code,
@@ -655,9 +644,10 @@ def _remaining_rolling_selection(db, user_id, source, requested):
     cte, params, _ = visible_tasks(db, user_id, current_formal=True)
     rows = db.execute(text(cte + f""" select t.*, o.n_order_quantity,
         o.c_order_status as _order_status, o.b_source_excluded as _source_excluded,
-        dispatch.c_status as dispatch_status, progress.actual_quantity, progress.report_event_count
+        dispatch.c_status as dispatch_status,progress.actual_quantity,progress.report_event_count,progress.explicit_completion,op.n_sequence_no
         from visible_tasks t join t_aps_version_schedule_version v using(c_schedule_version_id)
         join t_ord_base_production_order o using(c_order_id)
+        left join t_ord_route_order_process op using(c_order_process_id)
         left join lateral ({DISPATCH_FACT}) dispatch on true
         cross join lateral ({REPORT_PROGRESS_SQL}) progress
         where v.c_schedule_status='formal' and t.c_schedule_version_id=:source
@@ -763,7 +753,11 @@ def adopt(version_id: str, body: AdoptRequest, db: Session=Depends(get_db), user
     validation=validate_version(db,version_id)
     if not validation['valid']:
         cte, params, restricted = visible_tasks(db,user['sub'])
-        rows=db.execute(text(cte+''' select t.c_task_id,t.c_order_id from visible_tasks t
+        rows=db.execute(text(cte+''' select t.c_task_id,t.c_order_id,t.c_resource_id,o.c_order_no,o.c_product_id,
+            coalesce(op.c_route_id,o.c_route_id) as c_route_id,o.c_route_code,p.c_process_id,p.c_process_code,p.c_process_name
+            from visible_tasks t join t_ord_base_production_order o using(c_order_id)
+            left join t_ord_route_order_process op using(c_order_process_id)
+            left join t_mst_route_process p on p.c_process_id=op.c_process_id
             where t.c_schedule_version_id=:id'''),{**params,'id':version_id}).mappings().all()
         allowed={r['c_task_id'] for r in rows}
         conflicts=[]
@@ -777,6 +771,15 @@ def adopt(version_id: str, body: AdoptRequest, db: Session=Depends(get_db), user
             join t_aps_run_algorithm_run r using(c_algorithm_run_id) where v.c_schedule_version_id=:id'''),
             {'id':version_id}).scalar() or []
         visible_orders={r['c_order_id'] for r in rows}
+        resources=db.execute(text('''select c_resource_id,c_resource_code,c_resource_name,b_enabled,j_capability_data
+            from t_res_base_resource where c_resource_id=any(:ids)'''),
+            {'ids':list({r['c_resource_id'] for r in rows if r['c_resource_id']})}).mappings().all()
+        attach_run_issues(db, conflicts, [], [], resources, rows)
+        for issue in conflicts:
+            context = issue['configIssues'][0]
+            issue.update({key:context[key] for key in ('orderId','orderNo','productId','processCode','processName')})
+            if issue['orderId'] and original and issue['orderId'] not in original:
+                issue['message'] = '正式计划工序：' + issue['message']
         raise HTTPException(409,detail={'code':'CANDIDATE_CONSTRAINT_VIOLATION',
             'message':'候选版本不满足当前生产约束，请重新生成候选','conflicts':conflicts,
             **(_rolling_retry(db, user['sub'], version_id) if is_rolling else
@@ -790,7 +793,9 @@ def adopt(version_id: str, body: AdoptRequest, db: Session=Depends(get_db), user
     if updated.rowcount != 1: raise HTTPException(409,detail={'code':'VERSION_CONFLICT','message':'排产版本已被其他用户更新，请刷新后重试'})
     db.execute(text("update t_ord_base_production_order set c_order_status='scheduled',d_update_time=now() where c_order_status not in ('dispatched','partially_dispatched','running','completed','cancelled') and c_order_id in (select distinct c_order_id from t_aps_task_schedule_task where c_schedule_version_id=:id)"),{'id':version_id})
     db.execute(text("insert into t_aud_log_operation_log (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_after_data,c_result_status) values (:log,:user,'SCHEDULE_ADOPT','schedule_version',:id,cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':version_id,'after':json.dumps({'status':'formal'})})
-    db.commit(); return {'scheduleVersionId':version_id,'status':'formal'}
+    db.commit()
+    push_result = {} if isinstance(db,DeferredCommitSession) else repush_schedule_revisions(db,version_id,user)
+    return {'scheduleVersionId':version_id,'status':'formal',**push_result}
 
 @router.get('/rolling-automation')
 def rolling_automation(db: Session=Depends(get_db), user=Depends(require_permission('SCHEDULE_VERSION_VIEW', action='read'))):
@@ -814,6 +819,7 @@ def replan_rolling(body: RollingReplanRequest, db: Session=Depends(get_db), user
         result = create_rolling_version(body, transaction, user, manual_replan=True)
         result.update(adopt(result['scheduleVersionId'], AdoptRequest(expected_version=1), transaction, user))
     db.commit()
+    result.update(repush_schedule_revisions(db,result['scheduleVersionId'],user))
     return result
 
 
@@ -840,8 +846,10 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
                 coalesce(e.j_event_data->>'source','') <> 'aps-quantity-report'), false) as has_mes_report
             from t_mes_actual_execution e""")
     all_rows=db.execute(text(f'''select t.*,o.c_order_no,o.c_order_line_no,o.n_order_quantity,o.c_order_status as _order_status,o.b_source_excluded as _source_excluded,o.c_customer_id,o.c_customer_grade_snapshot,o.b_urgent,o.c_product_id,o.c_specification,o.d_customer_due_time,o.d_expected_arrival_time,p.c_process_code,p.c_process_name,p.n_standard_duration,p.j_process_constraints as _constraints,op.n_sequence_no,op.n_planned_quantity,
-        dispatch.c_status as dispatch_status,progress.actual_quantity,progress.report_event_count,progress.explicit_completion,progress.last_production_report_at,
-        case when t.c_task_status='completed' then progress.last_production_report_at end as _actual_completion_at{extra_progress}
+        o.j_route_snapshot->'erpImposition' as imposition,
+        dispatch.c_status as dispatch_status,dispatch.c_task_id as dispatch_task_id,
+        progress.actual_quantity,progress.report_event_count,progress.explicit_completion,progress.last_production_report_at,
+        case when t.c_task_status='completed' or progress.explicit_completion then progress.last_production_report_at end as _actual_completion_at{extra_progress}
         from v_aps_effective_schedule_task t join t_ord_base_production_order o on o.c_order_id=t.c_order_id
         left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
         left join t_mst_route_process p on p.c_process_id=op.c_process_id
@@ -872,7 +880,7 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
     if manual_replan:
         by_id = {row['c_task_id']: row for row in all_rows}
         excluded_orders = set(body.excluded_order_ids)
-        selected_ids, split_ids = _default_rolling_tasks(all_rows)
+        selected_ids, split_ids = _default_rolling_tasks(all_rows, revise_dispatches=True)
         picked_orders = {by_id[task]['c_order_id'] for task in requested & selected_ids}
         selected_ids = {task for task in selected_ids if by_id[task]['c_order_id'] not in excluded_orders
                         and (not requested or by_id[task]['c_order_id'] in picked_orders)}
@@ -895,6 +903,11 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
             raise HTTPException(409, detail={'code':'CANDIDATE_ORDERS_CHANGED','message':'选单状态已更新',
                 **_remaining_rolling_selection(db, user['sub'], body.schedule_version_id, list(dict.fromkeys(body.task_ids)))})
         raise HTTPException(404, detail={'code':'ROLLING_TASK_NOT_FOUND','message':'滚动任务不存在','taskIds':missing})
+    waiting = [row['c_task_id'] for row in all_rows if row['c_task_id'] in blocked
+               and production_in_progress(row)]
+    if waiting:
+        raise HTTPException(409, detail={'code':'ORDER_PRODUCTION_IN_PROGRESS',
+            'message':'所选工序正在生产，原设备和计划时段已保留','taskIds':waiting})
     reserved = [r['c_task_id'] for r in all_rows if r['c_task_id'] in blocked and r.get('dispatch_status')]
     if reserved:
         raise HTTPException(409, detail={'code':'TASK_DISPATCH_PROTECTED','taskIds':reserved,
@@ -905,12 +918,22 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
     if blocked:
         raise HTTPException(409, detail={'code':'ROLLING_TASK_FROZEN','message':'已执行、已下发或冻结任务不能作为滚动重排对象','taskIds':blocked})
     selected_rows = [row for row in all_rows if row['c_task_id'] in selected_ids]
+    apply_rolling_operation_quantities(all_rows, {r['c_task_id'] for r in selected_rows if _unstarted_rolling_task(r)})
     rule = scheduling_rule(db)
+    started = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    input_conflicts = rolling_quantity_conflicts(selected_rows)
+    quantity_blocked = {issue['orderId'] for issue in input_conflicts}
+    rolling_rows, inherited_rows, _ = prepare_rolling_work(
+        db, all_rows, [row for row in selected_rows if row['c_order_id'] not in quantity_blocked], split_ids,
+        lock_routes=not preview)
+    resources = [dict(row) for row in ConstraintService(db, started, 1440).resources(require_workshop=True)]
+    input_conflicts.extend(rolling_capability_conflicts(db, rolling_rows, resources, started))
     if manual_replan:
         predecessors = _paused_predecessors(all_rows, selected_rows)
         predecessor_ids = [row['c_task_id'] for row in predecessors]
         selection = sorted((row['c_task_id'], row['c_task_status'], row['n_expected_version'],
-                            row['n_plan_quantity'], row['actual_quantity']) for row in selected_rows)
+                            row['n_plan_quantity'], row['actual_quantity'], _rolling_remaining(row),
+                            row.get('_plan_quantity_issue')) for row in selected_rows)
         token = sha256(json.dumps([body.schedule_version_id, sorted(requested), sorted(excluded_orders),
                                    rule['c_rule_version_id'], selection, predecessor_ids],
                                  default=str).encode()).hexdigest()
@@ -928,8 +951,12 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
                                                  {**scope,'ids':sorted(visible_ids)}).scalars())
             order_groups = _rolling_order_groups(selected_rows, paused_rows, visible_ids)
             displayed_ids = {task['taskId'] for group in order_groups for task in group['tasks']}
+            blocked_orders = {issue['orderId'] for issue in input_conflicts}
             return {'sourceVersionId':body.schedule_version_id,'sourceVersionNo':source['c_schedule_version_no'],
                     'selectedTaskCount':len(requested or selected_ids),'affectedTaskCount':len(selected_ids),
+                    'readyTaskCount':sum(row['c_order_id'] not in blocked_orders for row in selected_rows),
+                    'blockedOrderCount':len(blocked_orders),
+                    'conflicts':[issue for issue in input_conflicts if issue['taskId'] in visible_ids],
                     'affectedOrderCount':len(selected_orders),
                     'affectedProductionOrderCount':len({row['c_order_no'] or row['c_order_id'] for row in selected_rows}),
                     'pausedTaskCount':sum(row['c_task_status']=='paused' for row in all_rows),
@@ -943,118 +970,28 @@ def create_rolling_version(body, db, user, *, report_cutoff=None, manual_replan=
                                           if row['last_production_report_at']), default=None)}
         if not selected_rows:
             raise HTTPException(422, detail={'code':'ROLLING_SELECTION_EMPTY','message':'当前没有可重排的未暂停任务'})
+    if input_conflicts:
+        raise HTTPException(409, detail={'code':'ROLLING_INPUT_NOT_READY','message':'正式计划中有工序未通过重排校验',
+                                         'conflicts':input_conflicts})
     vid=new_id('roll'); no='ROLL-'+vid[-8:]
     db.execute(text("insert into t_aps_version_schedule_version (c_schedule_version_id,c_schedule_version_no,c_schedule_version_type,c_schedule_status,c_rule_version_id,c_data_baseline_id,c_created_by) values (:id,:no,'rolling','candidate',:rule,:base,:by)"),{'id':vid,'no':no,'rule':rule['c_rule_version_id'],'base':source['c_data_baseline_id'],'by':user['sub']})
     save_adoption_baseline(db, vid, adoption_baseline)
-    rows=[dict(row) for row in selected_rows]
-    previous = {}
-    for row in sorted((r for r in all_rows if occupies_plan_capacity(r)),
-                      key=lambda r:(r['d_plan_start_time'],r['c_task_id'])):
-        rid = row['c_resource_id']
-        row['_original_predecessor_task_id'] = previous.get(rid)
-        previous[rid] = row['c_task_id']
-    inherited_rows = [row for row in all_rows if row['c_task_id'] not in selected_ids]
-    prefixes = {row['c_task_id']:reported_prefix(row) for row in rows if row['c_task_id'] in split_ids}
-    inherited_rows.extend(prefixes.values())
-    policies = load_order_policies(db, selected_orders)
-    bindings = device_bindings(db, {row['c_process_code'] for row in rows})
-    rolling_rows = []
-    completed_rows = []
     inserted_count = inherited_count = 0
-    # A previous confirmed split already has a factory and an external row.
-    # Allocate a commitment once for the whole operation, external row first.
-    commitment_left = {}
-    for fixed in inherited_rows:
-        if (fixed.get('j_schedule_details') or {}).get('processingMode') == 'outsource':
-            _, fact = process_policy(policies.get(fixed['c_order_id']), fixed.get('c_process_name'),fixed.get('c_process_code'))
-            if fact:
-                key = (fixed['c_order_id'],fixed['c_order_process_id'])
-                commitment_left[key] = max(0,commitment_left.get(key,fact['quantity']) - float(fixed['n_plan_quantity']))
-
-    returned_by_order = {}
-    for row in sorted(rows, key=lambda r: (r['c_order_id'], r['n_sequence_no'] or 0,
-                                          not bool((r.get('j_schedule_details') or {}).get('outsourceRule',{}).get('commitmentId')),
-                                          r['c_resource_id'] is not None, r['c_task_id'])):
-        order_id = row['c_order_id']
-        saved = row.get('j_schedule_details') or {}
-        constraints, fact = process_policy(policies.get(order_id), row['c_process_name'],
-                                           row['c_process_code'], row.get('_constraints'), saved)
-        standard = saved.get('routeStandardMinutes', row['n_standard_duration'])
-        row['_route_snapshot'] = route_snapshot(policies.get(order_id), constraints, standard, saved.get('routePath'))
-        release = returned_by_order.get(order_id)
-        if release and (not row.get('d_expected_arrival_time') or release > row['d_expected_arrival_time']):
-            row['d_expected_arrival_time'] = release
-        remaining = _rolling_remaining(row)
-        if not remaining:
-            completed_rows.append({**row, '_actual_completion_at':row.get('last_production_report_at') or row.get('_actual_completion_at')})
-            continue
-        if fact:
-            key = (order_id,row['c_order_process_id'])
-            quantity = min(remaining, commitment_left.get(key, fact['quantity']))
-            commitment_left[key] = commitment_left.get(key, fact['quantity']) - quantity
-            fact = {**fact, 'quantity':quantity}
-        parts = committed_parts(remaining, constraints, fact)
-        if fact and fact['status'] in RECEIVED and fact['returnedAt']:
-            returned_by_order[order_id] = max(fact['returnedAt'], release) if release else fact['returnedAt']
-        for index,(quantity,part_constraints) in enumerate(parts):
-            part = dict(row)
-            if row['c_task_id'] in prefixes:
-                # Give the new task a distinct solver node. Its production may
-                # resume only after the preserved reported portion is finished.
-                prefix = prefixes[row['c_task_id']]
-                resume = prefix['d_plan_end_time']
-                part['d_expected_arrival_time'] = max(resume, part.get('d_expected_arrival_time') or resume)
-                part['c_task_id'] = new_id('remainder')
-                part['_rolling_split'] = split_tag(row, 'remaining')
-            else:
-                if (saved.get('rollingSplit') or {}).get('part') == 'remaining':
-                    part['_rolling_split'] = saved['rollingSplit']
-                if len(parts)>1 and index:
-                    part['c_task_id'] = new_id('split')
-            duration = duration_for_quantity(standard, part_constraints, quantity,
-                                             row['n_planned_quantity'] or row['n_order_quantity'])
-            process_bindings = bindings.get(row['c_process_code'], [])
-            times,setups = device_times(process_bindings, quantity, part_constraints)
-            if not duration and times:
-                part_constraints = {**part_constraints, 'taktResources':list(times)}
-            if not duration and not times:
-                # A restored task keeps its last validated processing minutes
-                # as a duration fallback after the equipment and time are released.
-                old = saved if row['c_task_status'] == PENDING_SCHEDULE else valid_schedule_details(row)
-                previous_minutes = old.get('processingMinutes') if old.get('processingMode') != 'outsource' else None
-                if previous_minutes:
-                    duration = ceil(previous_minutes * quantity / float(row['n_plan_quantity']))
-                elif row['c_resource_id'] and not old and not outside_allowed(part_constraints):
-                    from app.scheduling.unified_model import working_minute, working_windows
-                    span = max(1, ceil((row['d_plan_end_time']-row['d_plan_start_time']).total_seconds()/60))
-                    resource = db.execute(text('select * from t_res_base_resource where c_resource_id=:id'),{'id':row['c_resource_id']}).mappings().first()
-                    if resource:
-                        calendar = ConstraintService(db,row['d_plan_start_time'],span)
-                        duration = ceil(working_minute(working_windows(calendar.calendar_blocks(resource),span),span)
-                                        * quantity / float(row['n_plan_quantity']))
-                if not duration:
-                    part_constraints = {**part_constraints, 'inhouseUnavailable': True}
-            part.update(_constraints=part_constraints, _remaining=quantity,
-                        _duration=timedelta(minutes=max(1,duration or min(times.values(),default=1))),
-                        _device_durations=times,_device_setups=setups,
-                        _device_changeovers=device_changeovers(process_bindings))
-            rolling_rows.append(part)
-    solved = _solve_rolling_cp_sat(db,rolling_rows,[*inherited_rows,*completed_rows],datetime.now(timezone.utc).replace(second=0,microsecond=0),rule)
-    for row in [*inherited_rows,*completed_rows]:
-        db.execute(text("""insert into t_aps_task_schedule_task (c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_resource_id,d_plan_start_time,d_plan_end_time,n_plan_quantity,c_task_status,c_freeze_reason,b_frozen,n_expected_version,j_schedule_details)
-            values (:task,:ver,:order,:process,:resource,:start,:end,:qty,:status,:reason,:frozen,:expected,cast(:details as jsonb))"""),
-            {'task':new_id('task'),'ver':vid,'order':row['c_order_id'],'process':row['c_order_process_id'],'resource':row['c_resource_id'],
-             'start':row['d_plan_start_time'],'end':row['d_plan_end_time'],'qty':row['n_plan_quantity'],
-             'status':row['c_task_status'], 'reason':row['c_freeze_reason'],
-             'frozen':row['b_frozen'],'expected':row.get('n_expected_version') or 1,'details':json.dumps(inherited_details(row))})
+    solved = _solve_rolling_cp_sat(db, rolling_rows, inherited_rows, started, rule, resources)
+    for row in inherited_rows:
+        insert_inherited_task(db, vid, row)
         inherited_count+=1
     for row,resource,start,end in solved:
+        if unchanged_dispatch(row, row['_solved']):
+            insert_inherited_task(db, vid, row)
+            inherited_count+=1
+            continue
         db.execute(text("""insert into t_aps_task_schedule_task (c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_resource_id,d_plan_start_time,d_plan_end_time,n_plan_quantity,c_task_status,c_freeze_reason,b_frozen,j_schedule_details)
             values (:task,:ver,:order,:process,:resource,:start,:end,:qty,'planned',:reason,false,cast(:details as jsonb))"""),
             {'task':new_id('task'),'ver':vid,'order':row['c_order_id'],'process':row['c_order_process_id'],'resource':resource,
-             'start':start,'end':end,'qty':row['_remaining'],'reason':None,'details':json.dumps({**schedule_details(row['_solved']),
-                 **({'rollingSplit':row['_rolling_split']} if row.get('_rolling_split') else {})})})
+             'start':start,'end':end,'qty':row['_remaining'],'reason':None,'details':json.dumps(replanned_details(row,row['_solved']))})
         inserted_count+=1
+    persist_deadline_risks(db, vid)
     db.execute(text("insert into t_aud_log_operation_log (c_log_id,c_operator_id,c_action_code,c_business_type,c_business_id,j_after_data,c_result_status) values (:log,:user,'ROLLING_CREATE','schedule_version',:id,cast(:after as jsonb),'success')"), {'log':new_id('audit'),'user':user['sub'],'id':vid,'after':json.dumps({'sourceVersionId':body.schedule_version_id,
             'taskIds':list(dict.fromkeys(body.task_ids)) if body.task_ids else sorted(requested or selected_ids),
             'taskCount':inserted_count,'inheritedTaskCount':inherited_count})})
@@ -1082,8 +1019,10 @@ def rolling_comparison(version_id: str | None = None, db: Session=Depends(get_db
     if version_id and version_id != current: raise HTTPException(409, detail={'code':'VERSION_NOT_CURRENT_FORMAL','message':'只能查询当前正式版本的滚动对比'})
     version=version_id or current
     if not version: return {'versionId':None,'items':[]}
-    rows=db.execute(text(cte + f''' select dispatch.c_status as dispatch_status,dispatch.c_first_batch_id as dispatch_batch,t.b_frozen,t.c_freeze_reason,t.j_schedule_details,t.c_task_id,t.c_order_id,t.c_order_process_id,t.c_resource_id,t.n_plan_quantity,t.d_plan_start_time,t.d_plan_end_time,t.c_task_status,
+    rows=db.execute(text(cte + f''' select dispatch.c_status as dispatch_status,dispatch.c_first_batch_id as dispatch_batch,
+        dispatch.c_task_id as dispatch_task_id,t.b_frozen,t.c_freeze_reason,t.j_schedule_details,t.c_task_id,t.c_order_id,t.c_order_process_id,t.c_resource_id,t.n_plan_quantity,t.d_plan_start_time,t.d_plan_end_time,t.c_task_status,
         o.c_order_status,o.n_order_quantity,op.n_sequence_no,o.j_route_snapshot->>'erpBusinessStatus' as erp_business_status,o.c_order_no,o.c_product_id,o.c_route_id,o.c_route_code,p.c_process_name,p.c_process_code,o.d_customer_due_time,
+        o.j_route_snapshot->'erpImposition' as imposition,
         route_path.c_route_process_path,
         progress.actual_quantity,progress.report_event_count,progress.explicit_completion
         from visible_tasks t
@@ -1100,6 +1039,7 @@ def rolling_comparison(version_id: str | None = None, db: Session=Depends(get_db
         cross join lateral ({REPORT_PROGRESS_SQL}) progress
         where t.c_schedule_version_id=:version
         order by t.d_plan_start_time'''),{**params,'version':version}).mappings().all()
+    rows = [dict(row) for row in rows]
     write_cte, write_params, write_restricted = visible_tasks(
         db, user['sub'], effective_only=True, permission_code='TASK_ADJUST', action='write')
     editable_ids = set()
@@ -1107,11 +1047,16 @@ def rolling_comparison(version_id: str | None = None, db: Session=Depends(get_db
         editable_ids = set(db.execute(text(write_cte + """ select c_task_id from visible_tasks
             where c_schedule_version_id=:version"""), {**write_params, 'version':version}).scalars())
     paused_orders = {row['c_order_id'] for row in rows if is_plan_paused(row)}
-    default_ids, _ = _default_rolling_tasks(rows)
+    default_ids, _ = _default_rolling_tasks(rows, revise_dispatches=True)
     default_ids = _rolling_write_scope(db, user['sub'], default_ids)
+    apply_rolling_operation_quantities(rows, {r['c_task_id'] for r in rows if r['c_task_id'] in default_ids and _unstarted_rolling_task(r)})
     items=[]
     for row in rows:
         item=dict(row)
+        item.pop('imposition', None)
+        item.pop('_rolling_plan_quantity', None)
+        item.pop('n_planned_quantity', None)
+        item['planQuantityIssue'] = item.pop('_plan_quantity_issue', None)
         item['has_report']=bool(item['report_event_count'])
         item['can_roll_reported'] = item['c_order_id'] not in paused_orders and can_split_reported(item)
         item['can_roll_default'] = item['c_task_id'] in default_ids

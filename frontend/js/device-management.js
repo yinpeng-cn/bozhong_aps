@@ -1201,7 +1201,7 @@ document.addEventListener('keydown', function(e){
       const processCode=processCodeOverride||processCodeByName.get(processName)||processName;
       const binding=(item.processBindings||[]).find(item=>item.processCode===processCode);
       const prepPending=binding?.bindingData?.prepPending===true;
-      const waitHours=binding?.bindingData?.processWaitHours ?? 24;
+      const waitHours=binding?.bindingData?.processWaitHours ?? '';
       currentDrawerMode='process-binding';
       currentEditCodes=[item.code];
       currentProcessBindingEdit={bindingId:binding?.bindingId||'',revision:binding?.revision,processCode,processName,prepPending};
@@ -1213,7 +1213,7 @@ document.addEventListener('keydown', function(e){
         <div class="drawer-field"><div class="drawer-label">标准节拍</div><input class="drawer-input" id="bindingStandardTakt" type="number" min="0" step="0.01" value="${binding?.standardTakt ?? ''}" placeholder="${prepPending?'待填':'请输入设备在该工序的标准节拍'}"></div>
         <div class="drawer-field"><div class="drawer-label">节拍单位</div><select class="drawer-select" id="bindingTaktUnit"><option value="piece/hour" ${(binding?.taktUnit||'piece/hour')==='piece/hour'?'selected':''}>件/小时</option><option value="minute" ${(binding?.taktUnit||'')==='minute'?'selected':''}>分钟/件</option><option value="hour" ${(binding?.taktUnit||'')==='hour'?'selected':''}>小时/件</option></select></div>
         <div class="drawer-field"><div class="drawer-label">设备换膜时间（分钟）</div><input class="drawer-input" id="bindingPrepMinutes" type="number" min="0" step="0.01" value="${prepPending?'':Number(binding?.prepMinutes||0)}" placeholder="${prepPending?'待填':'请输入分钟数'}"></div>
-        <div class="drawer-field"><div class="drawer-label" id="bindingProcessWaitLabel">工艺等待时间（小时）</div><input class="drawer-input" id="bindingProcessWaitHours" aria-labelledby="bindingProcessWaitLabel" type="number" min="0" step="any" value="${escapeHtml(waitHours)}" placeholder="默认 24 小时" title="前道工序完工后，到此工序开始生产前的最短等待时间"></div>
+        <div class="drawer-field"><div class="drawer-label" id="bindingProcessWaitLabel">工艺等待时间（小时）</div><input class="drawer-input" id="bindingProcessWaitHours" aria-labelledby="bindingProcessWaitLabel" type="number" min="0" step="any" value="${escapeHtml(waitHours)}" placeholder="留空按 0 小时" title="前道工序完工后，到此工序开始生产前的最短等待时间"></div>
         ${dimensionRangeEditorHtml(item)}
         <div class="drawer-field full"><div class="drawer-field-tip">开班首项任务免计工序准备和换膜时间。班中或加班换膜时，两项用时相加。</div></div>`;
       $('#drawerContent').dataset.edited='';
@@ -1420,7 +1420,7 @@ document.addEventListener('keydown', function(e){
         const prepInput=$('#bindingPrepMinutes')?.value.trim()||'';
         const prepValue=currentProcessBindingEdit.prepPending&&prepInput===''?null:Number(prepInput);
         const waitInput=$('#bindingProcessWaitHours');
-        const waitHours=waitInput.value.trim()===''?24:Number(waitInput.value);
+        const waitHours=Number(waitInput.value);
         const ticket=window.BZEngineIssues?.capture('device',item.code,currentProcessBindingEdit.processCode);
         if(ticket&&window.BZEngineIssues.target.tab==='takt'&&!(Number(taktValue)>0)){
           const input=$('#bindingStandardTakt');input.setCustomValidity('请输入大于 0 的节拍，并选择单位。');

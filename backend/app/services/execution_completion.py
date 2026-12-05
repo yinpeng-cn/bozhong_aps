@@ -19,6 +19,22 @@ REPORT_PROGRESS_SQL = """select coalesce(sum(e.n_report_quantity),0) as actual_q
         coalesce(t.j_schedule_details->'executionSourceTaskIds','[]'::jsonb)))))"""
 
 
+ACTIVE_PRODUCTION_STATUSES = frozenset({'running', 'in_progress'})
+
+
+def production_in_progress(task):
+    if task.get('explicit_completion'):
+        return False
+    status = task.get('c_task_status')
+    return status in ACTIVE_PRODUCTION_STATUSES or (status == 'dispatched' and (task.get('actual_quantity') or 0) > 0)
+
+
+def overdue_production_resources(rows, at):
+    return {task['c_resource_id'] for task in rows if task.get('c_resource_id')
+            and production_in_progress(task)
+            and (task.get('d_plan_end_time') is None or task['d_plan_end_time'] <= at)}
+
+
 def remaining_to_schedule(planned, actual, has_report=False, completed=False) -> float:
     if completed:
         return 0.0

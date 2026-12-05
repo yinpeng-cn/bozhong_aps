@@ -54,7 +54,7 @@ git switch --detach v1.0.3
 sudo bash deploy/rk-update.sh v1.0.3
 ```
 
-脚本使用 `/etc/bozhong-aps/backend.env` 的数据库配置做备份。首次升级到 `v1.0.3` 时执行迁移 050，并更新新版本涉及的 Node-RED 项目函数。已经安装过 `v1.0.3` 的 RK 更新同版代码时跳过迁移 050。客户环境配置和 Node-RED 凭据文件继续由原服务目录管理。备份目录会在运行时打印，其中的 `database.dump` 是更新前的快照。
+脚本使用 `/etc/bozhong-aps/backend.env` 的数据库配置做备份。首次升级到 `v1.0.3` 时执行迁移 050。同版更新跳过迁移 050，并执行可重复运行的迁移 051、052。脚本还会更新新版本涉及的 Node-RED 项目函数。客户环境配置和 Node-RED 凭据文件继续由原服务目录管理。备份目录会在运行时打印，其中的 `database.dump` 是更新前的快照。
 
 用 `sudo bash deploy/rk-update.sh --rollback` 回退最近一次成功升级的程序和流程。数据库保留已执行的迁移和升级后的业务数据。
 
@@ -92,7 +92,7 @@ curl --fail --silent --show-error --get "$APS_BASE_URL/api/v1/aps/schedule-resul
 | `supportedSize` | `unit` 为 mm，`label` 与页面显示一致。长、宽、高的边界使用 `lengthMin/Max`、`widthMin/Max`、`heightMin/Max`。省略的边界表示该方向不限，全部省略时显示“不限尺寸”。 |
 | `processes` | 完整工序数组，每项含编码 `code`、名称 `name`、优先级 `priority`。0 表示未设优先级。历史记录只有名称且无法确定编码时，编码为 `null`。无工序时返回 `[]`。 |
 
-手动升级时，先备份数据库并记录当前应用、金蝶适配器和 Node-RED 流版本。按编号执行至 `backend/sql/050_erp_order_line_status.sql`，然后依次发布后端、金蝶适配器、生产同步流和前端。适配器使用 Node-RED 本次请求的 APS 令牌读取稳定行标识，令牌需具备主数据同步权限。RK 默认访问 `http://127.0.0.1:8010`，自定义环境可用 `APS_BASE_URL` 覆盖。核对全量与增量日志的 `identityReview`、完工明细及原 MES 批次后再恢复自动作业。回退时保留同步、报工、回执与迁移新增的列和表，逐批核对在途派工。
+手动升级时，先备份数据库并记录当前应用、金蝶适配器和 Node-RED 流版本。按编号执行至 `backend/sql/052_exclude_completed_orders_from_schedule.sql`，然后依次发布后端、金蝶适配器、生产同步流和前端。适配器使用 Node-RED 本次请求的 APS 令牌读取稳定行标识，令牌需具备主数据同步权限。RK 默认访问 `http://127.0.0.1:8010`，自定义环境可用 `APS_BASE_URL` 覆盖。核对全量与增量日志的 `identityReview`、完工明细及原 MES 批次后再恢复自动作业。回退时保留同步、报工、回执与迁移新增的列和表，逐批核对在途派工。
 
 升级现场库先执行 `backend/sql/049_device_capability_view.sql`。迁移首次按现有排产版本读取角色及其范围初始化“设备与能力查询”权限，之后可在权限管理中单独调整。
 
@@ -122,10 +122,10 @@ cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18091
 - 首次部署或升级时执行 `backend/sql/042_acl_permission_management.sql`（执行前备份数据库）。迁移可重复执行，不引入 Alembic，也不包含权限有效期字段。
 - 已执行过 042 的环境继续执行 `backend/sql/043_acl_scope_hardening.sql`。043 幂等补齐 MES 补偿接口归属字段和接口范围过滤，并修正计划管理员审批/风险处理权限及接口运维的下发权限；新环境按 042 → 043 顺序执行。
 - 已执行过工艺/ERP 同步的环境还要执行 `backend/sql/044_route_process_manual_override.sql`。044 为工艺主档增加人工维护标记，恢复已保存的人工节拍，修正带千分位的“件/小时”解析，并隔离旧版缺少输入快照的候选排程；新环境按迁移文件顺序执行。
-- 设备工艺绑定节拍升级执行 `backend/sql/045_resource_process_takt.sql`。设备能力页面维护每台设备绑定工序的标准节拍、单位和准备时间；产品排产工艺按订单对应的变体和工序维护标准节拍及准备时间。已维护的工序节拍用于计算加工分钟数（剩余数量 × 60 ÷ 每小时产量），每道厂内任务另外预留工序准备时间。缺少工序配置时沿用原有设备绑定和工时。
+- 设备工艺绑定节拍升级执行 `backend/sql/045_resource_process_takt.sql`。设备能力页面维护每台设备绑定工序的标准节拍、单位和准备时间。产品排产工艺按订单对应的变体和工序维护标准节拍及准备时间。已维护的工序节拍用于计算加工分钟数（剩余数量 × 60 ÷ 每小时产量）。同一设备连续生产同产品、同尺寸、同工序且可沿用工装时，后一单的准备时间为 0。缺少工序配置时沿用原有设备绑定和工时。
 - 设备级加班班次升级执行 `backend/sql/046_shift_device_overtime.sql`。班次模板可按车间选择一台或多台真实设备并配置额外时间段；滚动排程、主排程和评估共用同一设备日历约束，未选设备仍按标准班次计算。
 - 工艺变体升级执行 `backend/sql/048_order_route_variants.sql`。订单绑定的变体保存独立工序顺序和配置，其他订单使用最新标准配置。历史排程保留原订单工序引用。
-- 工序委外升级执行 `backend/sql/047_outsource_milestones.sql`，支持提前期为零的委外交接。排程读取订单关联工艺变体的加工方式、委外提前期、日承接能力和单次上限。可委外先比较整张计划的厂内交期，必须委外直接按设置的自然日提前期排，实际发出和回厂在订单的委外任务中确认。
+- 工序委外升级执行 `backend/sql/047_outsource_milestones.sql`，支持提前期为零的委外交接。排程读取订单关联工艺变体的加工方式、委外提前期、日承接能力和单次上限。APS 和滚动排程先按累计延期最少、整批尽早完成的规则建立同批计划，再在累计延期和最长单笔延期都不增加的条件下争取减少迟交明细。同一明细多道工序只计一次。可委外工序在确认委外前按厂内产能排，迟交时在风险异常提示加班或委外。必须委外及已确认的委外数量按设置的自然日提前期排，实际发出和回厂在订单的委外任务中确认。
 - 权限默认拒绝。系统管理员、计划管理员、业务/销售、生产管理、接口运维五个角色及权限目录由迁移初始化；现有 `user-admin` 保持可登录并获得兼容角色授权。
 - 角色、用户、权限目录、权限矩阵和数据范围管理接口位于 `/api/v1/aps/permissions/catalog`、`/api/v1/aps/roles`、`/api/v1/aps/users` 和 `/api/v1/aps/permission-matrix`。后端接口强制校验数据库中的全部启用角色，JWT 中的单个角色仅用于旧页面展示。
 - 范围绑定维护接口为 `/api/v1/aps/scope-bindings`，本人业务订单由 `/api/v1/aps/orders/{order_id}/business-owners` 显式维护；人工调整通过 `/api/v1/aps/tasks/{task_id}/adjustment-requests` 申请，再由 `/api/v1/aps/tasks/adjustment-requests/{request_id}/approve` 或 `reject` 处理。
@@ -151,6 +151,9 @@ cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:18091
 
 ## MES 报工接入
 
+- 智能排程按滚动规则同时计算新单和当前正式计划的待执行任务。已下发而未开工的任务如有变动，正式版本生效后按原 MES 任务号发送新版时段，并分别记录新版回执。
+
+- “滚动计划 → 报工明细”逐笔查看 APS 已入账的报工日志，包含历史版本的原始记录。“同步 MES 报工”拉取来源明细，并打开 MES 报工核对清单。
 - 部署先执行 `backend/sql/041_mes_report_openapi.sql`。将 `MES_REPORT_OPENAPI_URL`、`MES_REPORT_OPENAPI_APPKEY` 和 `MES_REPORT_OPENAPI_SECRET` 配在服务进程的环境变量中；本地也可放在 Git 忽略的 `backend/env/.env.mes.local`。SK 仅用于后端签名。未配置 OpenAPI 地址时继续兼容旧 `NODERED_MES_ACTUAL_TRIGGER_URL`。
 - “滚动计划 → 手动同步报工”需要 `MES_PUSH` 写权限。配置 OpenAPI 后，该按钮分页拉取无业务筛选的 MES 报工明细；完整读取成功后才更新缺失状态。部分 MES 部署会忽略分页参数并重复返回首批数据，系统会暂存已返回的明细并保留历史记录的在场状态，页面会明确提示“分页未生效”，避免把未返回的数据误标为缺失。空结果不生成实绩；上游 HTTP、业务或分页错误不改变已导入的记录。
 - MES 当前未返回稳定明细 ID、APS 任务 ID 或实际报工时间。按报工单号、工单 ID、物料 ID、工序 ID 合并未变明细；同组重复或内容变化标记冲突，不自动计量。点“核对入账”后按工单、物料、工序和可核对的销售单号匹配有效任务。正式版本可核对入账，已归档版本须有有效原派工记录。接口未提供实际报工时间时记录入账时间。重复确认只返回原事件。

@@ -16,10 +16,14 @@ def risks(status: str|None=None, level: str|None=None, db: Session=Depends(get_d
     where=[f"(r.c_risk_status='closed' or not ({closed}))"]; p={}
     if status: where.append('r.c_risk_status=:status'); p['status']=status
     if level: where.append('r.c_risk_level=:level'); p['level']=level
-    rows=db.execute(text(f"""select r.*, p.c_process_name, t.c_resource_id,
+    rows=db.execute(text(f"""select r.*, p.c_process_name, p.c_process_code, t.c_resource_id, machine.c_workshop_code,
+        coalesce(t.j_schedule_details#>>'{{routeConstraints,outsourceRule,mode}}',
+            p.j_process_constraints#>>'{{outsourceRule,mode}}') as outsource_mode,
+        o.c_product_id,o.c_specification,o.n_order_quantity,
         o.c_material_ready_status, o.d_customer_due_time
         from t_aps_risk_schedule_risk r
         left join t_aps_task_schedule_task t on t.c_task_id=r.c_task_id
+        left join t_res_base_resource machine on machine.c_resource_id=t.c_resource_id
         left join t_ord_route_order_process op on op.c_order_process_id=r.c_order_process_id
         left join t_mst_route_process p on p.c_process_id=op.c_process_id
         left join t_ord_base_production_order o on o.c_order_id=r.c_order_id

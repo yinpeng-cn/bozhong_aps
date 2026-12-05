@@ -42,7 +42,7 @@ def request_adjustment(task_id: str, payload: dict, db: Session = Depends(get_db
     if task['c_schedule_status'] != 'formal':
         raise HTTPException(409, detail={'code': 'SOURCE_VERSION_NOT_EDITABLE', 'message': '只能申请调整当前正式排产版本'})
     require_unreserved(db, task_id)
-    if task['b_frozen'] or task['c_task_status'] in ('running', 'completed', 'dispatched'):
+    if task['b_frozen'] or task['c_task_status'] in ('running', 'in_progress', 'completed', 'dispatched'):
         raise HTTPException(409, detail={'code': 'TASK_FROZEN', 'message': '任务已冻结，不能申请人工调整'})
     start = _adjustment_datetime(payload.get('planStartTime') or task['d_plan_start_time'], 'planStartTime')
     end = _adjustment_datetime(payload.get('planEndTime') or task['d_plan_end_time'], 'planEndTime')
@@ -262,7 +262,7 @@ def adjust_task(task_id: str, payload: dict, db: Session=Depends(get_db), user=D
     if current_formal != task['c_schedule_version_id']:
         raise HTTPException(409, detail={'code':'SOURCE_VERSION_NOT_EDITABLE','message':'人工调整只允许当前正式排产版本'})
     require_unreserved(db, task_id)
-    if task['b_frozen'] or task['c_task_status'] in ('running','completed','dispatched'):
+    if task['b_frozen'] or task['c_task_status'] in ('running','in_progress','completed','dispatched'):
         raise HTTPException(409,detail={'code':'TASK_FROZEN','message':'任务已冻结，不能人工调整'})
     start=_adjustment_datetime(payload.get('planStartTime') or task['d_plan_start_time'], 'planStartTime')
     end=_adjustment_datetime(payload.get('planEndTime') or task['d_plan_end_time'], 'planEndTime')

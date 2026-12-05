@@ -8,6 +8,8 @@ from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.api.integration import sync_orders
+from app.api.integration_sync import mes_report_logs
+from app.api.pagination import PublicPage
 from app.api.scheduling import adopt, adoption_preview
 from app.schemas.api import AdoptRequest
 from app.services.mes_execution import receive_mes_event
@@ -34,17 +36,18 @@ def test_closed_line_rejects_new_vouchers_and_events_but_replays_existing_event(
                     'businessStatus': '5', 'sourceUpdateTime': (now + timedelta(seconds=1)).isoformat()}]}, db, user)
 
     vouchers = []
-    for suffix in ('a', 'b', 'c'):
+    for suffix in ('a', 'b', 'c', 'd'):
         line = key + suffix
-        params = {'line': line, 'key': key}
+        params = {'line': line, 'key': key, 'header': key}
         db.execute(text("""insert into t_ord_base_production_order
-            (c_order_id,c_order_no,c_customer_id,c_product_id,c_sales_order_no,n_order_quantity,c_quantity_unit)
-            values(:line,:key,:key,:key,:line,500,'件')"""), params)
+            (c_order_id,c_order_no,c_customer_id,c_product_id,c_sales_order_no,n_order_quantity,c_quantity_unit,c_erp_source_header)
+            values(:line,:key,:key,:key,:line,500,'件',:header)"""), params)
         vouchers.append({'reportCode': line, 'manufactureOrderId': key, 'itemId': key, 'processId': key,
                          'manufactureOrderCode': key, 'itemCode': key, 'processCode': key, 'saleOrderCode': line,
                          'qty':'10', 'qualifiedQty':'10', 'unqualifiedQty':'0', 'voucherDate':now.date().isoformat()})
         if suffix == 'c':
             close_line(line)
+        if suffix in ('c','d'):
             continue
         db.execute(text("""insert into t_ord_route_order_process
             (c_order_process_id,c_order_id,c_route_id,c_process_id,n_sequence_no) values(:line,:line,:key,:key,1)"""), params)
@@ -54,8 +57,10 @@ def test_closed_line_rejects_new_vouchers_and_events_but_replays_existing_event(
         db.execute(text("""insert into t_int_mes_dispatch_task
             (c_task_id,c_schedule_version_id,c_first_batch_id,c_status) values(:line,:key,:key,'success')"""), params)
 
+    vouchers.append({**vouchers[1], 'reportCode':'wrong-'+key, 'manufactureOrderId':'wrong-'+key})
     stage_reports(db, vouchers, complete=False)
-    closed, active, unscheduled = map(_source_key, vouchers)
+    closed, active, unscheduled, pending, mismatched = map(_source_key, vouchers)
+    assert mes_report_logs(PublicPage(search=key), db, user)['total'] == 0
     event = {'eventType':'report', 'eventId':key, 'taskId':key+'a', 'eventTime':now.isoformat(), 'reportQuantity':200}
     assert receive_mes_event(event, db, user)['actualQuantity'] == 200
     close_line(key + 'a')
@@ -65,6 +70,8 @@ def test_closed_line_rejects_new_vouchers_and_events_but_replays_existing_event(
     assert late.value.status_code == 409 and late.value.detail['code'] == 'REPORT_PLAN_CHANGED'
     assert report_candidates(db, closed, user['sub'])['items'] == []
     assert report_candidates(db, unscheduled, user['sub'])['items'] == []
+    assert report_candidates(db, pending, user['sub'])['items'] == []
+    assert report_candidates(db, mismatched, user['sub'])['items'] == []
     assert [r['taskId'] for r in report_candidates(db, active, user['sub'])['items']] == [key+'b']
     with pytest.raises(HTTPException) as stale:
         confirm_report(db, closed, key+'a', None, user)
@@ -72,10 +79,40 @@ def test_closed_line_rejects_new_vouchers_and_events_but_replays_existing_event(
     assert confirm_report(db, active, key+'b', None, user)['actualQuantity'] == 10
     assert confirm_report(db, active, key+'b', None, user)['duplicate']
     total = list_reports(db, 1, 1, user['sub'])['total']
-    listed = {r['sourceKey'] for r in list_reports(db, 1, max(total, 1), user['sub'])['items']}
-    assert active in listed and not {closed, unscheduled} & listed
+    inbox_total = list_reports(db, 1, 1, user['sub'], inbox_only=True)['total']
+    listed = {r['sourceKey']:r for r in list_reports(db, 1, max(total, 1), user['sub'])['items']}
+    assert active in listed and not {closed, unscheduled} & listed.keys()
+    assert listed[pending]['reportableTaskCount'] == 0
+    assert listed[pending]['report']['manufactureOrderId'] == key
+    assert listed[pending]['matchIssue'] == '工单明细在 APS 尚无正式排产任务'
+    assert listed[mismatched]['matchIssue'] == 'APS 未找到对应的生产工单明细'
     assert db.scalar(text('select sum(n_report_quantity) from t_mes_actual_execution where c_task_id=:line'),
                      {'line':key+'a'}) == 200
+
+    late_time = (now - timedelta(seconds=1)).isoformat()
+    completion = receive_mes_event({**event, 'eventType':'completed', 'eventId':'finish-'+key,
+        'taskId':key+'b', 'eventTime':late_time, 'reportQuantity':20}, db, user)
+    receive_mes_event({'eventType':'started', 'eventId':'start-'+key, 'taskId':key+'b', 'eventTime':late_time}, db, user)
+    db.execute(text("""insert into t_aps_task_schedule_task
+        (c_task_id,c_schedule_version_id,c_order_id,c_order_process_id,c_task_status,n_plan_quantity,j_schedule_details)
+        values(:copy,:version,:line,:line,'dispatched',500,cast(:details as jsonb))"""),
+        {'copy':key+'-copy', 'version':key, 'line':key+'b', 'details':json.dumps({'executionSourceTaskIds':[key+'b']})})
+    manual_id = 'manual-'+key
+    db.execute(text("""insert into t_mes_actual_execution
+        (c_event_id,c_idempotency_key,c_task_id,c_event_type,n_report_quantity,d_event_time,j_event_data)
+        values(:event,:event,:task,'report',5,:at,'{"source":"aps-quantity-report"}')"""),
+        {'event':manual_id, 'task':key+'b', 'at':now-timedelta(seconds=2)})
+    assert list_reports(db, 1, 1, user['sub'])['total'] == total + 1
+    assert list_reports(db, 1, 1, user['sub'], inbox_only=True)['total'] == inbox_total
+    answer = mes_report_logs(PublicPage(1, 2, key), db, user)
+    later_page = mes_report_logs(PublicPage(2, 2, key), db, user)
+    assert (answer['total'], later_page['totalPages']) == (4, 2)
+    imported, closed_report = answer['items']
+    assert (imported['reportQuantity'], imported['reportCode'], imported['source'], imported['timeBasis']) == (
+        10, key+'b', 'mes-report-openapi', 'booking')
+    assert closed_report['reportQuantity'] == 200 and closed_report['eventType'] == 'report'
+    assert [row['eventId'] for row in later_page['items']] == [completion['eventId'], manual_id]
+    assert [row['eventType'] for row in later_page['items']] == ['completed', 'report']
 
 
 

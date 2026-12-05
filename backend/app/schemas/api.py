@@ -30,6 +30,7 @@ class ScheduleRunRequest(BaseModel):
     algorithm_mode: str = 'quick'
     pending_only: bool = False
     source_version_id: str | None = None
+    require_ready: bool = False
 
 class AdoptRequest(BaseModel):
     expected_version: int = Field(..., ge=1)

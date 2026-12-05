@@ -56,12 +56,12 @@ def solve(monkeypatch):
 def test_choice_respects_factory_delivery(solve, due, days, choice, scenario):
     result = solve(task('A', '可委外', days, due=due), mode=scenario)
     assert result.status == 'optimal'
-    assert result.tasks[0]['processing_mode'] == choice
+    assert result.tasks[0]['processing_mode'] == (choice if scenario == 'promise' else 'inhouse')
 
 
 def test_contending_orders_use_only_one_external_lot(solve):
     result = solve(task('one', '可委外', .03, duration=100, due=100, order='one'),
-                   task('two', '可委外', .03, duration=100, due=100, order='two'))
+                   task('two', '可委外', .03, duration=100, due=100, order='two'), mode='promise')
     assert result.status == 'optimal'
     assert sorted(t['processing_mode'] for t in result.tasks) == ['inhouse', 'outsource']
     assert all(t['end'] <= START + timedelta(minutes=100) for t in result.tasks)
@@ -81,7 +81,8 @@ def test_mandatory_external_ignores_machine_and_tool_and_gates_successor(solve):
     outside, successor = result.tasks
     assert outside['resource_id'] is None and outside['tool_instance_ids'] == []
     assert outside['end'] - outside['start'] == timedelta(hours=12)
-    assert successor['start'] == outside['end'] + timedelta(hours=24)
+    assert successor['process_wait_minutes'] == 0
+    assert successor['start'] == outside['end']
 
 
 def test_urgent_insertion_can_delay_ordinary_work_but_respects_fixed_machine_occupancy(solve):
@@ -137,7 +138,7 @@ def test_parallel_parts_join_before_next_operation(solve):
                    task('successor', '自制', 0, sequence=2))
     inside, outside, successor = result.tasks
     assert inside['start'] == outside['start'] == START
-    assert successor['start'] == max(inside['end'], outside['end']) + timedelta(hours=24)
+    assert successor['start'] == max(inside['end'], outside['end'])
 
 
 @pytest.mark.parametrize('scenario', ['primary', 'rolling', 'promise'])
@@ -185,13 +186,120 @@ def test_invalid_external_path_has_a_reason_and_never_reschedules_mandatory_insi
     assert optional.warnings[0]['code'] == code
 
 
-def test_no_internal_takt_or_machine_does_not_block_external_path(solve):
-    for mode in ('可委外', '必须委外'):
-        item = task('A', mode, 20, capacity=100)
-        item['metadata']['constraints']['inhouseUnavailable'] = True
-        result = solve(item)
+@pytest.mark.parametrize('scenario', ['primary', 'rolling', 'promise'])
+@pytest.mark.parametrize('mode', ['可委外', '必须委外'])
+def test_missing_factory_capacity_requires_authorized_outsourcing(solve, scenario, mode):
+    item = task('A', mode, 20, capacity=100)
+    item['metadata']['constraints']['inhouseUnavailable'] = True
+    result = solve(item, mode=scenario)
+    if mode == '可委外' and scenario != 'promise':
+        assert result.status == 'infeasible' and not result.tasks
+    else:
         assert result.status == 'optimal' and result.tasks[0]['resource_id'] is None
         assert result.tasks[0]['end'] - result.tasks[0]['start'] == timedelta(days=20)
+
+
+@pytest.mark.parametrize('scenario', ['primary', 'rolling'])
+@pytest.mark.parametrize(('due', 'machine', 'batch_minutes'), [(30, 'other', 5), (3, 'press', 7), (1, 'press', 7)])
+def test_batch_finish_and_unavoidable_delay(solve, scenario, due, machine, batch_minutes):
+    other = {**MACHINE, 'c_resource_id':'other', 'c_resource_code':'O'}
+    flexible = task('flex', '可委外', 0, duration=3, due=due, order='flex')
+    flexible['metadata']['resource_duration_minutes'] = {'other':5}
+    restricted = {**task('only', '自制', 0, duration=4, due=30, order='only'), 'resource_candidates':['press']}
+    result = solve(flexible, restricted, mode=scenario, resources=(MACHINE, other))
+    assert result.status == 'optimal'
+    assert result.tasks[0]['resource_id'] == machine
+    assert max(t['end'] for t in result.tasks) == START + timedelta(minutes=batch_minutes)
+    if due < 30:
+        assert result.tasks[0]['end'] == START + timedelta(minutes=3)
+
+
+@pytest.mark.parametrize('scenario', ['primary', 'rolling'])
+def test_fewer_late_orders_cannot_make_delays_harder_to_recover(solve, scenario):
+    # Each order uses the same press for two hours. A first leaves B
+    # three hours late. B first leaves each an hour late.
+    a = task('A', '自制', 0, duration=120, due=180, order='A')
+    b = task('B', '自制', 0, duration=120, due=60, order='B')
+    result = solve(b, a, mode=scenario)
+    assert result.status == 'optimal'
+    finish = {row['order_id']: (row['end'] - START) / timedelta(minutes=1) for row in result.tasks}
+    assert finish == {'A': 240, 'B': 120}
+
+
+@pytest.mark.parametrize('safe_option', [True, False])
+def test_delivery_refinement_accepts_only_recoverable_options(safe_option):
+    from time import monotonic
+
+    cp = unified_model.cp_model
+    model = cp.CpModel()
+    plan = model.new_int_var(0, 3 if safe_option else 2, 'plan')
+    count = model.new_int_var(1, 3, 'late_orders')
+    total = model.new_int_var(80, 100, 'total_delay')
+    worst = model.new_int_var(35, 80, 'worst_delay')
+    batch = model.new_int_var(100, 120, 'batch_finish')
+    scenarios = [
+        (0, 3, 80, 35, 100),  # Best reference by total delay, then batch finish.
+        (1, 1, 80, 80, 101),  # Fewer late orders at the same total, with one severe delay.
+        (2, 2, 90, 35, 101),  # Fewer late orders at the same maximum, with greater total delay.
+    ]
+    if safe_option:
+        scenarios.append((3, 2, 80, 35, 110))
+    model.add_allowed_assignments([plan, count, total, worst, batch], scenarios)
+    reference = [('total_delay', total, 100), ('batch_finish', batch, 120)]
+    refinement = [('late_orders', count, 3), reference[0], ('worst_delay', worst, 80), reference[1]]
+    model.minimize(unified_model.delivery_objective(model, reference))
+
+    solver = unified_model.UnifiedCPSATSolver(None, START, 120, workers=1)
+    solution, status = solver._solve_delivery(model, None, reference, refinement, monotonic() + 2)
+    assert status in (cp.OPTIMAL, cp.FEASIBLE)
+    assert solution.value(plan) == (3 if safe_option else 0)
+
+
+@pytest.mark.parametrize('scenario', ['primary', 'rolling'])
+def test_overdue_order_counts_once_across_operations(solve, scenario):
+    # A has three serial steps. Scheduling B first makes all three A steps
+    # late, but only one order misses delivery. B finishes exactly at its due time.
+    route = [task('A' + str(step), '自制', 0, duration=30, due=60, order='A', sequence=step)
+             for step in range(1, 4)]
+    b = task('B', '自制', 0, duration=60, due=60, order='B')
+    result = solve(*route, b, mode=scenario)
+    assert result.status == 'optimal'
+    tasks = {r['task_id']:r for r in result.tasks}
+    assert tasks['B']['end'] == START + timedelta(minutes=60)
+    assert [tasks['A' + str(i)]['end'] for i in (1, 2, 3)] == [
+        START + timedelta(minutes=end) for end in (90, 120, 150)]
+
+
+@pytest.mark.parametrize('scenario', ['primary', 'rolling'])
+def test_equal_total_delay_protects_order_already_late_the_longest(solve, scenario):
+    a = task('A', '自制', 0, duration=60, due=-120, order='A')
+    b = task('B', '自制', 0, duration=60, due=-60, order='B')
+    result = solve(b, a, mode=scenario, urgent_order_ids={'B'})
+    assert result.status == 'optimal'
+    assert next(r for r in result.tasks if r['order_id'] == 'A')['start'] == START
+
+
+@pytest.mark.parametrize('scenario', ['primary', 'rolling'])
+def test_inherited_parallel_part_already_delays_its_order(solve, scenario):
+    other = {**MACHINE, 'c_resource_id':'other', 'c_resource_code':'OTHER'}
+    fixed = {'c_task_id':'fixed-A', 'c_order_id':'A', 'c_resource_id':'other',
+             'c_task_status':'running', 'd_plan_start_time':START - timedelta(minutes=15),
+             'd_plan_end_time':START + timedelta(minutes=180)}
+    jobs = [{**task(x, '自制', 0, duration=90, due=90, order=x), 'resource_candidates':['press']}
+            for x in ('A', 'B')]
+    result = solve(*jobs, formal=[fixed], mode=scenario, resources=(MACHINE, other), urgent_order_ids={'A'})
+    assert result.status == 'optimal'
+    assert next(r for r in result.tasks if r['order_id'] == 'B')['end'] == START + timedelta(minutes=90)
+
+
+@pytest.mark.parametrize('scenario', ['primary', 'rolling'])
+def test_order_due_on_one_step_covers_the_whole_route(solve, scenario):
+    first = task('A1', '自制', 0, duration=30, due=100, order='A')
+    last = {**task('A2', '自制', 0, duration=110, order='A', sequence=2), 'due_time':None}
+    b = task('B', '自制', 0, duration=90, due=105, order='B')
+    result = solve(first, last, b, mode=scenario)
+    assert result.status == 'optimal'
+    assert next(r for r in result.tasks if r['order_id'] == 'B')['end'] == START + timedelta(minutes=90)
 
 
 def test_unproven_factory_lateness_keeps_verified_internal_solution(monkeypatch):
@@ -274,7 +382,8 @@ def test_calendar_inherits_effective_templates_until_a_dated_exception():
 
 @pytest.mark.parametrize('returned_after', [30, 210])
 @pytest.mark.parametrize('explicit_edge', [False, True])
-def test_formal_external_return_sets_successor_release(solve, returned_after, explicit_edge):
+@pytest.mark.parametrize(('binding_data', 'wait_minutes'), [({}, 0), ({'processWaitHours': 1.5}, 90)])
+def test_formal_external_return_sets_successor_release(solve, returned_after, explicit_edge, binding_data, wait_minutes):
     plan_start = START - timedelta(minutes=60)
     plan_end = START + timedelta(minutes=120)
     actual = START + timedelta(minutes=returned_after)
@@ -286,9 +395,10 @@ def test_formal_external_return_sets_successor_release(solve, returned_after, ex
     downstream = task('next', '自制', 0, sequence=2)
     if explicit_edge:
         downstream['predecessor_task_ids'] = ['prior']
-    result = solve(downstream, formal=[formal])
+    bindings = {'PRINT': [{'c_resource_id': 'press', 'j_binding_data': binding_data}]}
+    result = solve(downstream, formal=[formal], bindings=bindings)
     assert result.status == 'optimal'
-    assert result.tasks[0]['start'] == actual + timedelta(hours=24)
+    assert result.tasks[0]['start'] == actual + timedelta(minutes=wait_minutes)
 
 
 @pytest.mark.parametrize('finish', [False, True])

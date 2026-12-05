@@ -1,6 +1,7 @@
 """Durable MES dispatch reservations and monotonic execution acknowledgements."""
 import hashlib
 import json
+import logging
 from datetime import datetime, timezone
 from functools import lru_cache
 from math import ceil
@@ -94,6 +95,20 @@ def acknowledge_tasks(db, version, accepted, rejected=(), batch=None):
         inherited = db.execute(text("""update t_aps_task_schedule_task t set
             c_task_status=src.c_task_status, b_frozen=t.b_frozen or src.b_frozen,
             c_freeze_reason=coalesce(t.c_freeze_reason,src.c_freeze_reason),
+            c_resource_id=case when t.j_schedule_details ? 'mesRevision'
+                and t.j_schedule_details->'mesRevision' is distinct from src.j_schedule_details->'mesRevision'
+                then src.c_resource_id else t.c_resource_id end,
+            d_plan_start_time=case when t.j_schedule_details ? 'mesRevision'
+                and t.j_schedule_details->'mesRevision' is distinct from src.j_schedule_details->'mesRevision'
+                then src.d_plan_start_time else t.d_plan_start_time end,
+            d_plan_end_time=case when t.j_schedule_details ? 'mesRevision'
+                and t.j_schedule_details->'mesRevision' is distinct from src.j_schedule_details->'mesRevision'
+                then src.d_plan_end_time else t.d_plan_end_time end,
+            j_schedule_details=case when t.j_schedule_details ? 'mesRevision'
+                and t.j_schedule_details->'mesRevision' is distinct from src.j_schedule_details->'mesRevision'
+                then coalesce(src.j_schedule_details,'{}'::jsonb) ||
+                    jsonb_build_object('executionSourceTaskIds',t.j_schedule_details->'executionSourceTaskIds')
+                else t.j_schedule_details end,
             n_expected_version=t.n_expected_version+1,d_update_time=now()
             from t_aps_task_schedule_task src,t_aps_version_schedule_version v
             where v.c_schedule_status='formal' and t.c_schedule_version_id=v.c_schedule_version_id
@@ -102,7 +117,9 @@ def acknowledge_tasks(db, version, accepted, rejected=(), batch=None):
               and jsonb_exists(t.j_schedule_details->'executionSourceTaskIds',src.c_task_id)
               and t.c_task_status not in ('cancelled','completed') and t.c_task_status<>src.c_task_status
               and (src.c_task_status in ('running','completed','paused') or
-                   (src.c_task_status='dispatched' and t.c_task_status in ('planned','ready')))
+                   (src.c_task_status='dispatched' and t.c_task_status in ('planned','ready')
+                    and (not (t.j_schedule_details ? 'mesRevision')
+                         or t.j_schedule_details->'mesRevision'=src.j_schedule_details->'mesRevision')))
             returning t.c_schedule_version_id,t.c_order_id"""), {'ids':ids}).all()
         for current in {row[0] for row in inherited}:
             refresh_order_execution(db,current,[oid for vid,oid in inherited if vid==current])
@@ -137,6 +154,22 @@ def _call_mes(dispatch, settings, *, query_first=False, known=(), blocked=None):
     headers={'Authorization':f'Bearer {settings.mes_api_token}'} if settings.mes_api_token else {}
     base=settings.mes_base_url.rstrip('/')
     expected={t['taskId'] for t in dispatch['tasks']}
+    local_ids={task['externalTaskId']:task['taskId'] for task in dispatch['tasks'] if task.get('externalTaskId')}
+    def wire_payload(payload):
+        tasks = []
+        for task in payload['tasks']:
+            item = dict(task)
+            if external_id := item.pop('externalTaskId', None):
+                item['taskId'] = external_id
+            tasks.append(item)
+        return {**payload, 'tasks':tasks}
+
+    def results(body, task_ids):
+        items = body.get('items') if isinstance(body,dict) else None
+        if isinstance(items,list) and local_ids:
+            items = [{**item, 'taskId':local_ids.get(item['taskId'],item['taskId'])}
+                     if isinstance(item,dict) and isinstance(item.get('taskId'),str) else item for item in items]
+        return _validated_results(items, task_ids)
     query_attempted=query_first;query_failed=False;errors=[];reason=''
     result={tid:'success' for tid in known}
     try:
@@ -145,7 +178,7 @@ def _call_mes(dispatch, settings, *, query_first=False, known=(), blocked=None):
                 response=client.get(settings.mes_status_url or base+'/api/v1/dispatch/status',params={'batchId':dispatch['batchId']},headers=headers)
                 response.raise_for_status()
                 body=response.json()
-                queried,errors=_validated_results(body.get('items') if isinstance(body,dict) else None,expected)
+                queried,errors=results(body,expected)
                 result.update({tid:status for tid,status in queried.items() if tid not in known})
                 # Only an explicit per-task refusal permits sending it again.
                 retry={tid for tid,status in result.items() if status=='failed'}-set(known)
@@ -156,14 +189,14 @@ def _call_mes(dispatch, settings, *, query_first=False, known=(), blocked=None):
                     resend={**dispatch,'tasks':[t for t in dispatch['tasks'] if t['taskId'] in retry]}
                     # Preserve the original task idempotency key and payload.
                     for tid in retry:result.pop(tid,None)
-                    response=client.post(base+'/api/v1/dispatch',json=resend,headers=headers)
+                    response=client.post(base+'/api/v1/dispatch',json=wire_payload(resend),headers=headers)
                     response.raise_for_status();body=response.json()
-                    received,more=_validated_results(body.get('items') if isinstance(body,dict) else None,retry)
+                    received,more=results(body,retry)
                     result.update(received);errors.extend(more)
             else:
-                response=client.post(base+'/api/v1/dispatch',json=dispatch,headers=headers)
+                response=client.post(base+'/api/v1/dispatch',json=wire_payload(dispatch),headers=headers)
                 response.raise_for_status();body=response.json()
-                result,errors=_validated_results(body.get('items') if isinstance(body,dict) else None,expected)
+                result,errors=results(body,expected)
     except Exception as exc:
         reason=f'MES调用结果未确认：{exc.__class__.__name__}'
         # Never repeat POST after timeout, 5xx, malformed JSON or lost response.
@@ -172,7 +205,7 @@ def _call_mes(dispatch, settings, *, query_first=False, known=(), blocked=None):
             with httpx.Client(timeout=settings.integration_timeout_seconds) as client:
                 response=client.get(settings.mes_status_url or base+'/api/v1/dispatch/status',params={'batchId':dispatch['batchId']},headers=headers)
                 response.raise_for_status();body=response.json()
-                queried,more=_validated_results(body.get('items') if isinstance(body,dict) else None,expected)
+                queried,more=results(body,expected)
                 # A known acceptance survives a later empty or failed query.
                 for tid,status in queried.items():
                     if result.get(tid)!='success':result[tid]=status
@@ -192,7 +225,25 @@ def _dispatch_payload(version,batch,rows):
          'quantity':float(r['n_plan_quantity'] or 0),
          'startTime':r['d_plan_start_time'].isoformat() if r['d_plan_start_time'] else None,
          'endTime':r['d_plan_end_time'].isoformat() if r['d_plan_end_time'] else None,
-         'operation':'dispatch','idempotencyKey':f'{batch}:{r["c_task_id"]}'} for r in rows]}
+         'operation':'dispatch','idempotencyKey':f'{batch}:{r["c_task_id"]}',
+         **({'externalTaskId':revision['externalTaskId']} if
+             (revision := (r.get('j_schedule_details') or {}).get('mesRevision')) else {})} for r in rows]}
+
+
+def resolve_mes_task_id(db, task_id, version=None, batch=None):
+    """Translate the stable outbound identity to the task reserved for this revision."""
+    if not isinstance(task_id,str) or not task_id:
+        return task_id
+    return db.execute(text('''select t.c_task_id from t_aps_task_schedule_task t
+        join t_int_mes_dispatch_task d using(c_schedule_version_id,c_task_id)
+        join t_aps_version_schedule_version v using(c_schedule_version_id)
+        where t.j_schedule_details->'mesRevision'->>'externalTaskId'=:task
+          and (cast(:version as text) is null or t.c_schedule_version_id=cast(:version as text))
+          and (cast(:batch as text) is null or cast(:batch as text) in (d.c_first_batch_id,d.c_last_batch_id))
+          and (cast(:version as text) is not null or cast(:batch as text) is not null
+               or d.c_status='success')
+        order by v.d_adopted_time desc nulls last,t.c_task_id limit 1'''),
+        {'task':task_id,'version':version,'batch':batch}).scalar() or task_id
 
 
 @lru_cache(maxsize=4)
@@ -268,6 +319,13 @@ def _dispatch_calendar_issue(db, row):
     if row.get('resource_enabled') is False:
         return '原设备已停用，请重新安排设备'
     details=row.get('j_schedule_details') or {}
+    revision = details.get('mesRevision')
+    if revision and db.execute(text('''select 1 from t_aps_task_schedule_task src
+        where src.c_task_id=:source and (src.c_task_status<>'dispatched' or src.b_frozen or exists (
+            select 1 from t_mes_actual_execution e where e.c_event_type in ('started','report','completed','paused','scrap')
+            and (e.c_task_id=src.c_task_id or (src.j_schedule_details->'executionSourceTaskIds') ? e.c_task_id::text)))'''),
+        {'source':revision['sourceTaskId']}).scalar():
+        return '原 MES 派工已进入执行，请核对实际生产位置后重排'
     start,end=row['d_plan_start_time'],row['d_plan_end_time']
     setup=datetime.fromisoformat(details['setupStart']) if details.get('setupStart') else start
     service=ConstraintService(db,setup,max(1,ceil((end-setup).total_seconds()/60)))
@@ -389,6 +447,33 @@ def push_mes(payload,db,user):
     return result
 
 
+def repush_schedule_revisions(db, version, user):
+    from app.security import has_permission, scope_allows
+    from app.services.adoption_baseline import lock_plan_writer
+
+    task_ids = db.execute(text('''select c_task_id from v_aps_effective_schedule_task
+        where c_schedule_version_id=:version and c_task_status in ('planned','ready')
+          and j_schedule_details ? 'mesRevision' order by c_task_id'''), {'version':version}).scalars().all()
+    if not task_ids:
+        return {}
+    try:
+        if not has_permission(db,user['sub'],'MES_PUSH','write') or not scope_allows(
+                db,user['sub'],'MES_PUSH',action='write',scope_type='interface',scope_value=DEFAULT_MES_INTERFACE):
+            db.rollback()
+            return {'mesRevisionPush':{'status':'pending','total':len(task_ids),'message':'请由有派工权限的人员推送更新'}}
+        lock_plan_writer(db)
+        result = push_mes({'scheduleVersionId':version,'batchId':f'plan-update:{version}',
+                           'taskIds':task_ids},db,user)
+        return {'mesRevisionPush':result}
+    except HTTPException as error:
+        db.rollback()
+        return {'mesRevisionPush':{'status':'pending','total':len(task_ids),'message':error.detail.get('message')}}
+    except Exception:
+        logging.getLogger(__name__).exception('Failed to repush revisions for adopted schedule %s',version)
+        db.rollback()
+        return {'mesRevisionPush':{'status':'pending','total':len(task_ids),'message':'MES 更新未完成，请核对下发记录'}}
+
+
 def retry_mes_compensation(compensation_id,db,user):
     db.execute(text("select pg_advisory_xact_lock_shared(hashtext('aps:erp-order-lines'))"))
     version=db.execute(text('select c_schedule_version_id from t_int_mes_compensation_task where c_compensation_id=:id'),{'id':compensation_id}).scalar()
@@ -431,7 +516,8 @@ def retry_mes_compensation(compensation_id,db,user):
             {'ids':sorted(remaining)}).mappings().all()
         blocked={tid:'任务已移出当前计划，仅核对原派工回执' for tid in remaining}
         steps=db.execute(text("""select t.c_order_id,t.c_task_id,t.c_task_status,t.n_plan_quantity,t.j_schedule_details,
-                op.n_sequence_no,p.c_process_name,p.c_process_code from v_aps_effective_schedule_task t
+                op.n_sequence_no,p.c_process_name,p.c_process_code
+            from v_aps_effective_schedule_task t
             join t_aps_version_schedule_version v using(c_schedule_version_id)
             join t_ord_route_order_process op using(c_order_process_id)
             join t_mst_route_process p using(c_process_id)
@@ -472,7 +558,7 @@ def mes_receipts(payload,db,user):
         key=str(item.get('idempotencyKey') or item.get('receiptId') or f'{version}/{batch}/{task}/{status}')
         if len(key)>255 or len(str(item.get('receiptId') or ''))>128:
             raise HTTPException(422,detail={'code':'MES_RECEIPT_INVALID','message':'回执编号过长'})
-        prepared.append((task,key,item,status))
+        prepared.append((resolve_mes_task_id(db,task,version,batch),key,item,status))
     # Same keys/receipt IDs serialize before checking uniqueness, avoiding 500s.
     locks={f'aps:mes-receipt:{key}' for _,key,_,_ in prepared}
     locks.update(f'aps:mes-receipt-id:{i["receiptId"]}' for _,_,i,_ in prepared if i.get('receiptId'))

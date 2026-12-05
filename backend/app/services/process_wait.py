@@ -3,9 +3,6 @@ from decimal import Decimal
 from math import ceil, isfinite
 
 
-DEFAULT_PROCESS_WAIT_HOURS = 24
-
-
 def normalize_process_wait_hours(value):
     if isinstance(value, bool):
         raise ValueError('Process wait must be a number')
@@ -19,7 +16,7 @@ def process_wait_hours(binding_data):
     try:
         return normalize_process_wait_hours((binding_data or {}).get('processWaitHours'))
     except (TypeError, ValueError, OverflowError):
-        return DEFAULT_PROCESS_WAIT_HOURS
+        return 0
 
 
 def process_wait_minutes(binding=None):

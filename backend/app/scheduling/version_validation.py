@@ -1,6 +1,6 @@
 """Recheck executable plans before manual save and formal adoption."""
 from collections import defaultdict, deque
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from itertools import product, groupby
 from math import ceil, isfinite
 
@@ -15,25 +15,29 @@ from .occupancy import fixed_task_facts, occupies_plan_capacity, timestamp
 from .unified_model import working_windows, working_minute
 from .work_details import schedule_details
 from .rolling_progress import can_split_reported, inherited_details, reported_prefix
-from app.services.dispatch_boundary import DISPATCH_FACT
-from app.services.execution_completion import REPORT_PROGRESS_SQL
+from app.services.material_status import material_allows_schedule, purchase_material_gate_sql
+from app.services.dispatch_boundary import DISPATCH_FACT, dispatch_revision
+from app.services.execution_completion import REPORT_PROGRESS_SQL, overdue_production_resources, production_in_progress
 from app.services.duration import duration_for_quantity
+from app.services.operation_quantity import operation_plan_quantity
 from app.services.process_wait import inherited_process_wait_minutes, process_wait_minutes
 
 
-VERSION_TASKS_SQL='''select t.*,v.c_schedule_version_type,o.c_product_id,o.c_specification,o.c_material_ready_status,o.d_expected_arrival_time,
+VERSION_TASKS_SQL=f'''select t.*,v.c_schedule_version_type,o.c_product_id,o.c_specification,material_gate.c_material_ready_status,material_gate.d_expected_arrival_time,
     op.c_process_status as route_step_status,op.n_sequence_no,op.n_planned_quantity,
     exists(select 1 from t_ord_route_order_process cur where cur.c_order_id=t.c_order_id
         and cur.c_process_status<>'superseded' and cur.d_create_time>v.d_create_time) as route_steps_added,
     p.c_process_code,p.c_process_name,p.n_standard_duration,p.j_process_constraints,dispatch.c_status as dispatch_status,
-    case when t.c_task_status='completed' then progress.last_production_report_at end as _actual_completion_at
+    progress.actual_quantity,progress.explicit_completion,
+    case when t.c_task_status='completed' or progress.explicit_completion then progress.last_production_report_at end as _actual_completion_at
     from v_aps_effective_schedule_task t
     join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id
     join t_ord_base_production_order o on o.c_order_id=t.c_order_id
+    {purchase_material_gate_sql()}
     left join t_ord_route_order_process op on op.c_order_process_id=t.c_order_process_id
     left join t_mst_route_process p on p.c_process_id=op.c_process_id
     left join lateral (''' + DISPATCH_FACT + ''') dispatch on t.c_task_status='paused'
-    left join lateral (''' + REPORT_PROGRESS_SQL + ''') progress on t.c_task_status='completed'
+    left join lateral (''' + REPORT_PROGRESS_SQL + ''') progress on t.c_task_status in ('completed','dispatched','running','in_progress')
     where t.c_schedule_version_id=:version order by t.d_plan_start_time,t.c_task_id'''
 PROTECTED={'running','in_progress','dispatched','completed','cancelled','paused'}
 
@@ -104,7 +108,7 @@ def _verified_rolling_splits(db, rows, formal, error):
     for row in rows:
         tag = (row.get('j_schedule_details') or {}).get('rollingSplit') or {}
         src = sources.get(tag.get('sourceTaskId'))
-        if (row['c_schedule_version_type'] == 'rolling' and src
+        if (row['c_schedule_version_type'] in ('rolling', 'candidate') and src
                 and tag.get('sourceVersionId') == src['c_schedule_version_id']):
             groups[src['c_task_id']].append((tag.get('part'),row))
     if not groups:
@@ -136,6 +140,24 @@ def _verified_rolling_splits(db, rows, formal, error):
     return verified
 
 
+def _verified_dispatch_revisions(rows, formal, error):
+    sources = {row['c_task_id']:row for row in formal}
+    replaced = set()
+    for row in rows:
+        revision = (row.get('j_schedule_details') or {}).get('mesRevision') or {}
+        source = sources.get(revision.get('sourceTaskId'))
+        if not source:
+            continue
+        if (revision == dispatch_revision(source) and source['c_task_id'] not in replaced
+                and row['c_order_id'] == source['c_order_id'] and row['c_order_process_id'] == source['c_order_process_id']
+                and row['n_plan_quantity'] == source['n_plan_quantity'] and row['c_task_status'] == 'planned'
+                and row['c_resource_id'] and not row['b_frozen']):
+            replaced.add(source['c_task_id'])
+        else:
+            error('MES_REVISION_INVALID',row,'原派工任务的执行状态或数量已变更，请重新排程。')
+    return replaced
+
+
 def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=False):
     """Return conflicts and fresh details without mutating plan times or states.
 
@@ -152,7 +174,15 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
     def error(code,row,message,**extra):errors.append({'code':code,'taskId':row['c_task_id'],'message':message,**extra})
     adopting = changed_ids is None
     if adopting:
-        formal=db.execute(text(f"select t.*,dispatch.c_status as dispatch_status from v_aps_effective_schedule_task t left join lateral ({DISPATCH_FACT}) dispatch on true join t_aps_version_schedule_version v on v.c_schedule_version_id=t.c_schedule_version_id where v.c_schedule_status='formal'" )).mappings().all()
+        formal = db.execute(text(f"""select t.*,dispatch.c_status as dispatch_status,dispatch.c_task_id as dispatch_task_id,
+                op.n_sequence_no,progress.actual_quantity,progress.explicit_completion,progress.report_event_count
+            from v_aps_effective_schedule_task t
+            join t_aps_version_schedule_version v using(c_schedule_version_id)
+            left join t_ord_route_order_process op using(c_order_process_id)
+            left join lateral ({DISPATCH_FACT}) dispatch on true
+            left join lateral ({REPORT_PROGRESS_SQL}) progress
+                on t.c_task_status in ('dispatched','running','in_progress')
+            where v.c_schedule_status='formal'""")).mappings().all()
         def identity(r):
             facts=fixed_task_facts(r)
             return (r['c_order_id'],r['c_order_process_id'],r['c_resource_id'],r['d_plan_start_time'],
@@ -162,6 +192,7 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
         inherited=defaultdict(deque)
         inherited_sources = _verified_rolling_splits(db, rows, formal, error)
         replaced = {r['c_task_id'] for r in inherited_sources.values()}
+        replaced.update(_verified_dispatch_revisions(rows, formal, error))
         for row in formal:
             if row['c_task_id'] not in replaced:
                 inherited[identity(row)].append(row)
@@ -174,7 +205,8 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
             else:changed_ids.add(row['c_task_id'])
         for remaining in inherited.values():
             for row in remaining:
-                if row['c_task_status'] in PROTECTED or row['b_frozen'] or row.get('dispatch_status'):
+                if (row['c_task_status'] in PROTECTED or row['b_frozen'] or row.get('dispatch_status')
+                        or (row.get('j_schedule_details') or {}).get('mesRevision')):
                     error('PROTECTED_TASK_MISSING',row,'候选版本不能遗漏正式计划中的执行任务或冻结任务')
         for row in rows:
             source = inherited_sources.get(row['c_task_id'])
@@ -197,9 +229,20 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
         for row in chain:
             source_predecessors[row['c_task_id']]=previous_id
             previous_id=row['c_task_id']
+    now = datetime.now(timezone.utc)
+    overdue_resources = overdue_production_resources(source_rows, now)
+    active_resource_ends = {}
+    for row in source_rows:
+        resource, end = row['c_resource_id'], row['d_plan_end_time']
+        if resource and end and production_in_progress(row):
+            active_resource_ends[resource] = max(end, active_resource_ends.get(resource, end))
     for row in rows:
-        if row['c_task_id'] in changed_ids and (row['c_task_status'] in PROTECTED or row['b_frozen']):
+        if row['c_task_id'] not in changed_ids:
+            continue
+        if row['c_task_status'] in PROTECTED or row['b_frozen']:
             error('PROTECTED_TASK_CHANGED',row,'已执行、已派工或冻结任务必须完整继承正式计划，不能更改执行事实')
+        elif row['c_resource_id'] in overdue_resources:
+            error('RESOURCE_WAITING_FOR_COMPLETION',row,'该设备的在制工序已到计划结束时间，需等待实际完工')
     resources={r['c_resource_id']:dict(r) for r in db.execute(text('select * from t_res_base_resource')).mappings()}
     catalog = ToolingDisplay(db)
     device_process_bindings={}
@@ -217,6 +260,13 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
         if row.get('n_sequence_no') is not None and row['c_task_status']!='cancelled':
             by_order[row['c_order_id']].append(row)
         policy = policies.get(row['c_order_id']) or {}
+        if task in changed_ids and isinstance(policy.get('imposition'), dict):
+            planned, quantity_issue = operation_plan_quantity(policy['orderQuantity'], policy['imposition'],
+                                                              row['c_process_code'])
+            if quantity_issue:
+                error('OPERATION_QUANTITY_UNRESOLVED', row, quantity_issue)
+                continue
+            row['n_planned_quantity'] = planned
         if task in changed_ids and (row['c_order_id'] in outdated or row.get('route_step_status') == 'superseded' or
                 (stored.get('routeRevision') and stored['routeRevision'] != policy.get('revision')) or
                 (not stored.get('routeRevision') and row.get('route_steps_added'))):
@@ -229,6 +279,8 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
         if (task not in changed_ids or policy.get('locked')) and 'routeStandardMinutes' in stored:
             row['n_standard_duration'] = stored['routeStandardMinutes']
         row['_route_snapshot'] = route_snapshot(policy, constraints, row['n_standard_duration'], stored.get('routePath'))
+        if stored.get('mesInProgress'):
+            row['_route_snapshot']['mesInProgress'] = stored['mesInProgress']
         row['j_process_constraints'] = constraints
         if external:
             rule = stored.get('outsourceRule') or {}
@@ -237,7 +289,7 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
                     error('OUTSOURCE_RESOURCE_INVALID',row,'委外工序不能分配厂内设备')
                 parts = committed_parts(float(row['n_planned_quantity'] or row['n_plan_quantity']), constraints, fact)
                 expected = next((part.get('outsourceRule') for _,part in parts
-                                 if (part.get('outsourceRule') or {}).get('mode') in ('可委外','必须委外')
+                                 if (part.get('outsourceRule') or {}).get('mode') == '必须委外'
                                  and part['outsourceRule'].get('commitmentId')==rule.get('commitmentId')),{})
                 spec, issue = assess_outsource(expected, _operation(row), float(row['n_plan_quantity']),
                                                int((facts['end']-facts['start']).total_seconds() // 60))
@@ -247,8 +299,8 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
                     error('OUTSOURCE_LEAD_TIME',row,'委外开始到预计回厂的时长应等于维护的提前期')
                 if row.get('d_expected_arrival_time') and facts['start'] < row['d_expected_arrival_time']:
                     error('MATERIAL_ARRIVAL_VIOLATION',row,'委外不能早于预计到料时间')
-                if row.get('c_material_ready_status') not in ('READY','齐套','已齐套'):
-                    error('MATERIAL_NOT_READY',row,'订单尚未人工确认齐套')
+                if not material_allows_schedule(row):
+                    error('MATERIAL_NOT_READY',row,'订单缺料且暂无可覆盖缺口的到料时间')
             if row['c_task_status']!='cancelled':
                 for day,load in daily_capacity_usage(facts['start'],row['n_plan_quantity'],rule).items():
                     outside_loads[(rule.get('capacityKey') or rule.get('supplier'),day)].append((row,load))
@@ -347,11 +399,11 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
             full=float(row.get('n_planned_quantity') or quantity)
             constraints = as_constraints(row.get('j_process_constraints'))
             if not isfinite(quantity) or quantity <= 0 or not isfinite(full) or full <= 0:
-                error('ROUTE_DURATION_MISSING',row,'缺少有效工序、标准工时或计划数量');previous=row;continue
+                error('OPERATION_QUANTITY_UNRESOLVED',row,'工序计划数量无效，请核对订单和工序数量');previous=row;continue
             durations, _ = device_times([binding_for_row] if binding_for_row else [], quantity, constraints)
             required = durations.get(resource_id) or duration_for_quantity(standard, constraints, quantity, full)
             if required <= 0:
-                error('ROUTE_DURATION_MISSING',row,'缺少有效工序、标准工时或计划数量');previous=row;continue
+                error('ROUTE_DURATION_MISSING',row,'该工序缺少有效的标准工时或当前设备节拍');previous=row;continue
             windows=working_windows(service.calendar_blocks(resource),span)
             worked=working_minute(windows,(facts['end']-facts['start']).total_seconds()/60)
             if worked+1e-7<required:
@@ -362,12 +414,15 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
                 error('WORKING_CALENDAR_VIOLATION',row,'生产开始或结束落在设备所属车间的非工作时段')
             arrival=row.get('d_expected_arrival_time')
             if arrival and facts['start']<arrival:error('MATERIAL_ARRIVAL_VIOLATION',row,'生产不能早于预计到料时间')
-            if row.get('c_material_ready_status') not in ('READY','齐套','已齐套'):
-                error('MATERIAL_NOT_READY',row,'订单尚未人工确认齐套')
+            if not material_allows_schedule(row):
+                error('MATERIAL_NOT_READY',row,'订单缺料且暂无可覆盖缺口的到料时间')
             before = normalized[previous['c_task_id']] if previous else None
             setup, gap = _preparation_reservation(db, service, resource,
                 _operation(previous) if previous else {}, operation, facts['start'],
                 None if rebuild else facts['setup_start'])
+            busy_until = active_resource_ends.get(resource_id)
+            if setup and busy_until and setup < busy_until and facts['end'] > now and resource_id not in overdue_resources:
+                error('RESOURCE_WAITING_FOR_COMPLETION',row,'新计划的准备时段和设备当前生产占用重叠')
             if setup is None or (before and setup < before['end']) or (
                     not rebuild and facts['details'] and facts['setup_start'] > setup):
                 error('SETUP_TIME_INSUFFICIENT', row, '设备准备时间不足')
@@ -391,7 +446,7 @@ def validate_version(db,version_id,*,proposal=None,changed_ids=None,rebuild=Fals
                 'start':facts['start'],'end':facts['end'],'processing_minutes':worked,'setup_minutes':gap,
                 'setup_start':setup,'tool_instance_ids':[],'work_segments':segments})
             stored = row.get('j_schedule_details') or {}
-            for key in ('rollingSplit','executionSourceTaskIds','independentFreeze'):
+            for key in ('rollingSplit','executionSourceTaskIds','independentFreeze','mesRevision'):
                 if key in stored:
                     details[task][key] = stored[key]
             previous=row

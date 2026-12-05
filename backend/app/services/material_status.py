@@ -1,6 +1,8 @@
 """Deterministic order material gate calculation shared by imports and APIs."""
 
 from collections import defaultdict
+from datetime import datetime, timezone
+from decimal import Decimal
 
 
 def calculate_material_status(bom_items, details):
@@ -68,3 +70,84 @@ def calculate_material_status(bom_items, details):
     if shortage:
         return 'SHORTAGE'
     return 'READY'
+
+
+def purchase_readiness(materials, *, quantity_ratio=1, as_of=None):
+    """Summarize order-specific receipts and find the first fully covered instant."""
+
+    def quantity(value):
+        result = Decimal(str(value))
+        if not result.is_finite() or result < 0:
+            raise ValueError('物料数量必须是非负有限数')
+        return result
+
+    as_of = as_of or datetime.now(timezone.utc)
+    items = []
+    coverage_times = []
+    uncovered = False
+    for material in materials:
+        code = material['materialCode']
+        required = quantity(material['requiredQuantity']) * quantity(quantity_ratio)
+        if not code or required <= 0:
+            raise ValueError('用料清单需要物料编码和正需求数量')
+        available = expected = overdue = Decimal(0)
+        pending = defaultdict(Decimal)
+        purchases = material['purchases']
+        dates = set()
+        for purchase in purchases:
+            received = quantity(purchase['availableQuantity'])
+            requested = quantity(purchase['expectedQuantity'])
+            available += received
+            expected += requested
+            if purchase.get('arrivalTime'):
+                when = datetime.fromisoformat(purchase['arrivalTime'])
+                if when.utcoffset() is None:
+                    raise ValueError('到货日期缺少时区')
+                dates.add(when)
+                outstanding = max(0, requested - received)
+                if when <= as_of:
+                    overdue += outstanding
+                else:
+                    pending[when] += outstanding
+        shortage = max(0, required - available)
+        covered_at = None
+        if shortage:
+            remaining = shortage
+            for when, amount in sorted(pending.items()):
+                remaining -= amount
+                if remaining <= 0:
+                    covered_at = when
+                    coverage_times.append(when)
+                    break
+            if covered_at is None:
+                uncovered = True
+        items.append({**material, 'requiredQuantity':float(required), 'availableQuantity':float(available),
+                      'expectedQuantity':float(expected) if purchases else None, 'shortage':float(shortage),
+                      'overdueQuantity':float(min(shortage, overdue)),
+                      'arrivalTimes':[d.isoformat() for d in sorted(dates)],
+                      'coveredAt':covered_at.isoformat() if covered_at else None})
+    status = 'UNKNOWN' if not items else 'SHORTAGE' if any(x['shortage'] for x in items) else 'READY'
+    eta = max(coverage_times).isoformat() if coverage_times and not uncovered else None
+    if eta:
+        status = 'EXPECTED'
+    return {'source':'K3_PUR_REQUISITION', 'status':status, 'items':items, 'expectedArrivalTime':eta}
+
+
+def material_allows_schedule(order):
+    status = order.get('c_material_ready_status')
+    return status in ('READY', '齐套', '已齐套') or (status == 'EXPECTED' and bool(order.get('d_expected_arrival_time')))
+
+
+def purchase_material_gate_sql(order_alias="o"):
+    """Read effective status and arrival without changing a planning snapshot."""
+    return f"""cross join lateral (
+        select case when {order_alias}.c_material_ready_status='EXPECTED'
+                         and {order_alias}.j_purchase_materials is not null
+                    then aps_future_purchase_eta({order_alias}.j_purchase_materials, statement_timestamp())
+                    else {order_alias}.d_expected_arrival_time end as d_expected_arrival_time
+    ) purchase_eta cross join lateral (
+        select case when {order_alias}.c_material_ready_status='EXPECTED'
+                         and purchase_eta.d_expected_arrival_time is null then 'SHORTAGE'
+                    else {order_alias}.c_material_ready_status end as c_material_ready_status,
+               purchase_eta.d_expected_arrival_time
+    ) material_gate"""

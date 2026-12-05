@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 import json
 from hashlib import sha256
 from datetime import datetime, timezone
+from pydantic import AwareDatetime, TypeAdapter, ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -20,6 +21,7 @@ from app.services.device_capabilities import device_capability_items
 from app.services.duration import route_step_timing, CANONICAL_DURATION_UNIT, duration_to_minutes
 
 router=APIRouter(prefix='/aps',tags=['master-data'],dependencies=[Depends(lock_plan_writer)])
+binding_revision_type = TypeAdapter(AwareDatetime)
 
 @router.get('/customers')
 def customers(db: Session=Depends(get_db), user=Depends(require_permission('MASTER_DATA_WRITE', action='read')),
@@ -382,8 +384,15 @@ def update_resource_process_binding(binding_id: str, payload: dict, db: Session=
         raise HTTPException(404, detail={'code':'PROCESS_BINDING_NOT_FOUND','message':'设备工序绑定不存在'})
     if 'expectedRevision' in payload:
         revision = before['d_update_time'] or before['d_create_time']
-        from datetime import datetime
-        if not revision or datetime.fromisoformat(payload['expectedRevision'].replace('Z','+00:00')) != revision:
+        raw_revision = payload['expectedRevision']
+        expected = None
+        if isinstance(raw_revision, str):
+            try:
+                # PostgreSQL omits trailing zeros from JSON timestamps.
+                expected = binding_revision_type.validate_python(raw_revision)
+            except ValidationError:
+                pass
+        if not revision or expected != revision:
             raise HTTPException(409, detail={'code':'BINDING_CHANGED','message':'机台节拍已由其他人修改，请重新打开并核对最新值'})
     takt, unit, prep = _binding_parameters(payload, before)
     extra = _binding_data(payload, before)

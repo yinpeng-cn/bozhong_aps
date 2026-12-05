@@ -62,11 +62,14 @@ def _lot(db, reference, process, quantity, *, user=None):
     if len(steps) != 1:
         raise HTTPException(422, detail={'code':'OUTSOURCE_PROCESS_INVALID','message':'请选择生效路线上的唯一工序编码。'})
     step = steps[0]
+    if step.get('plan_quantity_issue'):
+        raise HTTPException(422, detail={'code':'OPERATION_QUANTITY_UNRESOLVED','message':step['plan_quantity_issue']})
     accounted = db.execute(text("""select coalesce(sum(e.n_report_quantity),0) from t_mes_actual_execution e
         join t_ord_route_order_process op on op.c_order_process_id=e.c_order_process_id
         where op.c_order_id=:id and op.c_process_id=:process and e.c_event_type in ('report','completed')"""),
         {'id':oid,'process':step['c_process_id']}).scalar_one()
-    available = min(order, step.get('n_planned_quantity') or order) - accounted
+    available = step['n_planned_quantity'] - accounted if isinstance(policy.get('imposition'), dict) else (
+        min(order, step.get('n_planned_quantity') or order) - accounted)
     if quantity is not None and quantity > available:
         raise HTTPException(422, detail={'code':'OUTSOURCE_QTY_EXCEEDS_ORDER','availableQuantity':str(max(0,available)),'message':f'本工序剩余可委外数量为 {max(0,available):f} 件。'})
     constraints, _ = process_policy(policy,step['c_process_name'],step['c_process_code'],step['j_process_constraints'],step.get('saved_route'))

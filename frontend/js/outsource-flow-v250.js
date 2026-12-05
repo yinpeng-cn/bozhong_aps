@@ -129,5 +129,5 @@
   // 委外任务只从后端加载；没有后端记录时保持空状态。
   const refresh=()=>hydrate().catch(()=>{});
   refresh(); window.addEventListener('bz:backend-data-refreshed', refresh);
-  window.BZOutsourceFlow={restoreDraft(draft){if(window.BZPrototypeState.openOrderById(draft.orderId))openTaskDialog(draft.orderId,draft.process,draft.quantity)},getRule:ruleFor,getTask,getTasks,create,confirm,receive,isOrderBlocked,isReturned,snapshot,orderSection,bindOrderSection};
+  window.BZOutsourceFlow={openTaskDialog,restoreDraft(draft){if(window.BZPrototypeState.openOrderById(draft.orderId))openTaskDialog(draft.orderId,draft.process,draft.quantity)},getRule:ruleFor,getTask,getTasks,create,confirm,receive,isOrderBlocked,isReturned,snapshot,orderSection,bindOrderSection};
 })();
